@@ -59,7 +59,9 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
     );
 
     let count_lit = |px: &[u8]| {
-        px.chunks_exact(4)
+        px.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 70 || p[1] > 70 || p[2] > 70)
             .count()
     };

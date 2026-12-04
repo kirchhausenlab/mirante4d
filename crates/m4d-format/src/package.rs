@@ -124,8 +124,8 @@ impl PackageReader {
             IntensityType::U8 => Ok(BrickData::U8(decoded)),
             IntensityType::U16 => {
                 let mut out = Vec::with_capacity(decoded.len() / 2);
-                for pair in decoded.chunks_exact(2) {
-                    out.push(u16::from_le_bytes([pair[0], pair[1]]));
+                for &pair in decoded.as_chunks::<2>().0 {
+                    out.push(u16::from_le_bytes(pair));
                 }
                 Ok(BrickData::U16(out))
             }
@@ -337,8 +337,8 @@ impl PackageWriter {
             IntensityType::U8 => Ok(BrickData::U8(decoded)),
             IntensityType::U16 => {
                 let mut out = Vec::with_capacity(decoded.len() / 2);
-                for pair in decoded.chunks_exact(2) {
-                    out.push(u16::from_le_bytes([pair[0], pair[1]]));
+                for &pair in decoded.as_chunks::<2>().0 {
+                    out.push(u16::from_le_bytes(pair));
                 }
                 Ok(BrickData::U16(out))
             }

@@ -598,7 +598,7 @@ fn passthrough_premultiplied_alpha_r8_pack_and_half_space_clip_plane_picking() {
     );
     let iso_px = target.read_rgba8(gpu).unwrap();
     assert_eq!(iso_px[c_idx + 3], 255);
-    assert!(iso_px.chunks_exact(4).enumerate().any(|(i, p)| {
+    assert!(iso_px.as_chunks::<4>().0.iter().enumerate().any(|(i, p)| {
         let (x, y) = (i % 64, i / 64);
         x < 24 && y < 24 && p[3] >= 200 && p[0] > 150
     }));

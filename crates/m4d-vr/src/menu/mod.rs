@@ -388,13 +388,13 @@ impl VrMenuSurface {
 
 fn fnv1a_full(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
         h ^= word;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }

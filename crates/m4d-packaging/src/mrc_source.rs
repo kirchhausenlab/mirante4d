@@ -286,41 +286,41 @@ impl MrcSource {
                 }
             }
             MrcMode::Int16 => {
-                for chunk in raw.chunks_exact(2) {
+                for &chunk in raw.as_chunks::<2>().0 {
                     let v = if hdr.big_endian {
-                        i16::from_be_bytes([chunk[0], chunk[1]])
+                        i16::from_be_bytes(chunk)
                     } else {
-                        i16::from_le_bytes([chunk[0], chunk[1]])
+                        i16::from_le_bytes(chunk)
                     };
                     out.push(f32::from(v));
                 }
             }
             MrcMode::Uint16 => {
-                for chunk in raw.chunks_exact(2) {
+                for &chunk in raw.as_chunks::<2>().0 {
                     let v = if hdr.big_endian {
-                        u16::from_be_bytes([chunk[0], chunk[1]])
+                        u16::from_be_bytes(chunk)
                     } else {
-                        u16::from_le_bytes([chunk[0], chunk[1]])
+                        u16::from_le_bytes(chunk)
                     };
                     out.push(f32::from(v));
                 }
             }
             MrcMode::Float16 => {
-                for chunk in raw.chunks_exact(2) {
+                for &chunk in raw.as_chunks::<2>().0 {
                     let bits = if hdr.big_endian {
-                        u16::from_be_bytes([chunk[0], chunk[1]])
+                        u16::from_be_bytes(chunk)
                     } else {
-                        u16::from_le_bytes([chunk[0], chunk[1]])
+                        u16::from_le_bytes(chunk)
                     };
                     out.push(f16_bits_to_f32(bits));
                 }
             }
             MrcMode::Float32 => {
-                for chunk in raw.chunks_exact(4) {
+                for &chunk in raw.as_chunks::<4>().0 {
                     let v = if hdr.big_endian {
-                        f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                        f32::from_be_bytes(chunk)
                     } else {
-                        f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                        f32::from_le_bytes(chunk)
                     };
                     out.push(v);
                 }

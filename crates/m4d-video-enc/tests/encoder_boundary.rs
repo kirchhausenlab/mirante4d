@@ -47,7 +47,7 @@ fn lossless_zstd_roundtrip_and_config_validation() {
     assert_eq!(enc.codec(), VideoCodec::LosslessZstd);
 
     let mut rgba = vec![0u8; 256 * 128 * 4];
-    for (i, chunk) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, chunk) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk[0] = (i % 251) as u8;
         chunk[1] = ((i * 7) % 251) as u8;
         chunk[2] = ((i * 13) % 251) as u8;

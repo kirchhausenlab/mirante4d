@@ -234,7 +234,9 @@ fn float_range_domains_background_presets_theme_and_overlays() {
         assert!(texts.contains(exp_lo) && texts.contains(exp_hi));
         let (_, _, xy) = app.read_panel_rgba8(PanelKind::Xy);
         let lit = xy
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 30)
             .count();
         assert!(lit > 200);

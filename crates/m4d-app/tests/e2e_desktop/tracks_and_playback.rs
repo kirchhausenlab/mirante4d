@@ -58,7 +58,9 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
 
     let (_, _, vol_px) = app.read_panel_rgba8(PanelKind::Volume3D);
     let sphere_lit = vol_px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 60 || p[1] > 60 || p[2] > 60)
         .count();
     assert!(sphere_lit > 10);
@@ -267,7 +269,9 @@ fn playback_forward_reverse_wrap_layout_switch_hidden_stop_keyboard_and_lod_refi
     assert!(app.find_text_containing("2D:L0/").is_some());
     let (_, _, xy_zoomed) = app.read_panel_rgba8(PanelKind::Xy);
     let lit = xy_zoomed
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 30 || p[1] > 30 || p[2] > 30)
         .count();
     assert!(lit > 500);

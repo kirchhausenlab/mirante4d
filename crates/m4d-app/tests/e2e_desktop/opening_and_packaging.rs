@@ -186,7 +186,9 @@ fn live_memory_budgets_and_automatic_restore() {
 
     let (_, _, vol_px) = app.read_panel_rgba8(PanelKind::Volume3D);
     let lit = vol_px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 30 || p[1] > 30 || p[2] > 30)
         .count();
     assert!(lit > 300);

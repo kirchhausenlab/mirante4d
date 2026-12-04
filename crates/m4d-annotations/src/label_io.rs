@@ -79,8 +79,8 @@ pub(crate) fn decode_label_chunk(blob: &[u8]) -> Result<Vec<u16>, AnnotationErro
     let raw = zstd::bulk::decompress(blob, LABEL_CHUNK_VOXELS * 2)
         .map_err(|e| AnnotationError::InvalidInput(format!("zstd decompress failed: {e}")))?;
     let mut out = Vec::with_capacity(LABEL_CHUNK_VOXELS);
-    for pair in raw.chunks_exact(2) {
-        out.push(u16::from_le_bytes([pair[0], pair[1]]));
+    for &pair in raw.as_chunks::<2>().0 {
+        out.push(u16::from_le_bytes(pair));
     }
     out.resize(LABEL_CHUNK_VOXELS, 0);
     Ok(out)

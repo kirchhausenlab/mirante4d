@@ -300,7 +300,9 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
                 let menu_rgba = LosslessEncoder::decompress_bytes(&zstd_rgba8).unwrap();
                 assert_eq!(menu_rgba.len(), 1024 * 1280 * 4);
                 let lit_menu = menu_rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20)
                     .count();
                 assert!(
@@ -331,7 +333,9 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
     let raw = LosslessEncoder::decompress_bytes(&pkt.video_payload).unwrap();
     assert_eq!(raw.len(), 768 * 2 * 768 * 4);
     let lit_stereo = raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 25 || p[1] > 25 || p[2] > 25)
         .count();
     assert!(
@@ -438,7 +442,9 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
     let (_, _, xy_px) = app.read_panel_rgba8(PanelKind::Xy);
     assert!(
         xy_px
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[0] > 40 || p[1] > 40 || p[2] > 40)
     );
 }

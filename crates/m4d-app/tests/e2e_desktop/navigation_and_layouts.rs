@@ -73,7 +73,9 @@ fn all_nine_layouts_flip_resize_and_ortho_projection() {
     app.settle(5);
     let (_, _, vol_px) = app.read_panel_rgba8(PanelKind::Volume3D);
     let lit = vol_px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 30)
         .count();
     assert!(lit > 500);
@@ -291,7 +293,9 @@ fn clipping_modes_3d_sections_and_screenshot_export() {
 
     let (_, _, unclipped) = app.read_panel_rgba8(PanelKind::Volume3D);
     let lit_full = unclipped
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 40 || px[1] > 40 || px[2] > 40)
         .count();
     assert!(lit_full > 1000);
@@ -306,7 +310,9 @@ fn clipping_modes_3d_sections_and_screenshot_export() {
     app.settle(5);
     let (_, _, clipped) = app.read_panel_rgba8(PanelKind::Volume3D);
     let lit_quarter = clipped
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 40 || px[1] > 40 || px[2] > 40)
         .count();
     assert!(lit_quarter > 100 && lit_quarter < lit_full * 2 / 3);
@@ -333,7 +339,9 @@ fn clipping_modes_3d_sections_and_screenshot_export() {
         app.settle(5);
         let (_, _, px) = app.read_panel_rgba8(PanelKind::Volume3D);
         let lit = px
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 35 || p[1] > 35 || p[2] > 35)
             .count();
         assert!(
@@ -343,8 +351,10 @@ fn clipping_modes_3d_sections_and_screenshot_export() {
         mode_frames.push(px);
     }
     let pixel_diffs = |a: &[u8], b: &[u8]| -> usize {
-        a.chunks_exact(4)
-            .zip(b.chunks_exact(4))
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
             .filter(|(p, q)| {
                 (i16::from(p[0]) - i16::from(q[0])).abs()
                     + (i16::from(p[1]) - i16::from(q[1])).abs()

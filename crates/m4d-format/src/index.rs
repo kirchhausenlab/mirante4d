@@ -225,7 +225,7 @@ impl IndexReader {
         }
 
         let mut sections = HashMap::with_capacity(section_count as usize);
-        for chunk in dir_raw.chunks_exact(SECTION_ENTRY_BYTES) {
+        for chunk in dir_raw.as_chunks::<SECTION_ENTRY_BYTES>().0 {
             let section = LevelSection {
                 t: u32::from_le_bytes(chunk[0..4].try_into().expect("t")),
                 c: u32::from_le_bytes(chunk[4..8].try_into().expect("c")),
@@ -310,16 +310,20 @@ impl IndexReader {
             let start = (section.file_offset - *body_start) as usize;
             let end = start + (section.brick_count as usize) * BRICK_RECORD_BYTES;
             body[start..end]
-                .chunks_exact(BRICK_RECORD_BYTES)
-                .filter(|raw| !BrickRecord::from_bytes(raw).is_constant())
+                .as_chunks::<BRICK_RECORD_BYTES>()
+                .0
+                .iter()
+                .filter(|raw| !BrickRecord::from_bytes(raw.as_slice()).is_constant())
                 .count()
         } else {
             let total_bytes = (section.brick_count as usize) * BRICK_RECORD_BYTES;
             let mut buf = vec![0u8; total_bytes];
             read_exact_at(&self.file, &mut buf, section.file_offset)
                 .map_err(|e| FormatError::io(&self.path, e))?;
-            buf.chunks_exact(BRICK_RECORD_BYTES)
-                .filter(|raw| !BrickRecord::from_bytes(raw).is_constant())
+            buf.as_chunks::<BRICK_RECORD_BYTES>()
+                .0
+                .iter()
+                .filter(|raw| !BrickRecord::from_bytes(raw.as_slice()).is_constant())
                 .count()
         };
         self.block_cache
