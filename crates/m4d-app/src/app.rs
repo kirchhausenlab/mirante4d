@@ -3,11 +3,15 @@ use crate::channel_ui::show_channel_panel;
 use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::icons::{Icon, icon_button};
-use crate::import_state::ImportWizardState;
 use crate::modals::{ModalState, show_modals};
 use crate::render_ui::{show_render_tab, show_settings_tab};
+use crate::resource_ui::ResourceViewData;
 use crate::seg_ui::show_seg_panel;
-use crate::start_ui::OpenPreviewState;
+use crate::start_ui::detect_dropped_package;
+use crate::tabs::{
+    DuplicateNotice, TabBarAction, TabConfirmModal, TabContent, TabEntry, show_duplicate_notice,
+    show_tab_bar, show_tab_confirm_modal,
+};
 use crate::theme::{UiPalette, UiSurface, apply_theme, install_fonts};
 use crate::tracks_ui::show_tracks_panel;
 use crate::viewer_bar::{show_channels_bar, show_menu_bar, show_readouts_bar};
@@ -15,9 +19,10 @@ use crate::viewer_ui::show_viewports;
 use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
 use egui::{CornerRadius, Rect, Stroke, Vec2};
 use m4d_annotations::TiffExportLayout;
+use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::{
-    ChannelSelection, FrameReport, PanelKind, PanelViewports, ViewerCommand, ViewerSession,
+    ChannelSelection, FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerSession,
 };
 use m4d_vr::{VrController, VrPreferences, WakeupCallback};
 use std::path::Path;
@@ -43,16 +48,18 @@ pub struct AppUi {
     pub(crate) dialog_ch: DialogChannel,
     pub(crate) session: Option<ViewerSession>,
     pub(crate) renderer: Option<VolumeRenderer>,
+    pub(crate) tabs: Vec<TabEntry>,
+    pub(crate) active_tab: usize,
+    pub(crate) next_tab_id: u64,
+    pub(crate) tab_confirm: Option<TabConfirmModal>,
+    pub(crate) duplicate_notice: Option<DuplicateNotice>,
     panels: [PanelTargetSlot; 4],
     vol3d_interactive: PanelTargetSlot,
-    vol3d_showing_interactive: bool,
+    pub(crate) vol3d_showing_interactive: bool,
     viewports: PanelViewports,
     panel_rects: [Option<Rect>; 4],
     last_report: FrameReport,
     pub(crate) status_error: Option<String>,
-    pub(crate) open_preview: Option<OpenPreviewState>,
-    pub(crate) start_settings_open: bool,
-    pub(crate) import_wizard: ImportWizardState,
     pub(crate) sidebar_tab: SidebarTab,
     pub(crate) modals: ModalState,
     pub(crate) pending_tiff_export: Option<PendingTiffExport>,
@@ -61,6 +68,8 @@ pub struct AppUi {
     last_frame_instant: Option<Instant>,
     pub(crate) vr: VrController,
     vr_wakeup: Option<WakeupCallback>,
+    pub(crate) telemetry: TelemetryMonitor,
+    pub(crate) telemetry_visible: bool,
     pub quit_requested: bool,
     pub needs_repaint: bool,
 }
@@ -68,9 +77,12 @@ pub struct AppUi {
 impl AppUi {
     pub fn new(
         gpu: &GpuContext,
-        config: AppConfig,
+        mut config: AppConfig,
         dialogs: Arc<dyn DialogProvider>,
     ) -> Result<Self, String> {
+        if config.auto_memory {
+            config.budgets = MemoryBudgets::auto_detect_for_gpu(gpu.capabilities.detected_vram);
+        }
         let panels = [
             PanelTargetSlot::new(gpu, false)?,
             PanelTargetSlot::new(gpu, false)?,
@@ -78,12 +90,21 @@ impl AppUi {
             PanelTargetSlot::new(gpu, true)?,
         ];
         let vol3d_interactive = PanelTargetSlot::new(gpu, true)?;
+        let telemetry = TelemetryMonitor::new(GpuAdapterMatch::new(
+            gpu.capabilities.adapter_name.clone(),
+            gpu.capabilities.vendor_id,
+        ));
         Ok(Self {
             config,
             dialogs,
             dialog_ch: DialogChannel::default(),
             session: None,
             renderer: None,
+            tabs: vec![TabEntry::new_start(1)],
+            active_tab: 0,
+            next_tab_id: 2,
+            tab_confirm: None,
+            duplicate_notice: None,
             panels,
             vol3d_interactive,
             vol3d_showing_interactive: false,
@@ -91,9 +112,6 @@ impl AppUi {
             panel_rects: [None; 4],
             last_report: FrameReport::default(),
             status_error: None,
-            open_preview: None,
-            start_settings_open: false,
-            import_wizard: ImportWizardState::default(),
             sidebar_tab: SidebarTab::Dynamic,
             modals: ModalState::default(),
             pending_tiff_export: None,
@@ -102,6 +120,8 @@ impl AppUi {
             last_frame_instant: None,
             vr: VrController::new(VrPreferences::default()),
             vr_wakeup: None,
+            telemetry,
+            telemetry_visible: false,
             quit_requested: false,
             needs_repaint: true,
         })
@@ -142,52 +162,16 @@ impl AppUi {
         self.status_error = Some(err);
     }
 
-    pub fn open_package(&mut self, gpu: &GpuContext, path: &Path) -> Result<(), String> {
-        let mut session =
-            ViewerSession::open(path, self.config.budgets).map_err(|e| e.to_string())?;
-        session.dispatch(ViewerCommand::SetFiltering(self.config.default_filtering));
-        session.dispatch(ViewerCommand::SetBackground(self.config.default_background));
-        session.dispatch(ViewerCommand::SetShowHoverAid(self.config.show_hover_aid));
-        session.dispatch(ViewerCommand::SetShowCrosshairs(
-            self.config.show_crosshairs,
-        ));
-        session.dispatch(ViewerCommand::SetInteractiveResScale(
-            self.config.interactive_motion_scale,
-        ));
-        self.vol3d_showing_interactive = false;
-        let renderer = VolumeRenderer::new(
-            gpu,
-            session.manifest().intensity_type,
-            self.config.budgets.vram_bytes,
-        )
-        .map_err(|e| e.to_string())?;
-        self.session = Some(session);
-        self.renderer = Some(renderer);
-        self.open_preview = None;
-        self.status_error = None;
-        self.sidebar_tab = SidebarTab::Dynamic;
-        self.config.record_recent(path);
-        self.needs_repaint = true;
-        Ok(())
-    }
-
-    pub fn close_package(&mut self) {
-        self.exit_vr();
-        if let Some(session) = self.session.as_mut() {
-            session.close_clean();
-        }
-        self.session = None;
-        self.renderer = None;
-        self.status_error = None;
-        self.modals = ModalState::default();
-    }
-
     pub fn set_vr_wakeup(&mut self, wakeup: WakeupCallback) {
         self.vr_wakeup = Some(wakeup);
     }
 
     pub fn is_vr_active(&self) -> bool {
         self.vr.is_active()
+    }
+
+    pub fn telemetry_active(&self) -> bool {
+        self.telemetry.is_active()
     }
 
     pub fn enter_vr(&mut self, gpu: &GpuContext) -> Result<(), String> {
@@ -252,9 +236,49 @@ impl AppUi {
         if self.needs_repaint {
             return Some(Duration::from_millis(1));
         }
-        self.session
+        let playback_wait = self
+            .session
             .as_ref()
-            .and_then(|s| s.playback().next_frame_wait(now))
+            .and_then(|s| s.playback().next_frame_wait(now));
+        let telemetry_wait = if self.telemetry_visible {
+            if self.telemetry.snapshot().system_ram_total_bytes == 0 {
+                Some(Duration::from_millis(50))
+            } else {
+                Some(Duration::from_secs(1))
+            }
+        } else {
+            None
+        };
+        match (playback_wait, telemetry_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(crate) fn resource_view_data(&self, gpu: &GpuContext) -> ResourceViewData {
+        let budgets = self
+            .session
+            .as_ref()
+            .map(|s| s.state().budgets)
+            .unwrap_or(self.config.budgets);
+        let app_ram_cache_bytes = self
+            .session
+            .as_ref()
+            .map(|s| s.ram_used_bytes())
+            .unwrap_or(0);
+        let app_vram_atlas_bytes = self
+            .renderer
+            .as_ref()
+            .map(|r| r.gpu_allocated_bytes())
+            .unwrap_or(0);
+        ResourceViewData {
+            telemetry: self.telemetry.snapshot(),
+            budgets,
+            app_ram_cache_bytes,
+            app_vram_atlas_bytes,
+            app_vram_allocator_bytes: gpu.allocator_used_bytes(),
+            detected_vram: gpu.capabilities.detected_vram,
+        }
     }
 
     pub(crate) fn toggle_theme(&mut self) {
@@ -289,14 +313,80 @@ impl AppUi {
         }
 
         self.poll_dialogs(gpu);
-        let import_active = self.import_wizard.poll();
+        let import_active = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
+            Some(TabContent::Start { import_wizard, .. }) => import_wizard.poll(),
+            _ => false,
+        };
+
+        if !self.vr.is_active() && self.tab_confirm.is_none() && !ctx.egui_wants_keyboard_input() {
+            let (new_tab_key, close_tab_key) = ctx.input(|i| {
+                let cmd = i.modifiers.command || i.modifiers.ctrl;
+                (
+                    cmd && i.key_pressed(egui::Key::T),
+                    cmd && i.key_pressed(egui::Key::W),
+                )
+            });
+            if new_tab_key {
+                self.request_new_tab(gpu);
+            } else if close_tab_key {
+                self.request_close_tab(gpu, self.active_tab);
+            }
+        }
+
+        let pal = UiPalette::for_mode(self.config.theme);
+        if !self.vr.is_active() && (self.tabs.len() > 1 || self.session.is_some()) {
+            let mut tab_action = None;
+            let tab_frame = egui::Frame::new()
+                .fill(pal.background)
+                .inner_margin(egui::Margin::symmetric(8, 2));
+            egui::Panel::top("dataset-tabs")
+                .frame(tab_frame)
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                        tab_action = show_tab_bar(
+                            ui,
+                            &self.tabs,
+                            self.active_tab,
+                            self.session.as_ref(),
+                            &pal,
+                        );
+                    });
+                });
+            if let Some(act) = tab_action {
+                match act {
+                    TabBarAction::Select(idx) => self.request_switch_tab(gpu, idx),
+                    TabBarAction::Close(idx) => self.request_close_tab(gpu, idx),
+                    TabBarAction::NewTab => self.request_new_tab(gpu),
+                }
+            }
+        }
+
+        let (confirmed_modal, modal_dismissed_esc) =
+            show_tab_confirm_modal(&ctx, &mut self.tab_confirm);
+        if let Some(conf) = confirmed_modal {
+            self.execute_pending_tab_op(gpu, conf);
+        }
+        if let Some(switch_id) = show_duplicate_notice(&ctx, &mut self.duplicate_notice, &pal)
+            && let Some(switch_idx) = self.find_tab_index_by_id(switch_id)
+        {
+            self.request_switch_tab(gpu, switch_idx);
+        }
 
         if self.session.is_none() {
             self.draw_start_or_import(ui, &ctx, gpu, import_active);
             return;
         }
 
+        if !self.vr.is_active()
+            && let Some(dropped) = detect_dropped_package(&ctx)
+        {
+            self.request_open_in_new_tab(gpu, &dropped);
+        }
+
         if self.vr.is_active() {
+            self.telemetry_visible = false;
+            self.telemetry.set_active(false);
             let pal = UiPalette::for_mode(self.config.theme);
             let status = self.vr.status();
             let prefs = self.vr.preferences();
@@ -314,7 +404,11 @@ impl AppUi {
             return;
         }
 
-        let continuous_keys = self.handle_keyboard(&ctx, now, dt);
+        let continuous_keys = if self.tab_confirm.is_none() && !modal_dismissed_esc {
+            self.handle_keyboard(&ctx, now, dt)
+        } else {
+            false
+        };
 
         let mut top_action = None;
         let mut settings_action = None;
@@ -333,6 +427,13 @@ impl AppUi {
         ];
         let pal = UiPalette::for_mode(self.config.theme);
         let theme_mode = self.config.theme;
+        let resources = self.resource_view_data(gpu);
+        let atlas_slot_capacity = self
+            .renderer
+            .as_ref()
+            .map(|r| r.atlas().layout().capacity())
+            .unwrap_or(1024);
+        let mut resource_ui_visible = self.sidebar_tab == SidebarTab::Settings;
 
         if let Some(session) = self.session.as_mut() {
             if !session.annotations().recoverable_sessions().is_empty() {
@@ -365,7 +466,9 @@ impl AppUi {
                 .frame(top_frame)
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    top_action = show_menu_bar(ui, session, theme_mode);
+                    let (act, res_open) = show_menu_bar(ui, session, theme_mode, &resources);
+                    top_action = act;
+                    resource_ui_visible |= res_open;
                 });
 
             let dyn_tab_label = match session.state().selection {
@@ -408,6 +511,7 @@ impl AppUi {
                                         session,
                                         &mut self.config,
                                         UiSurface::Desktop,
+                                        atlas_slot_capacity,
                                     ),
                                     SidebarTab::Settings => {
                                         settings_action = show_settings_tab(
@@ -416,6 +520,7 @@ impl AppUi {
                                             &mut self.config,
                                             now,
                                             UiSurface::Desktop,
+                                            Some(&resources),
                                         );
                                     }
                                 });
@@ -456,11 +561,13 @@ impl AppUi {
                         });
                     draw_hairline(ui, pal.border);
 
-                    let res = show_viewports(ui, session, tex_ids, now);
+                    let res = show_viewports(ui, session, tex_ids, atlas_slot_capacity, now);
                     self.viewports = res.viewports;
                     self.panel_rects = res.panel_rects;
                 });
         }
+        self.telemetry_visible = resource_ui_visible;
+        self.telemetry.set_active(resource_ui_visible);
 
         if let Some(err_msg) = self.status_error.clone() {
             let mut dismiss = false;

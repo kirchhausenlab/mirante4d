@@ -139,7 +139,7 @@ pub fn system_memory() -> MemoryInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_available_bytes() -> Option<u64> {
+pub(crate) fn linux_cgroup_available_bytes() -> Option<u64> {
     let cgroup_text = fs::read_to_string("/proc/self/cgroup").ok()?;
     let mount_text = fs::read_to_string("/proc/self/mountinfo").ok()?;
     let mut best: Option<u64> = None;

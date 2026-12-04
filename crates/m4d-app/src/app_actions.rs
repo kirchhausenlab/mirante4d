@@ -6,6 +6,7 @@ use crate::modals::{
 use crate::render_ui::SettingsAction;
 use crate::seg_ui::SegUiAction;
 use crate::start_ui::OpenPreviewState;
+use crate::tabs::TabContent;
 use crate::tracks_ui::TracksUiAction;
 use crate::viewer_bar::TopBarAction;
 use glam::DVec3;
@@ -43,34 +44,22 @@ impl AppUi {
 
         if let Some(act) = top_action {
             match act {
+                TopBarAction::NewTab => {
+                    self.request_new_tab(gpu);
+                    return;
+                }
                 TopBarAction::OpenAnother => {
                     self.dialogs.open_package(
                         self.config.last_directory.as_deref(),
                         self.dialog_ch.tx.clone(),
                     );
                 }
-                TopBarAction::ReturnFrontPage => {
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.annotations().has_unsaved_changes())
-                    {
-                        self.modals.confirm = Some(ConfirmAction::ReturnFrontPage);
-                    } else {
-                        self.close_package();
-                        return;
-                    }
+                TopBarAction::CloseTab => {
+                    self.request_close_tab(gpu, self.active_tab);
+                    return;
                 }
                 TopBarAction::Quit => {
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.annotations().has_unsaved_changes())
-                    {
-                        self.modals.confirm = Some(ConfirmAction::QuitApp);
-                    } else {
-                        self.quit_requested = true;
-                    }
+                    self.request_quit();
                 }
                 TopBarAction::Screenshot => {
                     self.dialogs.save_screenshot(
@@ -261,8 +250,6 @@ impl AppUi {
                     DialogResult::ExportSegTiffDir,
                 );
             }
-            ModalOutput::ReturnFrontPage => self.close_package(),
-            ModalOutput::QuitApp => self.quit_requested = true,
             ModalOutput::SelectDynamicTab => self.sidebar_tab = SidebarTab::Dynamic,
         }
     }
@@ -276,57 +263,76 @@ impl AppUi {
         }
         let mut continuous = false;
 
-        let (space, left, right, pg_up, pg_dn, esc, undo, redo, digit_pressed, move_xyz, roll_dir) =
-            ctx.input(|i| {
-                let cmd = i.modifiers.command || i.modifiers.ctrl;
-                let z = i.key_pressed(egui::Key::Z);
-                let y = i.key_pressed(egui::Key::Y);
-                let digits = [
-                    egui::Key::Num1,
-                    egui::Key::Num2,
-                    egui::Key::Num3,
-                    egui::Key::Num4,
-                    egui::Key::Num5,
-                    egui::Key::Num6,
-                    egui::Key::Num7,
-                    egui::Key::Num8,
-                ];
-                let digit = digits.iter().position(|&k| i.key_pressed(k));
-                let mx = (if i.key_down(egui::Key::D) { 1.0 } else { 0.0 })
-                    - (if i.key_down(egui::Key::A) { 1.0 } else { 0.0 });
-                let my = (if i.key_down(egui::Key::E) { 1.0 } else { 0.0 })
-                    - (if i.key_down(egui::Key::Q) { 1.0 } else { 0.0 });
-                let mz = (if i.key_down(egui::Key::W) { 1.0 } else { 0.0 })
-                    - (if i.key_down(egui::Key::S) { 1.0 } else { 0.0 });
-                let roll: f64 = if !cmd {
-                    (if i.key_down(egui::Key::Z) { 1.0 } else { 0.0 })
-                        - (if i.key_down(egui::Key::C) { 1.0 } else { 0.0 })
+        let (
+            space,
+            left,
+            right,
+            pg_up,
+            pg_dn,
+            esc,
+            enter,
+            undo,
+            redo,
+            digit_pressed,
+            move_xyz,
+            roll_dir,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let z = i.key_pressed(egui::Key::Z);
+            let y = i.key_pressed(egui::Key::Y);
+            let digits = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+            ];
+            let digit = digits.iter().position(|&k| i.key_pressed(k));
+            let mx = (if i.key_down(egui::Key::D) { 1.0 } else { 0.0 })
+                - (if i.key_down(egui::Key::A) { 1.0 } else { 0.0 });
+            let my = (if i.key_down(egui::Key::E) { 1.0 } else { 0.0 })
+                - (if i.key_down(egui::Key::Q) { 1.0 } else { 0.0 });
+            let mz = (if i.key_down(egui::Key::W) { 1.0 } else { 0.0 })
+                - (if i.key_down(egui::Key::S) { 1.0 } else { 0.0 });
+            let roll: f64 = if !cmd {
+                (if i.key_down(egui::Key::Z) { 1.0 } else { 0.0 })
+                    - (if i.key_down(egui::Key::C) { 1.0 } else { 0.0 })
+            } else {
+                0.0
+            };
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::PageDown),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+                cmd && z && !i.modifiers.shift,
+                (cmd && z && i.modifiers.shift) || (cmd && y),
+                digit,
+                if cmd {
+                    DVec3::ZERO
                 } else {
-                    0.0
-                };
-                (
-                    i.key_pressed(egui::Key::Space),
-                    i.key_pressed(egui::Key::ArrowLeft),
-                    i.key_pressed(egui::Key::ArrowRight),
-                    i.key_pressed(egui::Key::PageUp),
-                    i.key_pressed(egui::Key::PageDown),
-                    i.key_pressed(egui::Key::Escape),
-                    cmd && z && !i.modifiers.shift,
-                    (cmd && z && i.modifiers.shift) || (cmd && y),
-                    digit,
-                    if cmd {
-                        DVec3::ZERO
-                    } else {
-                        DVec3::new(mx, my, mz)
-                    },
-                    roll,
-                )
-            });
+                    DVec3::new(mx, my, mz)
+                },
+                roll,
+            )
+        });
 
         if esc {
             session.annotations_mut().seg_tool = SegTool::Hand;
             session.annotations_mut().track_tool = TrackTool::Hand;
             session.annotations_mut().drag_track_override = None;
+            if session.state().focus_roi.editing {
+                session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
+            }
+        }
+        if enter && session.state().focus_roi.editing && session.state().focus_roi.has_box {
+            session.dispatch(ViewerCommand::SetFocusRoiActive(true));
         }
         if let Some(d) = digit_pressed
             && d < session.state().channels.len()
@@ -433,15 +439,21 @@ impl AppUi {
             match res {
                 DialogResult::OpenPackage(Some(path)) => {
                     if self.session.is_none() {
-                        match OpenPreviewState::inspect(path) {
-                            Ok(prev) => {
-                                self.open_preview = Some(prev);
-                                self.status_error = None;
+                        if !self.check_and_flag_duplicate(&path) {
+                            match OpenPreviewState::inspect(path) {
+                                Ok(prev) => {
+                                    if let Some(TabContent::Start { open_preview, .. }) =
+                                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                                    {
+                                        *open_preview = Some(prev);
+                                    }
+                                    self.status_error = None;
+                                }
+                                Err(err) => self.status_error = Some(err),
                             }
-                            Err(err) => self.status_error = Some(err),
                         }
-                    } else if let Err(err) = self.open_package(gpu, &path) {
-                        self.status_error = Some(err);
+                    } else {
+                        self.request_open_in_new_tab(gpu, &path);
                     }
                 }
                 DialogResult::SaveScreenshot(Some(path)) => {
@@ -458,10 +470,18 @@ impl AppUi {
                     channel_idx,
                     path: Some(path),
                 } => {
-                    self.import_wizard.set_channel_source(channel_idx, path);
+                    if let Some(TabContent::Start { import_wizard, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        import_wizard.set_channel_source(channel_idx, path);
+                    }
                 }
                 DialogResult::PickPackageOutputDir(Some(dir)) => {
-                    self.import_wizard.set_destination_dir(dir);
+                    if let Some(TabContent::Start { import_wizard, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        import_wizard.set_destination_dir(dir);
+                    }
                 }
                 DialogResult::ExportSegTiff(Some(path)) => {
                     if let Some(session) = self.session.as_mut() {

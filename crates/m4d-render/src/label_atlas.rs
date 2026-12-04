@@ -147,6 +147,10 @@ impl LabelAtlas {
         self.layout.slots_per_page as usize * self.layout.max_pages
     }
 
+    pub fn allocated_bytes(&self) -> u64 {
+        (self.pages.len() as u64) * self.layout.bytes_per_page
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }

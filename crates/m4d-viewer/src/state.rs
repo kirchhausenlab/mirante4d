@@ -1,6 +1,8 @@
 pub use crate::camera_state::{OrbitCameraState, SliceGroupState};
 use glam::DVec3;
-use m4d_format::{Manifest, PhysicalUnit, auto_contrast_window, os::system_memory};
+use m4d_format::{
+    Manifest, PhysicalUnit, auto_contrast_window, os::system_memory, telemetry::GpuMemoryInfo,
+};
 use m4d_render::{
     ChannelAppearance, ClipBounds, Colormap, Filtering, JitterMode, LightingParams, PickResult,
     RenderMode, VolumeRenderParams,
@@ -163,6 +165,36 @@ impl MeasurementState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FocusRoiState {
+    pub bounds: ClipBounds,
+    #[serde(skip)]
+    pub draft_bounds: Option<ClipBounds>,
+    pub has_box: bool,
+    pub editing: bool,
+    pub active: bool,
+    pub show_box: bool,
+}
+
+impl FocusRoiState {
+    pub fn display_bounds(&self) -> ClipBounds {
+        self.draft_bounds.unwrap_or(self.bounds).clamped()
+    }
+}
+
+impl Default for FocusRoiState {
+    fn default() -> Self {
+        Self {
+            bounds: ClipBounds::default(),
+            draft_bounds: None,
+            has_box: false,
+            editing: false,
+            active: false,
+            show_box: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryBudgets {
     pub ram_bytes: u64,
@@ -172,11 +204,30 @@ pub struct MemoryBudgets {
 impl MemoryBudgets {
     pub const MIN_RAM_BYTES: u64 = 256 * 1024 * 1024;
     pub const MIN_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+    pub const AUTO_VRAM_MIN_BYTES: u64 = 256 * 1024 * 1024;
+    pub const AUTO_VRAM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
     pub fn auto_detect() -> Self {
+        Self::auto_detect_for_gpu(None)
+    }
+
+    pub fn auto_detect_for_gpu(vram: Option<GpuMemoryInfo>) -> Self {
         let avail_ram = system_memory().available_bytes;
         let ram_bytes = (avail_ram / 4).clamp(512 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
-        let vram_bytes = 4 * 1024 * 1024 * 1024;
+        let vram_bytes = match vram {
+            Some(info) if info.total_bytes > 0 => {
+                let half_total = info.total_bytes / 2;
+                let bounded = match info.used_bytes {
+                    Some(used) => {
+                        let avail = info.total_bytes.saturating_sub(used);
+                        half_total.min((avail.saturating_mul(3)) / 4)
+                    }
+                    None => half_total,
+                };
+                bounded.clamp(Self::AUTO_VRAM_MIN_BYTES, Self::AUTO_VRAM_MAX_BYTES)
+            }
+            _ => (avail_ram / 4).clamp(Self::AUTO_VRAM_MIN_BYTES, 4 * 1024 * 1024 * 1024),
+        };
         Self {
             ram_bytes,
             vram_bytes,
@@ -213,6 +264,7 @@ pub struct ViewerState {
     pub camera: OrbitCameraState,
     pub slices: SliceGroupState,
     pub measurement: MeasurementState,
+    pub focus_roi: FocusRoiState,
     pub hover: Option<PickResult>,
     pub hover_panel: Option<PanelKind>,
     pub hover_dirty_3d: bool,
@@ -306,6 +358,7 @@ impl ViewerState {
             camera: OrbitCameraState::for_manifest(manifest),
             slices,
             measurement: MeasurementState::default(),
+            focus_roi: FocusRoiState::default(),
             hover: None,
             hover_panel: None,
             hover_dirty_3d: false,
@@ -331,6 +384,23 @@ impl ViewerState {
     pub fn effective_physical_unit(&self, manifest: &Manifest) -> Option<PhysicalUnit> {
         self.physical_unit_override
             .or(manifest.preferred_physical_unit)
+    }
+
+    pub fn active_focus_bounds(&self) -> Option<ClipBounds> {
+        (self.focus_roi.active && self.focus_roi.has_box).then_some(self.focus_roi.bounds.clamped())
+    }
+
+    pub fn effective_3d_clip(&self) -> ClipBounds {
+        if let Some(fb) = self.active_focus_bounds() {
+            fb.intersect(self.volume_params.clip)
+        } else {
+            self.volume_params.clip.clamped()
+        }
+    }
+
+    pub fn visible_focus_box(&self) -> Option<ClipBounds> {
+        (self.focus_roi.has_box && (self.focus_roi.show_box || self.focus_roi.editing))
+            .then_some(self.focus_roi.display_bounds())
     }
 
     pub fn mark_all_dirty(&mut self) {

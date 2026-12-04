@@ -1,16 +1,21 @@
+use crate::focus::{focus_bounds_signature, level_brick_range_for_bounds, quantize_focus_bounds};
 use crate::state::{PanelKind, ViewerState};
 use m4d_format::{
     BRICK_CORE_DIM, BrickKey, Manifest, PackageReader, dataset_physical_extent, physical_to_voxel,
 };
-use m4d_render::{CameraView, Projection, SlicePlane};
+use m4d_render::{CameraView, ClipBounds, Projection, SlicePlane};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+type PlanCacheKey = (u32, Vec<u32>, Option<[u32; 6]>);
+
 #[derive(Debug, Default)]
 pub struct PlanBrickCache {
-    key: Option<(u32, Vec<u32>)>,
+    key: Option<PlanCacheKey>,
+    full_key: Option<(u32, Vec<u32>)>,
     non_const_per_lod: Vec<usize>,
     level_bricks: Vec<Option<Arc<Vec<BrickKey>>>>,
+    full_level_bricks: Vec<Option<Arc<Vec<BrickKey>>>>,
 }
 
 impl PlanBrickCache {
@@ -19,27 +24,47 @@ impl PlanBrickCache {
         reader: &PackageReader,
         timepoint: u32,
         visible_channels: &[u32],
+        focus_bounds: Option<ClipBounds>,
     ) {
-        let same = self
-            .key
+        let manifest = reader.manifest();
+        let levels = manifest.levels.len();
+        let same_full = self
+            .full_key
             .as_ref()
             .is_some_and(|(t, ch)| *t == timepoint && ch.as_slice() == visible_channels);
+        if !same_full {
+            self.full_level_bricks = vec![None; levels];
+            self.full_key = Some((timepoint, visible_channels.to_vec()));
+        }
+        let fq = quantize_focus_bounds(focus_bounds);
+        let same = self.key.as_ref().is_some_and(|(t, ch, prev_f)| {
+            *t == timepoint && ch.as_slice() == visible_channels && *prev_f == fq
+        });
         if same {
             return;
         }
-        let levels = reader.manifest().levels.len();
         self.non_const_per_lod.clear();
         self.non_const_per_lod.reserve(levels);
         for lod in 0..levels {
             let cnt = if visible_channels.is_empty() {
                 0
+            } else if fq.is_some() {
+                let (bmin, bmax_excl) =
+                    level_brick_range_for_bounds(manifest, lod as u32, focus_bounds);
+                reader.count_non_constant_bricks_in_range(
+                    timepoint,
+                    lod as u32,
+                    visible_channels,
+                    bmin,
+                    bmax_excl,
+                )
             } else {
                 reader.count_non_constant_bricks(timepoint, lod as u32, visible_channels)
             };
             self.non_const_per_lod.push(cnt);
         }
         self.level_bricks = vec![None; levels];
-        self.key = Some((timepoint, visible_channels.to_vec()));
+        self.key = Some((timepoint, visible_channels.to_vec(), fq));
     }
 
     pub(crate) fn non_const_counts(&self) -> &[usize] {
@@ -52,6 +77,7 @@ impl PlanBrickCache {
         timepoint: u32,
         lod: u32,
         visible_channels: &[u32],
+        focus_bounds: Option<ClipBounds>,
     ) -> Arc<Vec<BrickKey>> {
         let idx = lod as usize;
         if let Some(Some(cached)) = self.level_bricks.get(idx) {
@@ -59,10 +85,48 @@ impl PlanBrickCache {
         }
         let mut bricks = Vec::new();
         if !visible_channels.is_empty() && idx < manifest.levels.len() {
-            collect_volume_bricks(manifest, timepoint, lod, visible_channels, &mut bricks);
+            let (bmin, bmax_excl) = level_brick_range_for_bounds(manifest, lod, focus_bounds);
+            collect_volume_bricks_in_range(
+                timepoint,
+                lod,
+                visible_channels,
+                bmin,
+                bmax_excl,
+                &mut bricks,
+            );
         }
         let arc = Arc::new(bricks);
         if let Some(slot) = self.level_bricks.get_mut(idx) {
+            *slot = Some(Arc::clone(&arc));
+        }
+        arc
+    }
+
+    pub(crate) fn full_level_bricks(
+        &mut self,
+        manifest: &Manifest,
+        timepoint: u32,
+        lod: u32,
+        visible_channels: &[u32],
+    ) -> Arc<Vec<BrickKey>> {
+        let idx = lod as usize;
+        if let Some(Some(cached)) = self.full_level_bricks.get(idx) {
+            return Arc::clone(cached);
+        }
+        let mut bricks = Vec::new();
+        if !visible_channels.is_empty() && idx < manifest.levels.len() {
+            let grid = manifest.levels[idx].brick_grid_xyz();
+            collect_volume_bricks_in_range(
+                timepoint,
+                lod,
+                visible_channels,
+                [0, 0, 0],
+                grid,
+                &mut bricks,
+            );
+        }
+        let arc = Arc::new(bricks);
+        if let Some(slot) = self.full_level_bricks.get_mut(idx) {
             *slot = Some(Arc::clone(&arc));
         }
         arc
@@ -92,6 +156,7 @@ impl Default for PanelViewports {
 pub struct FrameBrickPlan {
     pub timepoint: u32,
     pub visible_channels: Vec<u32>,
+    pub focus_sig: u64,
     pub coarse_lod: Option<u32>,
     pub coarse_bricks: Arc<Vec<BrickKey>>,
     pub slice_visible: [bool; 3],
@@ -145,6 +210,7 @@ impl FrameBrickPlan {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.timepoint.hash(&mut h);
         self.visible_channels.hash(&mut h);
+        self.focus_sig.hash(&mut h);
         self.coarse_lod.hash(&mut h);
         self.tail_floor.hash(&mut h);
         self.slice_visible.hash(&mut h);
@@ -236,10 +302,10 @@ pub fn choose_slice_lod(
 pub fn choose_coarse_base_lod(manifest: &Manifest, visible_channels: usize) -> u32 {
     let ch_count = visible_channels.max(1);
     for (lod, level) in manifest.levels.iter().enumerate() {
-        let grid = level.brick_grid_xyz();
-        let bricks = (grid[0] as usize)
-            .saturating_mul(grid[1] as usize)
-            .saturating_mul(grid[2] as usize)
+        let g = level.brick_grid_xyz();
+        let bricks = (g[0] as usize)
+            .saturating_mul(g[1] as usize)
+            .saturating_mul(g[2] as usize)
             .saturating_mul(ch_count);
         if bricks <= 48 {
             return lod as u32;
@@ -287,20 +353,40 @@ pub fn choose_volume_lod(
             }
         })
         .collect();
-    choose_volume_lod_with_counts(manifest, &counts, view, opts)
+    choose_volume_lod_with_counts(manifest, &counts, view, opts, None)
 }
 
-fn view_world_per_px(manifest: &Manifest, view: &CameraView) -> f64 {
+fn view_world_per_px(
+    manifest: &Manifest,
+    view: &CameraView,
+    focus_bounds: Option<ClipBounds>,
+) -> f64 {
     let vp_w = f64::from(view.viewport[0].max(1));
     let vp_h = f64::from(view.viewport[1].max(1));
+    let extent = dataset_physical_extent(manifest);
+    let (bmin, bmax) = if let Some(fb) = focus_bounds.map(ClipBounds::clamped) {
+        (
+            glam::DVec3::new(
+                extent.x * fb.min_norm[0],
+                extent.y * fb.min_norm[1],
+                extent.z * fb.min_norm[2],
+            ),
+            glam::DVec3::new(
+                extent.x * fb.max_norm[0],
+                extent.y * fb.max_norm[1],
+                extent.z * fb.max_norm[2],
+            ),
+        )
+    } else {
+        (glam::DVec3::ZERO, extent)
+    };
     match view.projection {
         Projection::Orthographic { half_height } => (2.0 * half_height) / vp_h,
         Projection::Perspective { vertical_fov_rad } => {
-            let extent = dataset_physical_extent(manifest);
             let nearest = glam::DVec3::new(
-                view.eye_world.x.clamp(0.0, extent.x),
-                view.eye_world.y.clamp(0.0, extent.y),
-                view.eye_world.z.clamp(0.0, extent.z),
+                view.eye_world.x.clamp(bmin.x, bmax.x),
+                view.eye_world.y.clamp(bmin.y, bmax.y),
+                view.eye_world.z.clamp(bmin.z, bmax.z),
             );
             let dist = (nearest - view.eye_world)
                 .dot(view.forward())
@@ -314,11 +400,10 @@ fn view_world_per_px(manifest: &Manifest, view: &CameraView) -> f64 {
             tan_bottom,
             tan_top,
         } => {
-            let extent = dataset_physical_extent(manifest);
             let nearest = glam::DVec3::new(
-                view.eye_world.x.clamp(0.0, extent.x),
-                view.eye_world.y.clamp(0.0, extent.y),
-                view.eye_world.z.clamp(0.0, extent.z),
+                view.eye_world.x.clamp(bmin.x, bmax.x),
+                view.eye_world.y.clamp(bmin.y, bmax.y),
+                view.eye_world.z.clamp(bmin.z, bmax.z),
             );
             let dist = (nearest - view.eye_world)
                 .dot(view.forward())
@@ -336,8 +421,9 @@ fn choose_volume_lod_with_counts(
     non_const_per_lod: &[usize],
     view: &CameraView,
     opts: VolumeLodOptions,
+    focus_bounds: Option<ClipBounds>,
 ) -> u32 {
-    choose_volume_lod_for_views(manifest, non_const_per_lod, &[view], opts)
+    choose_volume_lod_for_views(manifest, non_const_per_lod, &[view], opts, focus_bounds)
 }
 
 pub(crate) fn choose_volume_lod_for_views(
@@ -345,6 +431,7 @@ pub(crate) fn choose_volume_lod_for_views(
     non_const_per_lod: &[usize],
     views: &[&CameraView],
     opts: VolumeLodOptions,
+    focus_bounds: Option<ClipBounds>,
 ) -> u32 {
     let usable_slots = if opts.is_playing && !opts.quality_preference {
         (((opts.atlas_slot_capacity * 3) / 4) / opts.horizon_frames.max(2)).clamp(1, 160)
@@ -361,7 +448,7 @@ pub(crate) fn choose_volume_lod_for_views(
 
     let world_per_px = views
         .iter()
-        .map(|v| view_world_per_px(manifest, v))
+        .map(|v| view_world_per_px(manifest, v, focus_bounds))
         .fold(f64::INFINITY, f64::min);
     let world_per_px = if world_per_px.is_finite() {
         world_per_px
@@ -429,11 +516,13 @@ pub fn compile_frame_plan_cached(
         .filter_map(|(i, c)| c.visible.then_some(i as u32))
         .collect();
 
-    brick_cache.ensure(reader, timepoint, &visible_channels);
+    let focus_bounds = state.active_focus_bounds();
+    let focus_sig = focus_bounds_signature(manifest, focus_bounds);
+    brick_cache.ensure(reader, timepoint, &visible_channels, focus_bounds);
 
     let (coarse_lod, coarse_bricks) = if !visible_channels.is_empty() && manifest.levels.len() > 1 {
         let clod = choose_coarse_base_lod(manifest, visible_channels.len());
-        let bricks = brick_cache.level_bricks(manifest, timepoint, clod, &visible_channels);
+        let bricks = brick_cache.full_level_bricks(manifest, timepoint, clod, &visible_channels);
         (Some(clod), bricks)
     } else {
         (None, Arc::new(Vec::new()))
@@ -500,13 +589,20 @@ pub fn compile_frame_plan_cached(
                 horizon_frames,
                 previous_lod: previous_volume_lod,
             },
+            focus_bounds,
         )
     } else {
         manifest.levels.len().saturating_sub(1) as u32
     };
 
     let volume_bricks = if show_3d && !visible_channels.is_empty() {
-        brick_cache.level_bricks(manifest, timepoint, volume_lod, &visible_channels)
+        brick_cache.level_bricks(
+            manifest,
+            timepoint,
+            volume_lod,
+            &visible_channels,
+            focus_bounds,
+        )
     } else {
         Arc::new(Vec::new())
     };
@@ -525,7 +621,8 @@ pub fn compile_frame_plan_cached(
     if let Some(floor) = tail_floor {
         let max_lod = manifest.levels.len().saturating_sub(1) as u32;
         for lod in (floor..=max_lod).rev() {
-            let bricks = brick_cache.level_bricks(manifest, timepoint, lod, &visible_channels);
+            let bricks =
+                brick_cache.level_bricks(manifest, timepoint, lod, &visible_channels, focus_bounds);
             tail_levels.push((lod, bricks));
         }
     }
@@ -533,6 +630,7 @@ pub fn compile_frame_plan_cached(
     FrameBrickPlan {
         timepoint,
         visible_channels,
+        focus_sig,
         coarse_lod,
         coarse_bricks,
         slice_visible,
@@ -648,19 +746,18 @@ pub fn collect_slice_bricks(
     }
 }
 
-fn collect_volume_bricks(
-    manifest: &Manifest,
+fn collect_volume_bricks_in_range(
     t: u32,
     lod: u32,
     visible_channels: &[u32],
+    bmin: [u32; 3],
+    bmax_excl: [u32; 3],
     out: &mut Vec<BrickKey>,
 ) {
-    let level = &manifest.levels[lod as usize];
-    let grid = level.brick_grid_xyz();
     for &c in visible_channels {
-        for bz in 0..grid[2] {
-            for by in 0..grid[1] {
-                for bx in 0..grid[0] {
+        for bz in bmin[2]..bmax_excl[2] {
+            for by in bmin[1]..bmax_excl[1] {
+                for bx in bmin[0]..bmax_excl[0] {
                     out.push(BrickKey {
                         t,
                         c,

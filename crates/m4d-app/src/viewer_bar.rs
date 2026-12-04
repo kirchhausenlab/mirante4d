@@ -1,6 +1,7 @@
 use crate::config::ThemeMode;
 use crate::icons::{Icon, icon_button};
 use crate::intensity_window::format_source_value;
+use crate::resource_ui::{ResourceViewData, show_resource_popover_button};
 use crate::start_ui::format_spacing;
 use crate::theme::{UiPalette, UiSurface, semibold_text};
 use crate::widgets::srgb_to_color32;
@@ -13,8 +14,9 @@ use m4d_viewer::{
 use std::time::Instant;
 
 pub enum TopBarAction {
+    NewTab,
     OpenAnother,
-    ReturnFrontPage,
+    CloseTab,
     Quit,
     Screenshot,
     ToggleTheme,
@@ -36,8 +38,10 @@ pub fn show_menu_bar(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     theme: ThemeMode,
-) -> Option<TopBarAction> {
+    resources: &ResourceViewData,
+) -> (Option<TopBarAction>, bool) {
     let mut action = None;
+    let mut resource_open = false;
     let pal = UiPalette::from_visuals(ui.visuals());
 
     ui.horizontal(|ui| {
@@ -84,12 +88,16 @@ pub fn show_menu_bar(
                 action = Some(TopBarAction::Screenshot);
                 ui.close();
             }
+            if ui.button("New tab").clicked() {
+                action = Some(TopBarAction::NewTab);
+                ui.close();
+            }
             if ui.button("Open another dataset...").clicked() {
                 action = Some(TopBarAction::OpenAnother);
                 ui.close();
             }
-            if ui.button("Return to front page").clicked() {
-                action = Some(TopBarAction::ReturnFrontPage);
+            if ui.button("Close tab").clicked() {
+                action = Some(TopBarAction::CloseTab);
                 ui.close();
             }
             ui.separator();
@@ -197,6 +205,7 @@ pub fn show_menu_bar(
             if icon_button(ui, icon, 26.0, false, true, tip).clicked() {
                 action = Some(TopBarAction::ToggleTheme);
             }
+            resource_open = show_resource_popover_button(ui, "viewer-resources", resources, 26.0);
             if ui.button("Reset View").clicked() {
                 session.dispatch(ViewerCommand::ResetViewAll);
             }
@@ -206,7 +215,7 @@ pub fn show_menu_bar(
         });
     });
 
-    action
+    (action, resource_open)
 }
 
 pub fn show_readouts_bar(
@@ -367,9 +376,14 @@ pub fn show_readouts_bar(
                 );
                 ui.separator();
             }
-            let vol_str = match report.resident_volume_lod {
+            let vol_base = match report.resident_volume_lod {
                 Some(res) => format!("3D:L{} (Res L{})", report.volume_lod, res),
                 None => format!("3D:L{}", report.volume_lod),
+            };
+            let vol_str = if report.focus_active {
+                format!("Focus {vol_base}")
+            } else {
+                vol_base
             };
             let lod_text = if let Some((l2, l3)) = report.seg_label_lods {
                 let seg_str = if l2 == l3 {
@@ -387,12 +401,25 @@ pub fn show_readouts_bar(
                     report.slice_lods[0], report.slice_lods[1], report.slice_lods[2]
                 )
             };
-            ui.label(
-                RichText::new(lod_text)
-                    .monospace()
-                    .size(11.5)
-                    .color(pal.text_secondary),
-            );
+            ui.label(RichText::new(lod_text).monospace().size(11.5).color(
+                if report.focus_active {
+                    pal.indicator
+                } else {
+                    pal.text_secondary
+                },
+            ));
+            if report.focus_active {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Exit Focus").size(11.5))
+                            .min_size(Vec2::new(66.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    session.dispatch(ViewerCommand::SetFocusRoiActive(false));
+                }
+                ui.separator();
+            }
         });
     });
 }

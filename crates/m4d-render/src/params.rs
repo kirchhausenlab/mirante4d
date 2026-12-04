@@ -151,6 +151,43 @@ impl Default for ClipBounds {
     }
 }
 
+impl ClipBounds {
+    pub fn clamped(self) -> Self {
+        let mut min_norm = [0.0; 3];
+        let mut max_norm = [1.0; 3];
+        for i in 0..3 {
+            let lo = self.min_norm[i].clamp(0.0, 1.0);
+            let hi = self.max_norm[i].clamp(lo, 1.0);
+            min_norm[i] = lo;
+            max_norm[i] = hi;
+        }
+        Self { min_norm, max_norm }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        let a = self.clamped();
+        let b = other.clamped();
+        let mut min_norm = [0.0; 3];
+        let mut max_norm = [1.0; 3];
+        for i in 0..3 {
+            let lo = a.min_norm[i].max(b.min_norm[i]);
+            let hi = a.max_norm[i].min(b.max_norm[i]).max(lo);
+            min_norm[i] = lo;
+            max_norm[i] = hi;
+        }
+        Self { min_norm, max_norm }
+    }
+
+    pub fn is_full(self) -> bool {
+        self.min_norm[0] <= 1e-6
+            && self.min_norm[1] <= 1e-6
+            && self.min_norm[2] <= 1e-6
+            && self.max_norm[0] >= 1.0 - 1e-6
+            && self.max_norm[1] >= 1.0 - 1e-6
+            && self.max_norm[2] >= 1.0 - 1e-6
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LightingParams {
     pub direction_view: [f32; 3],
@@ -264,6 +301,8 @@ pub struct VolumeRenderParams {
     pub clip_plane: Option<[f64; 4]>,
     #[serde(default)]
     pub passthrough_alpha: bool,
+    #[serde(default)]
+    pub focus_box: Option<ClipBounds>,
 }
 
 impl Default for VolumeRenderParams {
@@ -284,6 +323,7 @@ impl Default for VolumeRenderParams {
             foveation: FoveationParams::default(),
             clip_plane: None,
             passthrough_alpha: false,
+            focus_box: None,
         }
     }
 }

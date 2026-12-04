@@ -3,6 +3,7 @@ use crate::dialogs::DialogResult;
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
 use crate::start_ui::{OpenPreviewState, StartAction, detect_dropped_package, show_start_screen};
+use crate::tabs::TabContent;
 use crate::theme::UiPalette;
 use egui::{Pos2, Rect, Sense, Stroke, TextureId, Vec2};
 use m4d_render::{GpuContext, OffscreenTarget};
@@ -62,18 +63,36 @@ impl AppUi {
         import_active: bool,
     ) {
         if let Some(dropped) = detect_dropped_package(ctx) {
-            match OpenPreviewState::inspect(dropped) {
-                Ok(prev) => {
-                    self.open_preview = Some(prev);
-                    self.import_wizard.open = false;
-                    self.status_error = None;
+            if self.active_tab_is_preprocessing() {
+                self.request_open_in_new_tab(gpu, &dropped);
+            } else if !self.check_and_flag_duplicate(&dropped) {
+                match OpenPreviewState::inspect(dropped) {
+                    Ok(prev) => {
+                        if let Some(TabContent::Start {
+                            open_preview,
+                            import_wizard,
+                            ..
+                        }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                        {
+                            *open_preview = Some(prev);
+                            import_wizard.open = false;
+                        }
+                        self.status_error = None;
+                    }
+                    Err(e) => self.status_error = Some(e),
                 }
-                Err(e) => self.status_error = Some(e),
             }
         }
         let pal = UiPalette::for_mode(self.config.theme);
-        if self.import_wizard.open {
+        let resources = self.resource_view_data(gpu);
+        let is_import_open = matches!(
+            self.tabs.get(self.active_tab).map(|t| &t.content),
+            Some(TabContent::Start { import_wizard, .. }) if import_wizard.open
+        );
+        if is_import_open {
             let mut import_act = None;
+            let mut res_open = false;
+            let mut still_running = false;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -81,13 +100,26 @@ impl AppUi {
                         .inner_margin(egui::Margin::same(16)),
                 )
                 .show(ui, |ui| {
-                    import_act = show_import_wizard(
-                        ui,
-                        &mut self.import_wizard,
-                        &mut self.config,
-                        &mut self.start_settings_open,
-                    );
+                    if let Some(TabContent::Start {
+                        import_wizard,
+                        settings_open,
+                        ..
+                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        let (act, ro) = show_import_wizard(
+                            ui,
+                            import_wizard,
+                            &mut self.config,
+                            settings_open,
+                            &resources,
+                        );
+                        import_act = act;
+                        res_open = ro;
+                        still_running = import_wizard.running.is_some();
+                    }
                 });
+            self.telemetry_visible = res_open;
+            self.telemetry.set_active(res_open);
             if let Some(act) = import_act {
                 match act {
                     ImportUiAction::PickChannelFile(idx) => {
@@ -113,8 +145,14 @@ impl AppUi {
                         );
                     }
                     ImportUiAction::OpenPackaged(path) => {
-                        self.import_wizard.open = false;
-                        if let Err(err) = self.open_package(gpu, &path) {
+                        if let Some(TabContent::Start { import_wizard, .. }) =
+                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                        {
+                            import_wizard.open = false;
+                        }
+                        if let Err(err) = self.open_package(gpu, &path)
+                            && self.duplicate_notice.is_none()
+                        {
                             self.status_error = Some(err);
                         }
                     }
@@ -122,11 +160,15 @@ impl AppUi {
                         self.toggle_theme();
                     }
                     ImportUiAction::Close => {
-                        self.import_wizard.open = false;
+                        if let Some(TabContent::Start { import_wizard, .. }) =
+                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                        {
+                            import_wizard.open = false;
+                        }
                     }
                 }
             }
-            self.needs_repaint = import_active || self.import_wizard.running.is_some();
+            self.needs_repaint = import_active || still_running;
             return;
         }
 
@@ -135,6 +177,7 @@ impl AppUi {
             gpu.capabilities.adapter_name, gpu.capabilities.backend
         );
         let mut action = None;
+        let mut res_open = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -142,15 +185,27 @@ impl AppUi {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ui, |ui| {
-                action = show_start_screen(
-                    ui,
-                    &mut self.config,
-                    self.open_preview.as_ref(),
-                    &mut self.start_settings_open,
-                    &gpu_label,
-                    self.status_error.as_deref(),
-                );
+                if let Some(TabContent::Start {
+                    open_preview,
+                    settings_open,
+                    ..
+                }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                {
+                    let (act, ro) = show_start_screen(
+                        ui,
+                        &mut self.config,
+                        open_preview.as_ref(),
+                        settings_open,
+                        &gpu_label,
+                        self.status_error.as_deref(),
+                        &resources,
+                    );
+                    action = act;
+                    res_open = ro;
+                }
             });
+        self.telemetry_visible = res_open;
+        self.telemetry.set_active(res_open);
         if let Some(act) = action {
             match act {
                 StartAction::OpenDialog => {
@@ -159,23 +214,41 @@ impl AppUi {
                         self.dialog_ch.tx.clone(),
                     );
                 }
-                StartAction::PreviewPath(path) => match OpenPreviewState::inspect(path) {
-                    Ok(prev) => {
-                        self.open_preview = Some(prev);
-                        self.status_error = None;
+                StartAction::PreviewPath(path) => {
+                    if !self.check_and_flag_duplicate(&path) {
+                        match OpenPreviewState::inspect(path) {
+                            Ok(prev) => {
+                                if let Some(TabContent::Start { open_preview, .. }) =
+                                    self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                                {
+                                    *open_preview = Some(prev);
+                                }
+                                self.status_error = None;
+                            }
+                            Err(e) => self.status_error = Some(e),
+                        }
                     }
-                    Err(e) => self.status_error = Some(e),
-                },
+                }
                 StartAction::LoadPreviewed(path) => {
-                    if let Err(err) = self.open_package(gpu, &path) {
+                    if let Err(err) = self.open_package(gpu, &path)
+                        && self.duplicate_notice.is_none()
+                    {
                         self.status_error = Some(err);
                     }
                 }
                 StartAction::CancelPreview => {
-                    self.open_preview = None;
+                    if let Some(TabContent::Start { open_preview, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        *open_preview = None;
+                    }
                 }
                 StartAction::OpenImport => {
-                    self.import_wizard.open = true;
+                    if let Some(TabContent::Start { import_wizard, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        import_wizard.open = true;
+                    }
                     self.status_error = None;
                 }
                 StartAction::ToggleTheme => {

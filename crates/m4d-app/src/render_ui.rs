@@ -1,4 +1,6 @@
 use crate::config::AppConfig;
+use crate::focus_ui::show_focus_section;
+use crate::resource_ui::{ResourceViewData, show_resource_usage_block};
 use crate::theme::{UiPalette, UiSurface, section_heading};
 use crate::widgets::{
     labeled_row, labeled_slider_f32, labeled_slider_u32, segmented_button, show_dual_range_slider,
@@ -19,6 +21,7 @@ pub fn show_render_tab(
     session: &mut ViewerSession,
     config: &mut AppConfig,
     surface: UiSurface,
+    atlas_slot_capacity: usize,
 ) {
     let pal = UiPalette::from_visuals(ui.visuals());
     let vp = session.state().volume_params;
@@ -311,6 +314,12 @@ pub fn show_render_tab(
         }
     });
 
+    if surface == UiSurface::Desktop {
+        ui.add_space(6.0);
+        ui.separator();
+        show_focus_section(ui, session, atlas_slot_capacity);
+    }
+
     ui.add_space(6.0);
     ui.separator();
     section_heading(ui, "ISO lighting");
@@ -383,6 +392,7 @@ pub fn show_settings_tab(
     config: &mut AppConfig,
     now: Instant,
     surface: UiSurface,
+    resources: Option<&ResourceViewData>,
 ) -> Option<SettingsAction> {
     let mut action = None;
 
@@ -459,24 +469,6 @@ pub fn show_settings_tab(
         session.dispatch(ViewerCommand::SetHoverRadius(hover_r));
     }
 
-    if surface == UiSurface::Desktop {
-        ui.add_space(6.0);
-        ui.separator();
-        section_heading(ui, "Memory");
-        let mut budgets = session.state().budgets;
-        if show_memory_controls(ui, &mut budgets, &mut config.auto_memory) {
-            session.dispatch(ViewerCommand::SetBudgets {
-                ram_bytes: budgets.ram_bytes,
-                vram_bytes: budgets.vram_bytes,
-            });
-            config.budgets = budgets;
-            config.save();
-            action = Some(SettingsAction::ApplyBudgets {
-                vram_bytes: budgets.vram_bytes,
-            });
-        }
-    }
-
     if session.state().timepoint_count > 1 {
         ui.add_space(6.0);
         ui.separator();
@@ -518,6 +510,29 @@ pub fn show_settings_tab(
                     .set_preference(PlaybackPreference::Quality);
             }
         });
+    }
+
+    if surface == UiSurface::Desktop {
+        ui.add_space(6.0);
+        ui.separator();
+        section_heading(ui, "Memory");
+        let mut budgets = session.state().budgets;
+        let detected_vram = resources.and_then(|r| r.detected_vram);
+        if show_memory_controls(ui, &mut budgets, &mut config.auto_memory, detected_vram) {
+            session.dispatch(ViewerCommand::SetBudgets {
+                ram_bytes: budgets.ram_bytes,
+                vram_bytes: budgets.vram_bytes,
+            });
+            config.budgets = budgets;
+            config.save();
+            action = Some(SettingsAction::ApplyBudgets {
+                vram_bytes: budgets.vram_bytes,
+            });
+        }
+        if let Some(res) = resources {
+            ui.add_space(6.0);
+            show_resource_usage_block(ui, res);
+        }
     }
 
     action

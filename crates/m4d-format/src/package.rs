@@ -97,6 +97,37 @@ impl PackageReader {
         total
     }
 
+    pub fn count_non_constant_bricks_in_range(
+        &self,
+        t: u32,
+        lod: u32,
+        channels: &[u32],
+        bmin: [u32; 3],
+        bmax_excl: [u32; 3],
+    ) -> usize {
+        let mut total = 0usize;
+        for &c in channels {
+            for bz in bmin[2]..bmax_excl[2] {
+                for by in bmin[1]..bmax_excl[1] {
+                    for bx in bmin[0]..bmax_excl[0] {
+                        let key = BrickKey {
+                            t,
+                            c,
+                            lod,
+                            bx,
+                            by,
+                            bz,
+                        };
+                        if self.index.lookup(key).is_ok_and(|rec| !rec.is_constant()) {
+                            total = total.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
     pub fn read_brick_raw_bytes(&self, key: BrickKey) -> Result<Option<Vec<u8>>, FormatError> {
         let record = self.index.lookup(key)?;
         if record.is_constant() {

@@ -4,6 +4,7 @@ use crate::compile::{
     FrameBrickPlan, FramePlanOptions, PanelViewports, PlanBrickCache, compile_frame_plan,
     compile_frame_plan_cached,
 };
+use crate::focus::FocusEstimateCache;
 use crate::playback::{PlaybackController, PlaybackPhase, PlaybackPreference};
 use crate::residency::{ResidencyManager, ResidencyStats, StageOptions};
 use crate::state::{INTERACTIVE_RES_SCALE, MemoryBudgets, PanelKind, ViewerState};
@@ -29,23 +30,25 @@ pub struct FrameReport {
     pub needs_repaint: bool,
     pub playback_phase: PlaybackPhase,
     pub displayed_timepoint: u32,
+    pub focus_active: bool,
 }
 
 pub struct ViewerSession {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     pub(crate) reader: Arc<PackageReader>,
     pub(crate) state: ViewerState,
     pub(crate) residency: ResidencyManager,
     pub(crate) playback: PlaybackController,
-    histograms: Vec<Vec<u64>>,
-    auto_contrast_stage: Vec<usize>,
+    pub(crate) histograms: Vec<Vec<u64>>,
+    pub(crate) auto_contrast_stage: Vec<usize>,
     pub(crate) last_published_volume_lod: u32,
     pub(crate) last_target_volume_lod: Option<u32>,
     pub(crate) plan_cache: PlanBrickCache,
+    pub(crate) focus_estimate_cache: FocusEstimateCache,
     pub(crate) annotations: AnnotationBridge,
-    opened_at: Instant,
-    last_track_pulse: Instant,
-    motion_3d_until: Option<Instant>,
+    pub(crate) opened_at: Instant,
+    pub(crate) last_track_pulse: Instant,
+    pub(crate) motion_3d_until: Option<Instant>,
 }
 
 impl ViewerSession {
@@ -68,6 +71,7 @@ impl ViewerSession {
             last_published_volume_lod: 0,
             last_target_volume_lod: None,
             plan_cache: PlanBrickCache::default(),
+            focus_estimate_cache: FocusEstimateCache::default(),
             annotations,
             opened_at: Instant::now(),
             last_track_pulse: Instant::now(),
@@ -122,6 +126,10 @@ impl ViewerSession {
         self.annotations.mark_clean_close();
     }
 
+    pub fn has_undo_or_redo(&self) -> bool {
+        self.annotations.has_undo_or_redo()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -152,6 +160,10 @@ impl ViewerSession {
 
     pub fn last_published_volume_lod(&self) -> u32 {
         self.last_published_volume_lod
+    }
+
+    pub fn ram_used_bytes(&self) -> u64 {
+        self.residency.ram_used_bytes()
     }
 
     pub fn histogram(&self, ch: usize) -> &[u64] {
@@ -235,7 +247,18 @@ impl ViewerSession {
                 | ViewerCommand::FlipFourPanel
                 | ViewerCommand::SetChannelVisible { .. }
                 | ViewerCommand::SetShowSlicePlanes3D(_)
-        );
+                | ViewerCommand::SetFocusRoiActive(_)
+                | ViewerCommand::ClearFocusRoi
+        ) || (self.state.focus_roi.active
+            && (matches!(
+                cmd,
+                ViewerCommand::SetFocusRoiBounds(_)
+                    | ViewerCommand::PlaceFocusRoiAt { .. }
+                    | ViewerCommand::CopyClipToFocusRoi
+            ) || (matches!(
+                cmd,
+                ViewerCommand::CommitFocusRoiBounds | ViewerCommand::SetFocusRoiEditing(false)
+            ) && self.state.focus_roi.draft_bounds.is_some())));
         if let ViewerCommand::SetChannelWindow { ch, .. } = cmd
             && let Some(slot) = self.auto_contrast_stage.get_mut(ch)
         {
@@ -323,13 +346,14 @@ impl ViewerSession {
                     section_planes.push(self.state.slices.to_slice_plane(sk, viewport));
                 }
             }
+            let effective_clip = self.state.effective_3d_clip();
             let query = m4d_render::VolumePickQuery {
                 view: &view,
                 pixel: [px, py],
                 timepoint: t,
                 lod,
                 filtering: self.state.volume_params.filtering,
-                clip: &self.state.volume_params.clip,
+                clip: &effective_clip,
                 clip_plane: self.state.volume_params.clip_plane,
                 appearances: &self.state.channels,
                 pick_labels,
@@ -626,6 +650,8 @@ impl ViewerSession {
                     .build_track_geometry(displayed_t, self.pulse_phase_secs(now));
                 lines.extend(track_lines);
                 let mut vparams = self.state.volume_params;
+                vparams.clip = self.state.effective_3d_clip();
+                vparams.focus_box = self.state.visible_focus_box();
                 vparams.axes_origin_world = Some(self.state.slices.cursor_world);
                 renderer.render_volume(
                     gpu,
@@ -680,6 +706,7 @@ impl ViewerSession {
             needs_repaint,
             playback_phase: self.playback.phase(),
             displayed_timepoint: displayed_t,
+            focus_active: self.state.focus_roi.active && self.state.focus_roi.has_box,
         }
     }
 }

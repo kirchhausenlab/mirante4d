@@ -1,5 +1,6 @@
 use crate::theme::UiPalette;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+use m4d_format::telemetry::GpuMemoryInfo;
 use m4d_viewer::MemoryBudgets;
 
 pub const COLOR_PRESETS: [(&str, [f32; 3]); 7] = [
@@ -506,6 +507,7 @@ pub fn show_memory_controls(
     ui: &mut egui::Ui,
     budgets: &mut MemoryBudgets,
     auto_memory: &mut bool,
+    detected_vram: Option<GpuMemoryInfo>,
 ) -> bool {
     let mut changed = false;
     let mut vram_gb = budgets.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -515,7 +517,7 @@ pub fn show_memory_controls(
         if ui
             .add(
                 egui::DragValue::new(&mut vram_gb)
-                    .range(0.25..=32.0)
+                    .range(0.25..=16.0)
                     .speed(0.1)
                     .fixed_decimals(2),
             )
@@ -531,7 +533,7 @@ pub fn show_memory_controls(
         if ui
             .add(
                 egui::DragValue::new(&mut ram_gb)
-                    .range(0.5..=128.0)
+                    .range(0.5..=512.0)
                     .speed(0.25)
                     .fixed_decimals(2),
             )
@@ -543,17 +545,8 @@ pub fn show_memory_controls(
             changed = true;
         }
     });
-    let is_auto = *auto_memory && *budgets == MemoryBudgets::auto_detect();
-    let auto_lbl = if is_auto {
-        format!("Automatic ({:.1} / {:.1} GB)", vram_gb, ram_gb)
-    } else {
-        "Automatic".to_string()
-    };
-    if ui
-        .add_enabled(!is_auto, egui::Button::new(auto_lbl))
-        .clicked()
-    {
-        *budgets = MemoryBudgets::auto_detect();
+    if ui.button("Automatic").clicked() {
+        *budgets = MemoryBudgets::auto_detect_for_gpu(detected_vram);
         *auto_memory = true;
         changed = true;
     }

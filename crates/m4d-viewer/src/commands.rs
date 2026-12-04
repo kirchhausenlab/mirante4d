@@ -117,6 +117,18 @@ pub enum ViewerCommand {
     SetBackground(BackgroundPreset),
     SetClipBounds(ClipBounds),
     ResetClipBounds,
+    SetFocusRoiBounds(ClipBounds),
+    SetFocusRoiDraftBounds(ClipBounds),
+    CommitFocusRoiBounds,
+    PlaceFocusRoiAt {
+        center_world: DVec3,
+        half_extent_norm: [f64; 3],
+    },
+    SetFocusRoiEditing(bool),
+    SetFocusRoiActive(bool),
+    SetFocusRoiShowBox(bool),
+    CopyClipToFocusRoi,
+    ClearFocusRoi,
     SetLighting(LightingParams),
     SetSamplingRate(f32),
     SetMaxSteps(u32),
@@ -257,7 +269,19 @@ pub fn apply_command(
             state.mark_all_dirty();
         }
         ViewerCommand::Zoom3D { factor } => {
-            state.camera.zoom(factor, diag * 0.02, diag * 25.0);
+            let active_diag = if let Some(fb) = state.active_focus_bounds() {
+                let fext = DVec3::new(
+                    extent.x * (fb.max_norm[0] - fb.min_norm[0]).max(1e-4),
+                    extent.y * (fb.max_norm[1] - fb.min_norm[1]).max(1e-4),
+                    extent.z * (fb.max_norm[2] - fb.min_norm[2]).max(1e-4),
+                );
+                fext.length().max(1e-3)
+            } else {
+                diag
+            };
+            state
+                .camera
+                .zoom(factor, active_diag * 0.02, diag.max(active_diag) * 25.0);
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::MoveCameraLocal { local_xyz, dt } => {
@@ -280,15 +304,55 @@ pub fn apply_command(
         }
         ViewerCommand::Snap3DAxis(axis) => {
             state.camera.snap_axis(axis, manifest);
+            if let Some(fb) = state.active_focus_bounds() {
+                let bmin = DVec3::new(
+                    extent.x * fb.min_norm[0],
+                    extent.y * fb.min_norm[1],
+                    extent.z * fb.min_norm[2],
+                );
+                let bmax = DVec3::new(
+                    extent.x * fb.max_norm[0],
+                    extent.y * fb.max_norm[1],
+                    extent.z * fb.max_norm[2],
+                );
+                state.camera.center_on((bmin + bmax) * 0.5);
+            }
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetCamera => {
             state.camera = crate::state::OrbitCameraState::for_manifest(manifest);
+            if let Some(fb) = state.active_focus_bounds() {
+                let bmin = DVec3::new(
+                    extent.x * fb.min_norm[0],
+                    extent.y * fb.min_norm[1],
+                    extent.z * fb.min_norm[2],
+                );
+                let bmax = DVec3::new(
+                    extent.x * fb.max_norm[0],
+                    extent.y * fb.max_norm[1],
+                    extent.z * fb.max_norm[2],
+                );
+                state.camera.frame_bounds(bmin, bmax);
+            }
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetViewAll => {
             state.camera = crate::state::OrbitCameraState::for_manifest(manifest);
             state.slices = crate::state::SliceGroupState::for_manifest(manifest);
+            if let Some(fb) = state.active_focus_bounds() {
+                let bmin = DVec3::new(
+                    extent.x * fb.min_norm[0],
+                    extent.y * fb.min_norm[1],
+                    extent.z * fb.min_norm[2],
+                );
+                let bmax = DVec3::new(
+                    extent.x * fb.max_norm[0],
+                    extent.y * fb.max_norm[1],
+                    extent.z * fb.max_norm[2],
+                );
+                state.camera.frame_bounds(bmin, bmax);
+                state.slices.center_on((bmin + bmax) * 0.5, manifest);
+            }
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_all_dirty();
         }
@@ -497,6 +561,108 @@ pub fn apply_command(
             state.volume_params.clip = ClipBounds::default();
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
+        ViewerCommand::SetFocusRoiBounds(bounds) => {
+            state.focus_roi.bounds = bounds.clamped();
+            state.focus_roi.draft_bounds = None;
+            state.focus_roi.has_box = true;
+            state.mark_all_dirty();
+        }
+        ViewerCommand::SetFocusRoiDraftBounds(bounds) => {
+            state.focus_roi.draft_bounds = Some(bounds.clamped());
+            state.focus_roi.has_box = true;
+            state.mark_all_dirty();
+        }
+        ViewerCommand::CommitFocusRoiBounds => {
+            if let Some(draft) = state.focus_roi.draft_bounds.take() {
+                state.focus_roi.bounds = draft.clamped();
+                state.focus_roi.has_box = true;
+                state.mark_all_dirty();
+            }
+        }
+        ViewerCommand::PlaceFocusRoiAt {
+            center_world,
+            half_extent_norm,
+        } => {
+            let mut min_norm = [0.0; 3];
+            let mut max_norm = [1.0; 3];
+            let ext_arr = [extent.x.max(1e-9), extent.y.max(1e-9), extent.z.max(1e-9)];
+            let c_arr = [center_world.x, center_world.y, center_world.z];
+            for i in 0..3 {
+                let half = half_extent_norm[i].clamp(0.01, 0.5);
+                let span = (half * 2.0).min(1.0);
+                let cn = (c_arr[i] / ext_arr[i]).clamp(0.0, 1.0);
+                let mut lo = (cn - half).clamp(0.0, 1.0 - span);
+                let hi = (lo + span).min(1.0);
+                lo = (hi - span).max(0.0);
+                min_norm[i] = lo;
+                max_norm[i] = hi;
+            }
+            state.focus_roi.bounds = ClipBounds { min_norm, max_norm };
+            state.focus_roi.draft_bounds = None;
+            state.focus_roi.has_box = true;
+            state.focus_roi.show_box = true;
+            state.mark_all_dirty();
+        }
+        ViewerCommand::SetFocusRoiEditing(editing) => {
+            if state.focus_roi.editing != editing {
+                state.focus_roi.editing = editing;
+                if editing {
+                    state.measurement.active = false;
+                } else if let Some(draft) = state.focus_roi.draft_bounds.take() {
+                    state.focus_roi.bounds = draft.clamped();
+                }
+                state.mark_all_dirty();
+            }
+        }
+        ViewerCommand::SetFocusRoiActive(active) => {
+            if active && state.focus_roi.has_box {
+                if let Some(draft) = state.focus_roi.draft_bounds.take() {
+                    state.focus_roi.bounds = draft.clamped();
+                }
+                state.focus_roi.active = true;
+                state.focus_roi.editing = false;
+                let fb = state.focus_roi.bounds.clamped();
+                let bmin = DVec3::new(
+                    extent.x * fb.min_norm[0],
+                    extent.y * fb.min_norm[1],
+                    extent.z * fb.min_norm[2],
+                );
+                let bmax = DVec3::new(
+                    extent.x * fb.max_norm[0],
+                    extent.y * fb.max_norm[1],
+                    extent.z * fb.max_norm[2],
+                );
+                state.camera.frame_bounds(bmin, bmax);
+                state.slices.center_on((bmin + bmax) * 0.5, manifest);
+                state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
+                state.mark_all_dirty();
+            } else if !active && state.focus_roi.active {
+                state.focus_roi.active = false;
+                state.focus_roi.draft_bounds = None;
+                state.mark_all_dirty();
+            }
+        }
+        ViewerCommand::SetFocusRoiShowBox(show) => {
+            if state.focus_roi.show_box != show {
+                state.focus_roi.show_box = show;
+                state.mark_all_dirty();
+            }
+        }
+        ViewerCommand::CopyClipToFocusRoi => {
+            state.focus_roi.bounds = state.volume_params.clip.clamped();
+            state.focus_roi.draft_bounds = None;
+            state.focus_roi.has_box = true;
+            state.focus_roi.show_box = true;
+            state.mark_all_dirty();
+        }
+        ViewerCommand::ClearFocusRoi => {
+            state.focus_roi.has_box = false;
+            state.focus_roi.active = false;
+            state.focus_roi.editing = false;
+            state.focus_roi.draft_bounds = None;
+            state.focus_roi.bounds = ClipBounds::default();
+            state.mark_all_dirty();
+        }
         ViewerCommand::SetLighting(lighting) => {
             state.volume_params.lighting = lighting;
             state.mark_panel_dirty(PanelKind::Volume3D);
@@ -580,6 +746,9 @@ pub fn apply_command(
         }
         ViewerCommand::ToggleMeasurement => {
             state.measurement.active = !state.measurement.active;
+            if state.measurement.active {
+                state.focus_roi.editing = false;
+            }
             state.mark_all_dirty();
         }
         ViewerCommand::SetMeasurementPoint(pt) => {

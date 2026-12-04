@@ -21,6 +21,15 @@ pub enum PlaybackPhase {
     Delayed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParkedPlayback {
+    pub fps: f64,
+    pub looping: bool,
+    pub direction: PlaybackDirection,
+    pub preference: PlaybackPreference,
+    pub prefetch_depth: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
     phase: PlaybackPhase,
@@ -47,6 +56,28 @@ impl Default for PlaybackController {
 }
 
 impl PlaybackController {
+    pub fn park(&self) -> ParkedPlayback {
+        ParkedPlayback {
+            fps: self.fps,
+            looping: self.looping,
+            direction: self.direction,
+            preference: self.preference,
+            prefetch_depth: self.prefetch_depth,
+        }
+    }
+
+    pub fn from_parked(parked: ParkedPlayback) -> Self {
+        Self {
+            phase: PlaybackPhase::Stopped,
+            fps: parked.fps,
+            looping: parked.looping,
+            direction: parked.direction,
+            preference: parked.preference,
+            prefetch_depth: parked.prefetch_depth,
+            next_deadline: None,
+        }
+    }
+
     pub fn phase(&self) -> PlaybackPhase {
         self.phase
     }

@@ -20,8 +20,8 @@ crossbeam-channel.workspace = true
 glam.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 m4d-testkit.workspace = true
 tempfile.workspace = true
-uuid.workspace = true

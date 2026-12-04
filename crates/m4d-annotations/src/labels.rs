@@ -136,6 +136,18 @@ impl SegmentationStore {
         !self.dirty_channels.is_empty()
     }
 
+    pub fn dirty_channels(&self) -> &HashSet<u32> {
+        &self.dirty_channels
+    }
+
+    pub fn set_dirty_channels(&mut self, dirty: HashSet<u32>) {
+        self.dirty_channels = dirty;
+    }
+
+    pub fn has_undo_or_redo(&self) -> bool {
+        self.undo.can_undo() || self.undo.can_redo()
+    }
+
     pub fn mark_channel_clean(&mut self, channel_id: u32) {
         self.dirty_channels.remove(&channel_id);
     }

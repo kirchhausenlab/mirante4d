@@ -1,3 +1,5 @@
+use crate::focus_3d::handle_focus_3d_input;
+use crate::focus_ui::handle_focus_2d_input;
 use crate::icons::{Icon, overlay_icon_button};
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_input::handle_panel_input;
@@ -15,6 +17,7 @@ pub fn show_viewports(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     tex_ids: [TextureId; 4],
+    atlas_slot_capacity: usize,
     now: Instant,
 ) -> ViewportResult {
     let mut result = ViewportResult {
@@ -54,6 +57,7 @@ pub fn show_viewports(
                             kind,
                             tex_ids[kind.index()],
                             [w, h],
+                            atlas_slot_capacity,
                             &mut result,
                             now,
                         );
@@ -74,6 +78,7 @@ pub fn show_viewports(
                 kind,
                 tex_ids[kind.index()],
                 [avail.x.max(80.0), avail.y.max(80.0)],
+                atlas_slot_capacity,
                 &mut result,
                 now,
             );
@@ -95,6 +100,7 @@ pub fn show_viewports(
                         kind,
                         tex_ids[kind.index()],
                         [w, h],
+                        atlas_slot_capacity,
                         &mut result,
                         now,
                     );
@@ -128,12 +134,14 @@ pub fn show_viewports(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_panel(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     kind: PanelKind,
     tex_id: TextureId,
     size: [f32; 2],
+    atlas_slot_capacity: usize,
     out: &mut ViewportResult,
     now: Instant,
 ) -> bool {
@@ -171,7 +179,32 @@ fn draw_panel(
 
     let overlay_consumed = draw_floating_panel_chrome(ui, session, kind, rect);
 
-    if !overlay_consumed {
+    let focus_consumed = if !overlay_consumed {
+        if kind == PanelKind::Volume3D {
+            handle_focus_3d_input(
+                ui,
+                session,
+                rect,
+                &resp,
+                [full_w, full_h],
+                atlas_slot_capacity,
+            )
+        } else {
+            handle_focus_2d_input(
+                ui,
+                session,
+                kind,
+                rect,
+                &resp,
+                [full_w, full_h],
+                atlas_slot_capacity,
+            )
+        }
+    } else {
+        false
+    };
+
+    if !overlay_consumed && !focus_consumed {
         handle_panel_input(ui, session, kind, rect, &resp, [full_w, full_h], now);
     }
     draw_panel_overlays(ui, session, kind, rect, [full_w, full_h], &resp, now);

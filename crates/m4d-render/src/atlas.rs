@@ -86,7 +86,7 @@ impl AtlasLayout {
             * u64::from(BRICK_PAYLOAD_DIM)
             * u64::from(BRICK_PAYLOAD_DIM)
             * (intensity_type.bytes_per_voxel() as u64);
-        const MAX_PAGE_BYTES: u64 = 1_000_000_000;
+        const MAX_PAGE_BYTES: u64 = 2_000_000_000;
         let max_slots_per_page = (MAX_PAGE_BYTES / bytes_per_brick.max(1))
             .min(u64::from(max_axis_slots).pow(3))
             .max(1);

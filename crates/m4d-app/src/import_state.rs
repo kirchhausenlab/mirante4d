@@ -7,7 +7,8 @@ use m4d_packaging::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 pub struct PreflightChannelRow {
     pub source_path: Option<PathBuf>,
@@ -48,6 +49,7 @@ pub struct RunningImport {
     pub progress_rx: Receiver<PackagingProgress>,
     pub done_rx: Receiver<Result<PackagingOutput, String>>,
     pub last_progress: Option<PackagingProgress>,
+    pub worker: Option<JoinHandle<()>>,
 }
 
 pub struct ImportWizardState {
@@ -66,6 +68,12 @@ pub struct ImportWizardState {
     pub pending_warnings: Option<(PathBuf, Vec<PackagingWarning>)>,
     pub finished_path: Option<PathBuf>,
     pub error: Option<String>,
+}
+
+impl Drop for ImportWizardState {
+    fn drop(&mut self) {
+        self.cancel_and_wait();
+    }
 }
 
 impl Default for ImportWizardState {
@@ -173,7 +181,10 @@ impl ImportWizardState {
             run.last_progress = Some(p);
         }
         if let Ok(done) = run.done_rx.try_recv() {
-            self.running = None;
+            let mut finished = self.running.take().unwrap();
+            if let Some(handle) = finished.worker.take() {
+                let _ = handle.join();
+            }
             match done {
                 Ok(out) => {
                     if out.warnings.is_empty() {
@@ -186,6 +197,16 @@ impl ImportWizardState {
             }
         }
         true
+    }
+
+    pub fn cancel_and_wait(&mut self) {
+        if let Some(mut run) = self.running.take() {
+            run.cancel.store(true, Ordering::SeqCst);
+            if let Some(handle) = run.worker.take() {
+                let _ = handle.join();
+            }
+            self.error = None;
+        }
     }
 
     pub fn start(&mut self) {
@@ -241,7 +262,7 @@ impl ImportWizardState {
         let cancel_bg = Arc::clone(&cancel);
         let (ptx, prx) = unbounded();
         let (dtx, drx) = unbounded();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let res = run_packaging(&cfg, &cancel_bg, Some(&ptx)).map_err(|e| e.to_string());
             let _ = dtx.send(res);
         });
@@ -253,6 +274,7 @@ impl ImportWizardState {
             progress_rx: prx,
             done_rx: drx,
             last_progress: None,
+            worker: Some(worker),
         });
     }
 }

@@ -1,5 +1,8 @@
 use crate::config::{AppConfig, ThemeMode};
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
+use crate::resource_ui::{
+    ResourceViewData, show_resource_popover_button, show_resource_usage_block,
+};
 use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
 use crate::widgets::show_memory_controls;
 use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
@@ -37,8 +40,10 @@ pub fn show_start_screen(
     settings_open: &mut bool,
     gpu_name: &str,
     status_error: Option<&str>,
-) -> Option<StartAction> {
+    resources: &ResourceViewData,
+) -> (Option<StartAction>, bool) {
     let mut action = None;
+    let mut resource_open = false;
     let pal = UiPalette::from_visuals(ui.visuals());
 
     ui.horizontal(|ui| {
@@ -62,10 +67,12 @@ pub fn show_start_screen(
             {
                 *settings_open = !*settings_open;
             }
+            resource_open = show_resource_popover_button(ui, "start-resources", resources, 28.0);
         });
     });
 
     if *settings_open {
+        resource_open = true;
         let max_w = ui.available_width().min(420.0);
         ui.horizontal(|ui| {
             let pad = (ui.available_width() - max_w).max(0.0);
@@ -81,9 +88,16 @@ pub fn show_start_screen(
                     ui.set_width((max_w - 26.0).max(200.0));
                     section_heading(ui, "Memory");
                     ui.add_space(4.0);
-                    if show_memory_controls(ui, &mut config.budgets, &mut config.auto_memory) {
+                    if show_memory_controls(
+                        ui,
+                        &mut config.budgets,
+                        &mut config.auto_memory,
+                        resources.detected_vram,
+                    ) {
                         config.save();
                     }
+                    ui.add_space(6.0);
+                    show_resource_usage_block(ui, resources);
                 });
         });
         ui.add_space(8.0);
@@ -93,7 +107,7 @@ pub fn show_start_screen(
         if let Some(act) = show_open_preview(ui, prev, status_error, &pal) {
             action = Some(act);
         }
-        return action;
+        return (action, resource_open);
     }
 
     let stage_w = ui.available_width().min(640.0);
@@ -229,7 +243,7 @@ pub fn show_start_screen(
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         ui.label(RichText::new(gpu_name).size(11.0).color(pal.text_muted));
     });
-    action
+    (action, resource_open)
 }
 
 fn action_card(

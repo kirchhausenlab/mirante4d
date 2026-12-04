@@ -411,6 +411,7 @@ impl ResidencyManager {
         if plan.visible_channels.is_empty() || !plan.has_any_visible_panel() {
             return Some(PublishedPresentation {
                 timepoint: plan.timepoint,
+                focus_sig: plan.focus_sig,
                 volume_lod: plan.volume_lod,
                 slice_lods: plan.slice_lods,
                 keys: HashSet::new(),
@@ -477,6 +478,7 @@ impl ResidencyManager {
                 }
             } else if let Some(prev) = self.published.as_ref().filter(|p| {
                 p.timepoint == plan.timepoint
+                    && p.focus_sig == plan.focus_sig
                     && plan.coarse_lod.is_none_or(|c| p.volume_lod < c)
                     && self.is_published_volume_ready(renderer, p)
             }) {
@@ -550,6 +552,7 @@ impl ResidencyManager {
 
         Some(PublishedPresentation {
             timepoint: plan.timepoint,
+            focus_sig: plan.focus_sig,
             volume_lod: resolved_volume_lod,
             slice_lods: resolved_slice_lods,
             keys: seen,
@@ -571,6 +574,7 @@ impl ResidencyManager {
         let unchanged = entries_same
             && self.published.as_ref().is_some_and(|prev| {
                 prev.timepoint == candidate.timepoint
+                    && prev.focus_sig == candidate.focus_sig
                     && prev.volume_lod == candidate.volume_lod
                     && prev.slice_lods == candidate.slice_lods
             });

@@ -138,6 +138,7 @@ pub struct VolumeUniforms {
     pub meta: [u32; 4],
     pub meta2: [u32; 4],
     pub scalar_dir_dims: [u32; 4],
+    pub scalar_dir_origin: [u32; 4],
     pub label_dir_dims: [u32; 4],
     pub foveation_params: [f32; 4],
     pub clip_plane_rel: [f32; 4],
@@ -153,6 +154,7 @@ pub(crate) struct VolumeUniformInput<'a> {
     pub page_slots: [u32; 3],
     pub page_texels: [u32; 3],
     pub scalar_dir_dims: [u32; 4],
+    pub scalar_dir_origin: [u32; 4],
     pub label_dir_dims: [u32; 4],
     pub params: &'a VolumeRenderParams,
 }
@@ -168,6 +170,7 @@ impl VolumeUniforms {
             page_slots,
             page_texels,
             scalar_dir_dims,
+            scalar_dir_origin,
             label_dir_dims,
             params,
         } = *input;
@@ -282,6 +285,7 @@ impl VolumeUniforms {
                 0,
             ],
             scalar_dir_dims,
+            scalar_dir_origin,
             label_dir_dims,
             foveation_params: [
                 params.foveation.strength,
@@ -489,6 +493,24 @@ pub fn build_scene_line_vertices(
         let corners = box_corners(cmin, cmax);
         for (i, j) in EDGES {
             push_seg(&mut verts, corners[i], corners[j], [1.0, 0.0, 0.0]);
+        }
+    }
+
+    if let Some(fb) = params.focus_box {
+        let fb = fb.clamped();
+        let fmin = DVec3::new(
+            extent.x * fb.min_norm[0],
+            extent.y * fb.min_norm[1],
+            extent.z * fb.min_norm[2],
+        );
+        let fmax = DVec3::new(
+            extent.x * fb.max_norm[0],
+            extent.y * fb.max_norm[1],
+            extent.z * fb.max_norm[2],
+        );
+        let corners = box_corners(fmin, fmax);
+        for (i, j) in EDGES {
+            push_seg(&mut verts, corners[i], corners[j], [0.15, 0.90, 1.0]);
         }
     }
 

@@ -1,3 +1,5 @@
+use crate::focus_3d::draw_focus_3d_handles;
+use crate::focus_ui::{draw_focus_2d_overlay, is_axis_aligned_slice};
 use crate::widgets::srgb_to_color32;
 use egui::{Color32, Pos2, Rect, Stroke};
 use glam::DVec3;
@@ -24,6 +26,7 @@ pub fn draw_panel_overlays(
             let um_per_px = (state.camera.ortho_half_height * 2.0) / f64::from(vp[1].max(1));
             draw_scale_bar(&painter, rect, um_per_px, unit);
         }
+        draw_focus_3d_handles(ui, session, rect, vp);
         return;
     }
 
@@ -66,6 +69,30 @@ pub fn draw_panel_overlays(
             Color32::from_rgb(240, 65, 65),
             &to_screen,
         );
+    }
+    if let Some(fb) = state.visible_focus_box() {
+        if is_axis_aligned_slice(session) {
+            draw_focus_2d_overlay(&painter, session, kind, &plane, rect, vp);
+        } else {
+            let fmin = DVec3::new(
+                ext.x * fb.min_norm[0],
+                ext.y * fb.min_norm[1],
+                ext.z * fb.min_norm[2],
+            );
+            let fmax = DVec3::new(
+                ext.x * fb.max_norm[0],
+                ext.y * fb.max_norm[1],
+                ext.z * fb.max_norm[2],
+            );
+            draw_box_intersection(
+                &painter,
+                &plane,
+                fmin,
+                fmax,
+                Color32::from_rgb(38, 230, 255),
+                &to_screen,
+            );
+        }
     }
 
     let (cur_px, _) = project_world_to_slice(&plane, state.slices.cursor_world);

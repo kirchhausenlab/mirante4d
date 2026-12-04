@@ -526,7 +526,7 @@ impl E2eApp {
 
 impl Drop for E2eApp {
     fn drop(&mut self) {
-        self.app.close_package();
+        self.app.close_all_tabs();
     }
 }
 

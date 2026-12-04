@@ -343,6 +343,7 @@ struct VolumeUniforms {{
     params_u0: vec4<u32>,
     params_u1: vec4<u32>,
     scalar_dir_dims: vec4<u32>,
+    scalar_dir_origin: vec4<u32>,
     label_dir_dims: vec4<u32>,
     foveation_params: vec4<f32>,
     clip_plane_rel: vec4<f32>,
@@ -372,7 +373,16 @@ fn hash_jitter(p: vec2<f32>, seed: u32) -> f32 {{
 }}
 
 fn lookup_scalar_direct(bx: u32, by: u32, bz: u32, ch_idx: u32) -> DirectDirEntry {{
-    let idx = ch_idx * u.scalar_dir_dims.w + (bz * u.scalar_dir_dims.y + by) * u.scalar_dir_dims.x + bx;
+    if bx < u.scalar_dir_origin.x || by < u.scalar_dir_origin.y || bz < u.scalar_dir_origin.z {{
+        return DirectDirEntry(0u, 0u);
+    }}
+    let rx = bx - u.scalar_dir_origin.x;
+    let ry = by - u.scalar_dir_origin.y;
+    let rz = bz - u.scalar_dir_origin.z;
+    if rx >= u.scalar_dir_dims.x || ry >= u.scalar_dir_dims.y || rz >= u.scalar_dir_dims.z {{
+        return DirectDirEntry(0u, 0u);
+    }}
+    let idx = ch_idx * u.scalar_dir_dims.w + (rz * u.scalar_dir_dims.y + ry) * u.scalar_dir_dims.x + rx;
     return scalar_direct_dir[idx];
 }}
 

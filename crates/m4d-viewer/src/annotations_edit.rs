@@ -257,6 +257,16 @@ impl AnnotationBridge {
         }
     }
 
+    pub fn cancel_pending_fill_and_wait(&mut self) {
+        if let Some(mut job) = self.pending_fill.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = job.worker.take() {
+                let _ = handle.join();
+            }
+            self.last_op_summary = Some("Fill canceled".to_string());
+        }
+    }
+
     pub fn start_fill_at(&mut self, reader: Arc<PackageReader>, req: &FillSeedRequest) -> bool {
         if self.pending_fill.is_some() {
             return false;
@@ -269,7 +279,7 @@ impl AnnotationBridge {
         let (tx, rx) = mpsc::channel();
         let cancel_w = Arc::clone(&cancel);
         let progress_w = Arc::clone(&progress);
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let res = find_connected_region(&reader, &params, Some(&cancel_w), Some(&progress_w));
             let _ = tx.send(res);
         });
@@ -278,6 +288,7 @@ impl AnnotationBridge {
             cancel,
             progress,
             rx,
+            worker: Some(worker),
         });
         true
     }

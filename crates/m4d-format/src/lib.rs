@@ -5,6 +5,7 @@ mod index;
 mod manifest;
 pub mod os;
 mod package;
+pub mod telemetry;
 
 pub use codec::{decode_brick_bytes, encode_brick_u8, encode_brick_u16};
 pub use error::FormatError;

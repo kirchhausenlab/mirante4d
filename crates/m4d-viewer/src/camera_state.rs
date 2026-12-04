@@ -118,6 +118,16 @@ impl OrbitCameraState {
         self.target_world = world_pos;
     }
 
+    pub fn frame_bounds(&mut self, bmin: DVec3, bmax: DVec3) {
+        let center = (bmin + bmax) * 0.5;
+        let extent = (bmax - bmin).abs();
+        let radius = (extent.length() * 0.5).max(1e-3);
+        let half_fov = (self.fov_rad * 0.5).tan().max(1e-3);
+        self.target_world = center;
+        self.distance = (radius / half_fov) * 1.15;
+        self.ortho_half_height = radius * 1.15;
+    }
+
     pub fn pan(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
         let h = f64::from(viewport[1].max(1));
         let world_height = if self.orthographic {

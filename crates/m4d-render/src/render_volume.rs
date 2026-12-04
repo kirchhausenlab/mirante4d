@@ -12,7 +12,7 @@ use crate::uniforms::{
     GeomUniforms, HoverUniforms, LineVertex, SlicePlane3dUniforms, VolumeUniformInput,
     VolumeUniforms, build_scene_line_vertices,
 };
-use m4d_format::Manifest;
+use m4d_format::{BRICK_CORE_DIM, Manifest};
 
 pub struct VolumeRenderArgs<'a> {
     pub manifest: &'a Manifest,
@@ -77,7 +77,7 @@ impl VolumeRenderer {
             .min(max_lod);
 
         let mut cache = self.cache.borrow_mut();
-        let (scalar_dir_dims, label_dir_dims) =
+        let (scalar_dir_dims, scalar_dir_origin, label_dir_dims) =
             self.sync_direct_dirs(gpu, &mut cache, args, safe_lod, label_lod);
 
         let layout = self.atlas.layout();
@@ -90,6 +90,7 @@ impl VolumeRenderer {
             page_slots: layout.page_slots_xyz,
             page_texels: layout.page_texels_xyz,
             scalar_dir_dims,
+            scalar_dir_origin,
             label_dir_dims,
             params: args.params,
         });
@@ -169,13 +170,35 @@ impl VolumeRenderer {
         args: &VolumeRenderArgs<'_>,
         safe_lod: u32,
         label_lod: u32,
-    ) -> ([u32; 4], [u32; 4]) {
-        let scalar_grid = args.manifest.levels[safe_lod as usize].brick_grid_xyz();
+    ) -> ([u32; 4], [u32; 4], [u32; 4]) {
+        let level = &args.manifest.levels[safe_lod as usize];
+        let full_grid = level.brick_grid_xyz();
+        let (origin_xyz, subgrid_xyz) = if args.params.clip.is_full() {
+            ([0, 0, 0], full_grid)
+        } else {
+            let clip = args.params.clip.clamped();
+            let mut bmin = [0u32; 3];
+            let mut sub = [0u32; 3];
+            for i in 0..3 {
+                let dim = level.dimensions_xyz[i].max(1);
+                let g = full_grid[i].max(1);
+                let vlo = ((clip.min_norm[i] * f64::from(dim)).floor() as i64)
+                    .clamp(0, i64::from(dim - 1)) as u32;
+                let vhi = ((clip.max_norm[i] * f64::from(dim)).ceil() as i64 - 1)
+                    .clamp(i64::from(vlo), i64::from(dim - 1)) as u32;
+                let blo = (vlo / BRICK_CORE_DIM).min(g - 1);
+                let bhi = (vhi / BRICK_CORE_DIM).min(g - 1);
+                bmin[i] = blo;
+                sub[i] = (bhi - blo) + 1;
+            }
+            (bmin, sub)
+        };
         cache.scalar_dir.sync(
             gpu,
             &self.page_table,
             safe_lod,
-            scalar_grid,
+            origin_xyz,
+            subgrid_xyz,
             args.channel_count,
         );
         let label_grid = args.manifest.levels[label_lod as usize].brick_grid_xyz();
@@ -187,15 +210,23 @@ impl VolumeRenderer {
             label_grid,
             self.label_atlas.is_enabled(),
         );
-        let scalar_dir_dims = if cache.scalar_dir.valid {
-            [
-                cache.scalar_dir.grid_xyz[0],
-                cache.scalar_dir.grid_xyz[1],
-                cache.scalar_dir.grid_xyz[2],
-                cache.scalar_dir.channel_stride,
-            ]
+        let (scalar_dir_dims, scalar_dir_origin) = if cache.scalar_dir.valid {
+            (
+                [
+                    cache.scalar_dir.grid_xyz[0],
+                    cache.scalar_dir.grid_xyz[1],
+                    cache.scalar_dir.grid_xyz[2],
+                    cache.scalar_dir.channel_stride,
+                ],
+                [
+                    cache.scalar_dir.origin_xyz[0],
+                    cache.scalar_dir.origin_xyz[1],
+                    cache.scalar_dir.origin_xyz[2],
+                    0,
+                ],
+            )
         } else {
-            [0; 4]
+            ([0; 4], [0; 4])
         };
         let label_dir_dims = if cache.label_dir.valid {
             [
@@ -207,7 +238,7 @@ impl VolumeRenderer {
         } else {
             [0; 4]
         };
-        (scalar_dir_dims, label_dir_dims)
+        (scalar_dir_dims, scalar_dir_origin, label_dir_dims)
     }
 
     fn ensure_volume_bg(

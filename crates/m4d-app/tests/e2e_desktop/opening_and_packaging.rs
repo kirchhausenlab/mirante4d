@@ -34,7 +34,17 @@ fn dataset_opening_preview_dialog_drop_cancel_guard_and_dirty_close_discard() {
     );
 
     app.drop_file(fx.series_4d_4.clone());
-    app.step();
+    app.settle(20);
+    assert_eq!(app.app.tab_count(), 2);
+    assert_eq!(
+        app.app.session().unwrap().manifest().dataset_name,
+        "Series4D"
+    );
+
+    app.click_exact_text("File");
+    app.click_exact_text("Close tab");
+    app.settle(20);
+    assert_eq!(app.app.tab_count(), 1);
     assert_eq!(
         app.app.session().unwrap().manifest().dataset_name,
         "Multi2Lod"
@@ -44,7 +54,7 @@ fn dataset_opening_preview_dialog_drop_cancel_guard_and_dirty_close_discard() {
     app.click_exact_text("Add segmentation channel");
     app.step();
     app.click_exact_text("File");
-    app.click_exact_text("Return to front page");
+    app.click_exact_text("Close tab");
     app.step();
     app.click_exact_text("Discard");
     app.step();

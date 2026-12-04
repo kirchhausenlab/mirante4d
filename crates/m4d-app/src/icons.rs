@@ -30,6 +30,7 @@ pub enum Icon {
     Layers,
     FolderOpen,
     Settings,
+    Activity,
     Plus,
     Close,
 }
@@ -497,6 +498,17 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 let dir = Vec2::new(a.cos(), a.sin());
                 painter.line_segment([c + dir * r_mid, c + dir * r_out], tooth_stroke);
             }
+        }
+        Icon::Activity => {
+            let pts = vec![
+                p(0.10, 0.56),
+                p(0.28, 0.56),
+                p(0.40, 0.20),
+                p(0.58, 0.80),
+                p(0.72, 0.44),
+                p(0.90, 0.44),
+            ];
+            painter.add(Shape::line(pts, stroke));
         }
         Icon::Plus => {
             painter.line_segment([p(0.50, 0.18), p(0.50, 0.82)], stroke);

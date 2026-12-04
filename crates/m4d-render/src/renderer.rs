@@ -279,6 +279,10 @@ impl VolumeRenderer {
         &self.page_table
     }
 
+    pub fn gpu_allocated_bytes(&self) -> u64 {
+        self.atlas.allocated_bytes() + self.label_atlas.allocated_bytes()
+    }
+
     pub fn resize_atlas_budget(
         &mut self,
         gpu: &GpuContext,

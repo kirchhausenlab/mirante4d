@@ -536,6 +536,8 @@ impl VrController {
         };
         let force_idr = act.backend.take_pending_idr();
         let mut vparams = session.state().volume_params;
+        vparams.clip = session.state().effective_3d_clip();
+        vparams.focus_box = session.state().visible_focus_box();
         vparams.clip_plane = act.slice.clip_plane_world(rig);
         if vparams.lighting.tied_to_camera {
             let head_fwd_ds = rig.room_dir_to_dataset(head_rot * DVec3::NEG_Z);

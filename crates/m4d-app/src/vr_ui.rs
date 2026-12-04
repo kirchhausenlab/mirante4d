@@ -372,7 +372,7 @@ pub fn draw_vr_in_headset_menu(
                     actions.place_slice = true;
                 }
                 ui.separator();
-                show_render_tab(ui, session, config, UiSurface::Vr);
+                show_render_tab(ui, session, config, UiSurface::Vr, 0);
             }
             SidebarTab::Settings => {
                 section_heading(ui, "VR");
@@ -436,7 +436,7 @@ pub fn draw_vr_in_headset_menu(
                     });
                 });
                 ui.separator();
-                let _ = show_settings_tab(ui, session, config, now, UiSurface::Vr);
+                let _ = show_settings_tab(ui, session, config, now, UiSurface::Vr, None);
             }
         });
 }

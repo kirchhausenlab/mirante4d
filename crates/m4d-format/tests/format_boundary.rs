@@ -284,3 +284,71 @@ fn anisotropy_aware_levels_and_exclusive_lock_contention() {
     let scratch = local_disk_scratch_root().unwrap();
     assert!(scratch.is_dir());
 }
+
+#[test]
+fn telemetry_monitor_samples_on_demand_and_brick_range_count_matches_index() {
+    use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
+    use std::time::Duration;
+
+    let monitor = TelemetryMonitor::new(GpuAdapterMatch::new("", 0));
+    assert!(!monitor.is_active());
+    monitor.set_active(true);
+    assert!(monitor.is_active());
+    let mut snap = monitor.snapshot();
+    for _ in 0..80 {
+        if snap.system_ram_total_bytes > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        snap = monitor.snapshot();
+    }
+    assert!(snap.system_ram_total_bytes > 0);
+    assert!(snap.system_ram_available_bytes <= snap.system_ram_total_bytes);
+    assert!(snap.app_ram_rss_bytes > 0);
+    monitor.set_active(false);
+    assert!(!monitor.is_active());
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("range_count.m4d");
+    let manifest = make_manifest([128, 128, 64], 1, IntensityType::U8, Uuid::new_v4());
+    let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+    let mut varied = vec![0u8; BRICK_PAYLOAD_VOXELS];
+    varied[0] = 10;
+    varied[1] = 200;
+    let constant = vec![7u8; BRICK_PAYLOAD_VOXELS];
+    for by in 0..2 {
+        for bx in 0..2 {
+            let key = BrickKey {
+                t: 0,
+                c: 0,
+                lod: 0,
+                bx,
+                by,
+                bz: 0,
+            };
+            if (bx, by) == (1, 1) {
+                writer.write_brick_u8(key, &constant).unwrap();
+            } else {
+                writer.write_brick_u8(key, &varied).unwrap();
+            }
+        }
+    }
+    let mut hist = vec![0u64; 256];
+    hist[10] = 100;
+    hist[200] = 100;
+    writer.finish(&[hist], false).unwrap();
+
+    let reader = PackageReader::open(&dest).unwrap();
+    assert_eq!(
+        reader.count_non_constant_bricks_in_range(0, 0, &[0], [0, 0, 0], [2, 2, 1]),
+        3
+    );
+    assert_eq!(
+        reader.count_non_constant_bricks_in_range(0, 0, &[0], [1, 1, 0], [2, 2, 1]),
+        0
+    );
+    assert_eq!(
+        reader.count_non_constant_bricks_in_range(0, 0, &[0], [0, 0, 0], [1, 2, 1]),
+        2
+    );
+}

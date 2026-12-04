@@ -3,6 +3,7 @@ use crate::compile::{
     choose_resident_tail_floor_with_counts, choose_slice_lod, choose_volume_lod_for_views,
     collect_slice_bricks,
 };
+use crate::focus::focus_bounds_signature;
 use crate::playback::{PlaybackPhase, PlaybackPreference};
 use crate::residency::{ResidencyStats, StageOptions};
 use crate::session::ViewerSession;
@@ -60,11 +61,14 @@ pub fn compile_stereo_frame_plan_cached(
         .filter_map(|(i, c)| c.visible.then_some(i as u32))
         .collect();
 
-    brick_cache.ensure(reader, opts.timepoint, &visible_channels);
+    let focus_bounds = state.active_focus_bounds();
+    let focus_sig = focus_bounds_signature(manifest, focus_bounds);
+    brick_cache.ensure(reader, opts.timepoint, &visible_channels, focus_bounds);
 
     let (coarse_lod, coarse_bricks) = if !visible_channels.is_empty() && manifest.levels.len() > 1 {
         let clod = choose_coarse_base_lod(manifest, visible_channels.len());
-        let bricks = brick_cache.level_bricks(manifest, opts.timepoint, clod, &visible_channels);
+        let bricks =
+            brick_cache.full_level_bricks(manifest, opts.timepoint, clod, &visible_channels);
         (Some(clod), bricks)
     } else {
         (None, Arc::new(Vec::new()))
@@ -116,10 +120,17 @@ pub fn compile_stereo_frame_plan_cached(
             horizon_frames: opts.horizon_frames,
             previous_lod: opts.previous_volume_lod,
         },
+        focus_bounds,
     );
 
     let volume_bricks = if !visible_channels.is_empty() {
-        brick_cache.level_bricks(manifest, opts.timepoint, volume_lod, &visible_channels)
+        brick_cache.level_bricks(
+            manifest,
+            opts.timepoint,
+            volume_lod,
+            &visible_channels,
+            focus_bounds,
+        )
     } else {
         Arc::new(Vec::new())
     };
@@ -138,7 +149,13 @@ pub fn compile_stereo_frame_plan_cached(
     if let Some(floor) = tail_floor {
         let max_lod = manifest.levels.len().saturating_sub(1) as u32;
         for lod in (floor..=max_lod).rev() {
-            let bricks = brick_cache.level_bricks(manifest, opts.timepoint, lod, &visible_channels);
+            let bricks = brick_cache.level_bricks(
+                manifest,
+                opts.timepoint,
+                lod,
+                &visible_channels,
+                focus_bounds,
+            );
             tail_levels.push((lod, bricks));
         }
     }
@@ -146,6 +163,7 @@ pub fn compile_stereo_frame_plan_cached(
     FrameBrickPlan {
         timepoint: opts.timepoint,
         visible_channels,
+        focus_sig,
         coarse_lod,
         coarse_bricks,
         slice_visible,

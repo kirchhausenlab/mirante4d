@@ -1,3 +1,4 @@
+use m4d_format::telemetry::{GpuMemoryInfo, probe_gpu_memory};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -18,6 +19,7 @@ pub enum RenderError {
 #[derive(Debug, Clone)]
 pub struct GpuCapabilities {
     pub adapter_name: String,
+    pub vendor_id: u32,
     pub backend: wgpu::Backend,
     pub device_type: wgpu::DeviceType,
     pub supports_r16_unorm: bool,
@@ -27,6 +29,7 @@ pub struct GpuCapabilities {
     pub max_sampled_textures_per_shader_stage: u32,
     pub max_storage_buffer_binding_size: u64,
     pub default_atlas_budget_bytes: u64,
+    pub detected_vram: Option<GpuMemoryInfo>,
 }
 
 pub struct GpuContext {
@@ -135,16 +138,24 @@ impl GpuContext {
         .map_err(|e| RenderError::DeviceCreation(e.to_string()))?;
 
         let mem = m4d_format::os::system_memory();
+        let detected_vram = if info.device_type == wgpu::DeviceType::Cpu {
+            None
+        } else {
+            probe_gpu_memory(&info.name, info.vendor)
+        };
         let default_atlas_budget_bytes = match info.device_type {
             wgpu::DeviceType::IntegratedGpu => {
                 (mem.total_bytes / 4).clamp(512 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
             }
-            wgpu::DeviceType::DiscreteGpu => 2 * 1024 * 1024 * 1024,
+            wgpu::DeviceType::DiscreteGpu => detected_vram
+                .map(|v| (v.total_bytes / 2).clamp(256 * 1024 * 1024, 8 * 1024 * 1024 * 1024))
+                .unwrap_or(2 * 1024 * 1024 * 1024),
             _ => 512 * 1024 * 1024,
         };
 
         let capabilities = GpuCapabilities {
             adapter_name: info.name,
+            vendor_id: info.vendor,
             backend: info.backend,
             device_type: info.device_type,
             supports_r16_unorm,
@@ -154,6 +165,7 @@ impl GpuContext {
             max_sampled_textures_per_shader_stage: limits.max_sampled_textures_per_shader_stage,
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             default_atlas_budget_bytes,
+            detected_vram,
         };
 
         Ok(Self {
@@ -250,6 +262,12 @@ impl GpuContext {
             submission_index: None,
             timeout: None,
         });
+    }
+
+    pub fn allocator_used_bytes(&self) -> Option<u64> {
+        self.device
+            .generate_allocator_report()
+            .map(|r| r.total_allocated_bytes)
     }
 }
 

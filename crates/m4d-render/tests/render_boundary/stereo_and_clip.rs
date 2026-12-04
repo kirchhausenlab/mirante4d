@@ -672,3 +672,179 @@ fn passthrough_premultiplied_alpha_r8_pack_and_half_space_clip_plane_picking() {
     assert!(pick.hit && (pick.world_pos.z - 32.0).abs() < 1.5);
     assert!((pick.surface_normal.unwrap() - (-cut_n)).length() < 1e-3);
 }
+
+#[test]
+fn direct_brick_dir_nonzero_origin_and_focus_box_wireframe_match_oracle() {
+    use m4d_format::BrickKey;
+    use m4d_render::{ENTRY_RESIDENT, PageTableEntry};
+    use m4d_testkit::packages::build_4d_2lod_multibrick_pkg;
+
+    let gpu = shared_gpu();
+    let dir = tempdir().unwrap();
+    let pkg = build_4d_2lod_multibrick_pkg(dir.path());
+    let reader = PackageReader::open(&pkg).unwrap();
+    let manifest = reader.manifest();
+
+    let app = ChannelAppearance {
+        visible: true,
+        mode: RenderMode::Mip,
+        colormap: Colormap::Tint,
+        color: [1.0, 1.0, 1.0],
+        window_low: 0.0,
+        window_high: 255.0,
+        gamma: 1.0,
+        opacity: 1.0,
+        dvr_density: 0.1,
+        iso_low: 80.0,
+        iso_high: 255.0,
+        invert: false,
+    };
+    let hidden = ChannelAppearance {
+        visible: false,
+        ..app
+    };
+
+    let roi_clip = ClipBounds {
+        min_norm: [0.5, 0.5, 0.5],
+        max_norm: [0.75, 0.75, 1.0],
+    };
+    let view = CameraView {
+        eye_world: DVec3::new(160.0, 160.0, 320.0),
+        orientation: DQuat::IDENTITY,
+        projection: Projection::Perspective {
+            vertical_fov_rad: 45.0_f64.to_radians(),
+        },
+        viewport: [64, 64],
+        near: 0.1,
+        far: 1000.0,
+    };
+    let params = VolumeRenderParams {
+        clip: roi_clip,
+        show_bounding_box: false,
+        show_axes: false,
+        filtering: Filtering::Trilinear,
+        ..Default::default()
+    };
+
+    let mut ref_renderer =
+        VolumeRenderer::new(gpu, manifest.intensity_type, 64 * 1024 * 1024).unwrap();
+    upload_l0_bricks(gpu, &reader, &mut ref_renderer);
+    ref_renderer.update_channels(gpu, &[app, hidden], manifest.intensity_type);
+    let ref_target = OffscreenTarget::new_with_options(gpu, 64, 64, true, false).unwrap();
+    ref_renderer.render_volume(
+        gpu,
+        &VolumeRenderArgs {
+            manifest,
+            view: &view,
+            lod: 0,
+            channel_count: 2,
+            params: &params,
+            extra_lines: &[],
+            opaque_triangles: &[],
+            track_spheres: &[],
+            slice_planes_3d: &[],
+            hover: None,
+        },
+        &ref_target,
+    );
+    let ref_px = ref_target.read_rgba8(gpu).unwrap();
+
+    let mut sub_renderer =
+        VolumeRenderer::new(gpu, manifest.intensity_type, 32 * 1024 * 1024).unwrap();
+    let key = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 0,
+        bx: 2,
+        by: 2,
+        bz: 1,
+    };
+    let rec = reader.lookup_brick(key).unwrap();
+    let raw = reader.read_brick_raw_bytes(key).unwrap().unwrap();
+    let slot = sub_renderer
+        .atlas_mut()
+        .upload_brick(gpu, key, &raw, rec.min_val, rec.max_val)
+        .unwrap();
+    sub_renderer.update_page_table(
+        gpu,
+        &[PageTableEntry {
+            bx: 2,
+            by: 2,
+            bz: 1,
+            channel_lod: PageTableEntry::pack_channel_lod(0, 0),
+            page_slot: PageTableEntry::pack_page_slot(slot.page, slot.local_slot),
+            min_max: PageTableEntry::pack_min_max(rec.min_val, rec.max_val),
+            flags: ENTRY_RESIDENT,
+            _pad: 0,
+        }],
+    );
+    sub_renderer.update_channels(gpu, &[app, hidden], manifest.intensity_type);
+    let sub_target = OffscreenTarget::new_with_options(gpu, 64, 64, true, false).unwrap();
+    sub_renderer.render_volume(
+        gpu,
+        &VolumeRenderArgs {
+            manifest,
+            view: &view,
+            lod: 0,
+            channel_count: 2,
+            params: &params,
+            extra_lines: &[],
+            opaque_triangles: &[],
+            track_spheres: &[],
+            slice_planes_3d: &[],
+            hover: None,
+        },
+        &sub_target,
+    );
+    let sub_px = sub_target.read_rgba8(gpu).unwrap();
+
+    let mut lit_ref = 0usize;
+    let mut max_diff = 0u8;
+    for (a, b) in ref_px.iter().zip(sub_px.iter()) {
+        max_diff = max_diff.max(a.abs_diff(*b));
+    }
+    for px in ref_px.chunks_exact(4) {
+        if px[0] > 10 {
+            lit_ref += 1;
+        }
+    }
+    assert!(lit_ref > 100);
+    assert!(
+        max_diff <= 2,
+        "sub-origin direct dir differed by {max_diff}"
+    );
+
+    let box_params = VolumeRenderParams {
+        focus_box: Some(ClipBounds {
+            min_norm: [0.25, 0.25, 0.25],
+            max_norm: [0.75, 0.75, 0.75],
+        }),
+        ..params
+    };
+    let box_target = OffscreenTarget::new_with_options(gpu, 64, 64, true, false).unwrap();
+    sub_renderer.render_volume(
+        gpu,
+        &VolumeRenderArgs {
+            manifest,
+            view: &view,
+            lod: 0,
+            channel_count: 2,
+            params: &box_params,
+            extra_lines: &[],
+            opaque_triangles: &[],
+            track_spheres: &[],
+            slice_planes_3d: &[],
+            hover: None,
+        },
+        &box_target,
+    );
+    let box_px = box_target.read_rgba8(gpu).unwrap();
+    let cyan_pixels = box_px
+        .chunks_exact(4)
+        .filter(|p| p[2] > 180 && p[1] > 160 && p[0] < 120)
+        .count();
+    assert!(
+        cyan_pixels > 10,
+        "expected cyan focus wireframe pixels, got {cyan_pixels}"
+    );
+}

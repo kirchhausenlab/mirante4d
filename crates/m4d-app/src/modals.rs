@@ -35,8 +35,6 @@ pub struct CopySegModal {
 pub enum ConfirmAction {
     ClearAllSeg,
     ClearAllTracks,
-    ReturnFrontPage,
-    QuitApp,
 }
 
 #[derive(Default)]
@@ -58,8 +56,6 @@ pub enum ModalOutput {
         last_t: u32,
         layout: TiffExportLayout,
     },
-    ReturnFrontPage,
-    QuitApp,
     SelectDynamicTab,
 }
 
@@ -403,16 +399,6 @@ pub fn show_modals(
                 "Delete all objects and points in this channel?",
                 "Clear all",
             ),
-            ConfirmAction::ReturnFrontPage => (
-                "Unsaved changes",
-                "Discard unsaved annotation changes and return?",
-                "Discard",
-            ),
-            ConfirmAction::QuitApp => (
-                "Unsaved changes",
-                "Discard unsaved annotation changes and quit?",
-                "Quit",
-            ),
         };
         egui::Window::new(title)
             .collapsible(false)
@@ -436,12 +422,6 @@ pub fn show_modals(
                                     session.annotations_mut().active_track_id = None;
                                     session.mark_all_dirty();
                                 }
-                            }
-                            ConfirmAction::ReturnFrontPage => {
-                                output = Some(ModalOutput::ReturnFrontPage);
-                            }
-                            ConfirmAction::QuitApp => {
-                                output = Some(ModalOutput::QuitApp);
                             }
                         }
                         close = true;

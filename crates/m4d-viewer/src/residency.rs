@@ -28,6 +28,7 @@ pub struct StageOptions {
 #[derive(Debug, Clone)]
 pub struct PublishedPresentation {
     pub timepoint: u32,
+    pub focus_sig: u64,
     pub volume_lod: u32,
     pub slice_lods: [u32; 3],
     pub keys: HashSet<BrickKey>,
@@ -347,6 +348,7 @@ impl ResidencyManager {
 
         let already_at_target = self.published.as_ref().is_some_and(|p| {
             p.timepoint == current.timepoint
+                && p.focus_sig == current.focus_sig
                 && p.volume_lod == current.volume_lod
                 && p.slice_lods == current.slice_lods
         });
@@ -395,6 +397,7 @@ impl ResidencyManager {
 
         let at_target_lods = self.published.as_ref().is_some_and(|p| {
             p.timepoint == current.timepoint
+                && p.focus_sig == current.focus_sig
                 && p.volume_lod == current.volume_lod
                 && p.slice_lods == current.slice_lods
         });

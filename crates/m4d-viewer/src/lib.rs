@@ -5,16 +5,18 @@ mod brick_cache;
 mod camera_state;
 mod commands;
 mod compile;
+mod focus;
 mod playback;
 mod residency;
 mod residency_gpu;
 mod seg_stroke;
 mod session;
+mod session_lifecycle;
 mod state;
 mod stereo_session;
 mod track_geom;
 
-pub use annotations::{AnnotationBridge, SegTool, TrackTool};
+pub use annotations::{AnnotationBridge, ParkedAnnotations, SegTool, TrackTool};
 pub use annotations_edit::FillSeedRequest;
 pub use camera_state::{OrbitCameraState, SliceGroupState, orientation_from_angles};
 pub use commands::{CommandEffects, ViewerCommand, apply_command};
@@ -23,14 +25,21 @@ pub use compile::{
     VolumeLodOptions, choose_coarse_base_lod, choose_slice_lod, choose_volume_lod,
     collect_slice_bricks, compile_frame_plan, compile_frame_plan_cached,
 };
-pub use playback::{PlaybackController, PlaybackDirection, PlaybackPhase, PlaybackPreference};
+pub use focus::{
+    FocusRoiEstimate, default_focus_half_extent_norm, estimate_focus_roi,
+    level_brick_range_for_bounds,
+};
+pub use playback::{
+    ParkedPlayback, PlaybackController, PlaybackDirection, PlaybackPhase, PlaybackPreference,
+};
 pub use residency::{
     PublishedPresentation, ResidencyManager, ResidencyPublishReport, ResidencyStats, StageOptions,
 };
 pub use session::{FrameReport, ViewerSession};
+pub use session_lifecycle::ParkedSession;
 pub use state::{
-    AxisSnap, BackgroundPreset, ChannelSelection, DEFAULT_CHANNEL_COLORS, INTERACTIVE_RES_SCALE,
-    LayoutMode, MeasurementState, MemoryBudgets, PanelKind, ViewerState,
+    AxisSnap, BackgroundPreset, ChannelSelection, DEFAULT_CHANNEL_COLORS, FocusRoiState,
+    INTERACTIVE_RES_SCALE, LayoutMode, MeasurementState, MemoryBudgets, PanelKind, ViewerState,
 };
 pub use stereo_session::{
     StereoFramePlanOptions, StereoResidencyInput, StereoResidencyReport, compile_stereo_frame_plan,

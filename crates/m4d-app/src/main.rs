@@ -265,9 +265,14 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
         }
         match event {
             WindowEvent::CloseRequested => {
-                state.app_ui.close_package();
-                state.app_ui.config.save();
-                event_loop.exit();
+                state.app_ui.request_quit();
+                if state.app_ui.quit_requested {
+                    state.app_ui.close_all_tabs();
+                    state.app_ui.config.save();
+                    event_loop.exit();
+                } else {
+                    state.window.request_redraw();
+                }
             }
             WindowEvent::Resized(size) => {
                 state.resize(size.width, size.height);
@@ -277,7 +282,7 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 self.next_redraw = None;
                 state.render();
                 if state.app_ui.quit_requested {
-                    state.app_ui.close_package();
+                    state.app_ui.close_all_tabs();
                     state.app_ui.config.save();
                     event_loop.exit();
                 }
@@ -311,7 +316,9 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
                 state.window.request_redraw();
             } else {
-                let target = now + wait;
+                let target = self
+                    .next_redraw
+                    .map_or(now + wait, |existing| existing.min(now + wait));
                 self.next_redraw = Some(target);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(target));
             }
