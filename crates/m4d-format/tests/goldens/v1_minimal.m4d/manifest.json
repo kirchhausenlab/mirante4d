@@ -1,0 +1,56 @@
+{
+  "format_version": 1,
+  "package_identifier": "11111111-2222-4333-8444-555555555555",
+  "dataset_name": "Synthetic",
+  "dataset_description": "Format boundary test",
+  "dimensions_xyz": [
+    64,
+    64,
+    64
+  ],
+  "timepoint_count": 1,
+  "voxel_spacing_micrometers": [
+    0.1,
+    0.1,
+    0.25
+  ],
+  "preferred_physical_unit": "µm",
+  "time_step_seconds": 0.5,
+  "intensity_type": "u8",
+  "brick_core_dim": 64,
+  "brick_halo": 1,
+  "levels": [
+    {
+      "dimensions_xyz": [
+        64,
+        64,
+        64
+      ],
+      "scale_xyz": [
+        1,
+        1,
+        1
+      ]
+    }
+  ],
+  "channels": [
+    {
+      "label": "488",
+      "source_type": "u8",
+      "package_range": [
+        0,
+        255
+      ],
+      "source_range": [
+        0.0,
+        255.0
+      ],
+      "valid_observed_range": [
+        0.0,
+        255.0
+      ]
+    }
+  ],
+  "packaged_segmentations": [],
+  "shard_count": 1
+}

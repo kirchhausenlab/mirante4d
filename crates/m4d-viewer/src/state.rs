@@ -1,0 +1,355 @@
+pub use crate::camera_state::{OrbitCameraState, SliceGroupState};
+use glam::DVec3;
+use m4d_format::{Manifest, PhysicalUnit, auto_contrast_window, os::system_memory};
+use m4d_render::{
+    ChannelAppearance, ClipBounds, Colormap, Filtering, JitterMode, LightingParams, PickResult,
+    RenderMode, VolumeRenderParams,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PanelKind {
+    Xy = 0,
+    Xz = 1,
+    Yz = 2,
+    Volume3D = 3,
+}
+
+impl PanelKind {
+    pub const ALL: [PanelKind; 4] = [
+        PanelKind::Xy,
+        PanelKind::Xz,
+        PanelKind::Yz,
+        PanelKind::Volume3D,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn is_slice(self) -> bool {
+        !matches!(self, PanelKind::Volume3D)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PanelKind::Xy => "XY",
+            PanelKind::Xz => "XZ",
+            PanelKind::Yz => "YZ",
+            PanelKind::Volume3D => "3D",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutMode {
+    FourPanelRight,
+    FourPanelLeft,
+    Xy,
+    Xz,
+    Yz,
+    Volume3D,
+    Xy3D,
+    Xz3D,
+    Yz3D,
+}
+
+impl LayoutMode {
+    pub fn shows(self, panel: PanelKind) -> bool {
+        match self {
+            LayoutMode::FourPanelRight | LayoutMode::FourPanelLeft => true,
+            LayoutMode::Xy => panel == PanelKind::Xy,
+            LayoutMode::Xz => panel == PanelKind::Xz,
+            LayoutMode::Yz => panel == PanelKind::Yz,
+            LayoutMode::Volume3D => panel == PanelKind::Volume3D,
+            LayoutMode::Xy3D => matches!(panel, PanelKind::Xy | PanelKind::Volume3D),
+            LayoutMode::Xz3D => matches!(panel, PanelKind::Xz | PanelKind::Volume3D),
+            LayoutMode::Yz3D => matches!(panel, PanelKind::Yz | PanelKind::Volume3D),
+        }
+    }
+
+    pub fn is_single(self) -> bool {
+        matches!(
+            self,
+            LayoutMode::Xy | LayoutMode::Xz | LayoutMode::Yz | LayoutMode::Volume3D
+        )
+    }
+
+    pub fn is_four_panel(self) -> bool {
+        matches!(self, LayoutMode::FourPanelRight | LayoutMode::FourPanelLeft)
+    }
+
+    pub fn single_for(panel: PanelKind) -> Self {
+        match panel {
+            PanelKind::Xy => LayoutMode::Xy,
+            PanelKind::Xz => LayoutMode::Xz,
+            PanelKind::Yz => LayoutMode::Yz,
+            PanelKind::Volume3D => LayoutMode::Volume3D,
+        }
+    }
+
+    pub fn paired_with_3d(panel: PanelKind) -> Self {
+        match panel {
+            PanelKind::Xy => LayoutMode::Xy3D,
+            PanelKind::Xz => LayoutMode::Xz3D,
+            PanelKind::Yz => LayoutMode::Yz3D,
+            PanelKind::Volume3D => LayoutMode::FourPanelRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelSelection {
+    Intensity(usize),
+    Segmentation(u32),
+    Tracks(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AxisSnap {
+    PosX,
+    NegX,
+    PosY,
+    NegY,
+    PosZ,
+    NegZ,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundPreset {
+    Black,
+    DarkGrey,
+    Grey,
+    DarkBlue,
+}
+
+impl BackgroundPreset {
+    pub const ALL: [BackgroundPreset; 4] = [
+        BackgroundPreset::Black,
+        BackgroundPreset::DarkGrey,
+        BackgroundPreset::Grey,
+        BackgroundPreset::DarkBlue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackgroundPreset::Black => "Black",
+            BackgroundPreset::DarkGrey => "Dark grey",
+            BackgroundPreset::Grey => "Grey",
+            BackgroundPreset::DarkBlue => "Dark blue",
+        }
+    }
+
+    pub fn srgb(self) -> [f32; 3] {
+        match self {
+            BackgroundPreset::Black => [0.0, 0.0, 0.0],
+            BackgroundPreset::DarkGrey => [0.10, 0.11, 0.13],
+            BackgroundPreset::Grey => [0.35, 0.36, 0.39],
+            BackgroundPreset::DarkBlue => [0.04, 0.07, 0.14],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeasurementState {
+    pub active: bool,
+    pub point_a: Option<DVec3>,
+    pub point_b: Option<DVec3>,
+}
+
+impl MeasurementState {
+    pub fn distance_world(&self) -> Option<f64> {
+        Some(self.point_a?.distance(self.point_b?))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBudgets {
+    pub ram_bytes: u64,
+    pub vram_bytes: u64,
+}
+
+impl MemoryBudgets {
+    pub const MIN_RAM_BYTES: u64 = 256 * 1024 * 1024;
+    pub const MIN_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+
+    pub fn auto_detect() -> Self {
+        let avail_ram = system_memory().available_bytes;
+        let ram_bytes = (avail_ram / 4).clamp(512 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+        let vram_bytes = 4 * 1024 * 1024 * 1024;
+        Self {
+            ram_bytes,
+            vram_bytes,
+        }
+    }
+}
+
+pub const DEFAULT_CHANNEL_COLORS: [[f32; 3]; 8] = [
+    [0.15, 0.90, 0.40],
+    [1.00, 0.28, 0.65],
+    [0.20, 0.72, 1.00],
+    [1.00, 0.85, 0.20],
+    [1.00, 0.35, 0.20],
+    [0.72, 0.45, 1.00],
+    [0.20, 1.00, 0.90],
+    [0.95, 0.95, 0.95],
+];
+
+pub const INTERACTIVE_RES_SCALE: f32 = 0.75;
+
+#[derive(Debug, Clone)]
+pub struct ViewerState {
+    pub layout: LayoutMode,
+    pub previous_multi_layout: LayoutMode,
+    pub active_panel: PanelKind,
+    pub timepoint: u32,
+    pub timepoint_count: u32,
+    pub channels: Vec<ChannelAppearance>,
+    pub active_channel: usize,
+    pub selection: ChannelSelection,
+    pub volume_params: VolumeRenderParams,
+    pub slice_filtering: Filtering,
+    pub background: BackgroundPreset,
+    pub camera: OrbitCameraState,
+    pub slices: SliceGroupState,
+    pub measurement: MeasurementState,
+    pub hover: Option<PickResult>,
+    pub hover_panel: Option<PanelKind>,
+    pub hover_dirty_3d: bool,
+    pub view_epoch: u64,
+    pub show_hover_aid: bool,
+    pub hover_radius_voxels: f32,
+    pub show_crosshairs: bool,
+    pub show_slice_planes_3d: bool,
+    pub show_scale_bar: bool,
+    pub resolution_scale: f32,
+    pub interactive_res_scale: bool,
+    pub movement_speed: f32,
+    pub histogram_log_scale: bool,
+    pub rescale_sliders: bool,
+    pub physical_unit_override: Option<PhysicalUnit>,
+    pub budgets: MemoryBudgets,
+    pub dirty_panels: [bool; 4],
+    pub channels_dirty: bool,
+    pub is_interacting: bool,
+}
+
+impl ViewerState {
+    pub fn from_manifest(
+        manifest: &Manifest,
+        initial_histograms: &[Vec<u64>],
+        budgets: MemoryBudgets,
+    ) -> Self {
+        let mut channels = Vec::with_capacity(manifest.channels.len());
+        let max_val = f32::from(manifest.intensity_type.max_value());
+        for (i, ch_info) in manifest.channels.iter().enumerate() {
+            let color = if manifest.channels.len() == 1 {
+                [1.0, 1.0, 1.0]
+            } else {
+                DEFAULT_CHANNEL_COLORS[i % DEFAULT_CHANNEL_COLORS.len()]
+            };
+            let [win_lo_f64, win_hi_f64] = initial_histograms
+                .get(i)
+                .filter(|h| !h.is_empty())
+                .map(|h| auto_contrast_window(h, 0.002))
+                .unwrap_or_else(|| {
+                    [
+                        f64::from(ch_info.package_range[0]),
+                        f64::from(ch_info.package_range[1]).max(1.0),
+                    ]
+                });
+            let win_lo = win_lo_f64 as f32;
+            let win_hi = (win_hi_f64 as f32).max(win_lo + 1.0);
+            let iso_mid = (win_lo + (win_hi - win_lo) * 0.5).clamp(1.0, max_val);
+            channels.push(ChannelAppearance {
+                visible: true,
+                color,
+                colormap: Colormap::Tint,
+                window_low: win_lo,
+                window_high: win_hi,
+                gamma: 1.0,
+                opacity: 1.0,
+                invert: false,
+                mode: RenderMode::Mip,
+                dvr_density: 2.0,
+                iso_low: iso_mid,
+                iso_high: max_val,
+            });
+        }
+        let background = BackgroundPreset::Black;
+        let slices = SliceGroupState::for_manifest(manifest);
+        let volume_params = VolumeRenderParams {
+            background_srgb: background.srgb(),
+            filtering: Filtering::Trilinear,
+            clip: ClipBounds::default(),
+            lighting: LightingParams::default(),
+            jitter_mode: JitterMode::Off,
+            jitter_strength: 0.75,
+            show_bounding_box: false,
+            show_clipping_box: false,
+            show_axes: false,
+            axes_origin_world: Some(slices.cursor_world),
+            ..Default::default()
+        };
+        Self {
+            layout: LayoutMode::FourPanelRight,
+            previous_multi_layout: LayoutMode::FourPanelRight,
+            active_panel: PanelKind::Volume3D,
+            timepoint: 0,
+            timepoint_count: manifest.timepoint_count.max(1),
+            channels,
+            active_channel: 0,
+            selection: ChannelSelection::Intensity(0),
+            volume_params,
+            slice_filtering: Filtering::Nearest,
+            background,
+            camera: OrbitCameraState::for_manifest(manifest),
+            slices,
+            measurement: MeasurementState::default(),
+            hover: None,
+            hover_panel: None,
+            hover_dirty_3d: false,
+            view_epoch: 1,
+            show_hover_aid: true,
+            hover_radius_voxels: 2.0,
+            show_crosshairs: true,
+            show_slice_planes_3d: false,
+            show_scale_bar: true,
+            resolution_scale: 1.0,
+            interactive_res_scale: true,
+            movement_speed: 1.0,
+            histogram_log_scale: true,
+            rescale_sliders: false,
+            physical_unit_override: manifest.preferred_physical_unit,
+            budgets,
+            dirty_panels: [true; 4],
+            channels_dirty: true,
+            is_interacting: false,
+        }
+    }
+
+    pub fn effective_physical_unit(&self, manifest: &Manifest) -> Option<PhysicalUnit> {
+        self.physical_unit_override
+            .or(manifest.preferred_physical_unit)
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        self.dirty_panels = [true; 4];
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+
+    pub fn mark_panel_dirty(&mut self, panel: PanelKind) {
+        self.dirty_panels[panel.index()] = true;
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+
+    pub fn mark_slices_dirty(&mut self) {
+        self.dirty_panels[PanelKind::Xy.index()] = true;
+        self.dirty_panels[PanelKind::Xz.index()] = true;
+        self.dirty_panels[PanelKind::Yz.index()] = true;
+        if self.show_slice_planes_3d {
+            self.dirty_panels[PanelKind::Volume3D.index()] = true;
+        }
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+}

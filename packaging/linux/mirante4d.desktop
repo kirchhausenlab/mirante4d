@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mirante4D
+Comment=4D Microscopy Volume Viewer & Annotation Tool
+Exec=mirante4d %f
+Terminal=false
+Categories=Science;Biology;Graphics;
+StartupWMClass=Mirante4D

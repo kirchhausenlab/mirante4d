@@ -1,0 +1,22 @@
+[package]
+name = "m4d-video-enc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+libloading.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

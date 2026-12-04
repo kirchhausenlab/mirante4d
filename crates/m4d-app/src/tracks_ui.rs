@@ -1,0 +1,387 @@
+use crate::annotation_list::{AnnotationListEvent, AnnotationListItem, show_annotation_list};
+use crate::icons::{Icon, icon_button, toolbar_icon_button};
+use crate::theme::{UiPalette, UiSurface, section_heading};
+use crate::widgets::{
+    labeled_slider_f32, labeled_slider_u32, segmented_button, show_color_swatch_popover,
+};
+use egui::RichText;
+use m4d_annotations::TrackRecord;
+use m4d_viewer::{TrackTool, ViewerSession};
+
+pub enum TracksUiAction {
+    OpenImportFromSegModal,
+    ImportCsv,
+    ConfirmClearAll,
+}
+
+pub fn show_tracks_panel(
+    ui: &mut egui::Ui,
+    session: &mut ViewerSession,
+    surface: UiSurface,
+) -> Option<TracksUiAction> {
+    let mut action = None;
+    let pal = UiPalette::from_visuals(ui.visuals());
+
+    let channels = session.annotations().track_channels();
+    let Some(active_ch_id) = session.annotations().active_track_channel else {
+        ui.horizontal(|ui| {
+            if ui.button("Add tracks channel").clicked()
+                && let Some(tracks) = session.annotations_mut().tracks_mut()
+                && let Ok(ch) = tracks.create_channel("Tracks 1")
+            {
+                session.annotations_mut().active_track_channel = Some(ch.id);
+                session.mark_all_dirty();
+            }
+            if surface == UiSurface::Desktop && ui.button("Import CSV").clicked() {
+                action = Some(TracksUiAction::ImportCsv);
+            }
+        });
+        return action;
+    };
+    let Some(mut ch) = channels.iter().find(|c| c.id == active_ch_id).cloned() else {
+        return action;
+    };
+
+    ui.horizontal(|ui| {
+        let edit_w = (ui.available_width() - 60.0).max(110.0);
+        if ui
+            .add(egui::TextEdit::singleline(&mut ch.name).desired_width(edit_w))
+            .changed()
+            && !ch.name.trim().is_empty()
+            && let Some(tracks) = session.annotations_mut().tracks_mut()
+        {
+            let _ = tracks.rename_channel(ch.id, ch.name.trim());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let eye = if ch.visible { Icon::Eye } else { Icon::EyeOff };
+            if icon_button(ui, eye, 24.0, ch.visible, true, "Toggle visibility").clicked() {
+                ch.visible = !ch.visible;
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.update_channel_style(&ch);
+                }
+                session.mark_all_dirty();
+            }
+            if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
+                let _ = session.annotations_mut().delete_track_channel(ch.id);
+                session.mark_all_dirty();
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        section_heading(ui, "Objects");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear all").clicked() {
+                action = Some(TracksUiAction::ConfirmClearAll);
+            }
+            if ui.small_button("Add object").clicked()
+                && let Some(tracks) = session.annotations_mut().tracks_mut()
+                && let Ok(tr) = tracks.create_track(ch.id, None, None)
+            {
+                session.annotations_mut().active_track_id = Some(tr.id);
+                session.mark_all_dirty();
+            }
+        });
+    });
+
+    let track_list: Vec<TrackRecord> = session
+        .annotations()
+        .tracks()
+        .and_then(|t| t.list_tracks(ch.id).ok())
+        .unwrap_or_default();
+
+    let items: Vec<AnnotationListItem> = track_list
+        .iter()
+        .map(|tr| AnnotationListItem {
+            id: tr.id,
+            index_label: format!("#{}", tr.id),
+            name: tr.name.clone(),
+            color_srgb: tr.color_override.unwrap_or(ch.color_srgb),
+            visible: tr.visible,
+            locked: tr.locked,
+        })
+        .collect();
+
+    if let Some(ev) = show_annotation_list(ui, &items, session.annotations().active_track_id, false)
+    {
+        match ev {
+            AnnotationListEvent::Select(id) => {
+                session.annotations_mut().active_track_id = Some(id);
+            }
+            AnnotationListEvent::ToggleVisible(id) => {
+                if let Some(mut tr) = track_list.iter().find(|t| t.id == id).cloned() {
+                    tr.visible = !tr.visible;
+                    if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                        let _ = tracks.update_track_metadata(&tr);
+                    }
+                    session.mark_all_dirty();
+                }
+            }
+            AnnotationListEvent::ToggleLocked(id) => {
+                if let Some(mut tr) = track_list.iter().find(|t| t.id == id).cloned() {
+                    tr.locked = !tr.locked;
+                    if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                        let _ = tracks.update_track_metadata(&tr);
+                    }
+                }
+            }
+            AnnotationListEvent::MoveUp(id) => {
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.reorder_track(ch.id, id, -1);
+                }
+            }
+            AnnotationListEvent::MoveDown(id) => {
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.reorder_track(ch.id, id, 1);
+                }
+            }
+            AnnotationListEvent::Delete(id) => {
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.delete_track(id);
+                }
+                if session.annotations().active_track_id == Some(id) {
+                    session.annotations_mut().active_track_id =
+                        track_list.iter().find(|t| t.id != id).map(|t| t.id);
+                }
+                session.mark_all_dirty();
+            }
+        }
+    }
+
+    let hovered_txt = session
+        .annotations()
+        .hovered_track_id
+        .and_then(|htid| session.annotations().track_record(htid))
+        .map(|rec| format!("Hovered: #{} {}", rec.id, rec.name))
+        .unwrap_or_else(|| "Hovered: --".to_string());
+    ui.label(RichText::new(hovered_txt).size(11.5).color(pal.text_muted));
+
+    if let Some(sel_tid) = session.annotations().active_track_id
+        && let Some(mut tr) = track_list.iter().find(|t| t.id == sel_tid).cloned()
+    {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let edit_w = (ui.available_width() - 36.0).max(110.0);
+            if ui
+                .add(egui::TextEdit::singleline(&mut tr.name).desired_width(edit_w))
+                .changed()
+                && let Some(tracks) = session.annotations_mut().tracks_mut()
+            {
+                let _ = tracks.update_track_metadata(&tr);
+            }
+            let mut col = tr.color_override.unwrap_or(ch.color_srgb);
+            if show_color_swatch_popover(ui, "track-obj-color", &mut col, true) {
+                tr.color_override = Some(col);
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.update_track_metadata(&tr);
+                }
+                session.mark_all_dirty();
+            }
+        });
+        let cur_t = session.state().timepoint;
+        let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add(egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)))
+                .clicked()
+            {
+                let c = session.state().slices.cursor_world;
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.set_point(tr.id, cur_t, [c.x, c.y, c.z]);
+                }
+                session.mark_all_dirty();
+            }
+            if ui
+                .add(egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)))
+                .on_hover_text("Clear object at this timepoint")
+                .clicked()
+            {
+                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                    let _ = tracks.delete_point(tr.id, cur_t);
+                }
+                session.mark_all_dirty();
+            }
+        });
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    section_heading(ui, "Tools");
+    let tool = session.annotations().track_tool;
+    let is_place_edit = matches!(tool, TrackTool::Place | TrackTool::Edit);
+    let (can_undo, can_redo) = session
+        .annotations()
+        .tracks()
+        .map(|t| (t.can_undo(), t.can_redo()))
+        .unwrap_or((false, false));
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if toolbar_icon_button(
+            ui,
+            Icon::Hand,
+            30.0,
+            tool == TrackTool::Hand,
+            true,
+            "Hand (navigate)",
+        )
+        .clicked()
+        {
+            session.annotations_mut().track_tool = TrackTool::Hand;
+        }
+        if toolbar_icon_button(
+            ui,
+            Icon::Brush,
+            30.0,
+            is_place_edit,
+            true,
+            "Place / Edit point (Ctrl+Left)",
+        )
+        .clicked()
+            && !is_place_edit
+        {
+            session.annotations_mut().track_tool = TrackTool::Place;
+        }
+        if toolbar_icon_button(
+            ui,
+            Icon::Eraser,
+            30.0,
+            tool == TrackTool::Erase,
+            true,
+            "Erase point (Ctrl+Left)",
+        )
+        .clicked()
+        {
+            session.annotations_mut().track_tool = TrackTool::Erase;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if toolbar_icon_button(ui, Icon::Redo, 30.0, false, can_redo, "Redo (Ctrl+Shift+Z)")
+                .clicked()
+                && let Some(tracks) = session.annotations_mut().tracks_mut()
+                && tracks.redo().unwrap_or(false)
+            {
+                session.mark_all_dirty();
+            }
+            if toolbar_icon_button(ui, Icon::Undo, 30.0, false, can_undo, "Undo (Ctrl+Z)").clicked()
+                && let Some(tracks) = session.annotations_mut().tracks_mut()
+                && tracks.undo().unwrap_or(false)
+            {
+                session.mark_all_dirty();
+            }
+        });
+    });
+
+    let tool = session.annotations().track_tool;
+    if matches!(tool, TrackTool::Place | TrackTool::Edit) {
+        let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if segmented_button(ui, "Place", tool == TrackTool::Place, half_w).clicked() {
+                session.annotations_mut().track_tool = TrackTool::Place;
+            }
+            if segmented_button(ui, "Edit", tool == TrackTool::Edit, half_w).clicked() {
+                session.annotations_mut().track_tool = TrackTool::Edit;
+            }
+        });
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    section_heading(ui, "Display");
+    let mut style_ch = false;
+    ui.horizontal(|ui| {
+        style_ch |= ui
+            .checkbox(&mut ch.override_color, "Override color")
+            .changed();
+        if ch.override_color {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                style_ch |=
+                    show_color_swatch_popover(ui, "track-ch-color", &mut ch.color_srgb, true);
+            });
+        }
+    });
+
+    let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if segmented_button(ui, "All past", ch.all_past, half_w).clicked() {
+            ch.all_past = true;
+            style_ch = true;
+        }
+        if segmented_button(ui, "Tail", !ch.all_past, half_w).clicked() {
+            ch.all_past = false;
+            style_ch = true;
+        }
+    });
+    if !ch.all_past {
+        let mut tail = ch.trail_length;
+        if labeled_slider_u32(ui, "Tail frames", &mut tail, 0..=200, |v| format!("{v}")) {
+            ch.trail_length = tail;
+            style_ch = true;
+        }
+    }
+    style_ch |= ui
+        .checkbox(&mut ch.show_past_centroids, "Show past centroids")
+        .changed();
+
+    let min_sp = session
+        .manifest()
+        .effective_spacing_micrometers()
+        .into_iter()
+        .fold(f64::INFINITY, f64::min)
+        .max(1e-4) as f32;
+    let r_min = (min_sp * 0.1).max(0.01);
+    let r_max = (min_sp * 15.0).max(r_min * 10.0);
+    let mut pr = ch.point_radius.clamp(r_min, r_max);
+    if labeled_slider_f32(
+        ui,
+        "Sphere radius",
+        &mut pr,
+        r_min..=r_max,
+        |v| format!("{v:.2}"),
+        false,
+    ) {
+        ch.point_radius = pr;
+        style_ch = true;
+    }
+
+    let mut lw = ch.line_width;
+    if labeled_slider_f32(
+        ui,
+        "Line width",
+        &mut lw,
+        0.5..=6.0,
+        |v| format!("{v:.1} px"),
+        false,
+    ) {
+        ch.line_width = lw;
+        style_ch = true;
+    }
+
+    if style_ch {
+        if let Some(tracks) = session.annotations_mut().tracks_mut() {
+            let _ = tracks.update_channel_style(&ch);
+        }
+        session.mark_all_dirty();
+    }
+
+    if !session.annotations().seg_channels().is_empty() {
+        ui.add_space(6.0);
+        ui.separator();
+        if ui
+            .add(
+                egui::Button::new("Import from segmentation...")
+                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+            )
+            .clicked()
+        {
+            action = Some(TracksUiAction::OpenImportFromSegModal);
+        }
+    }
+
+    action
+}

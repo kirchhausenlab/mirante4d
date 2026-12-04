@@ -1,0 +1,367 @@
+use crate::error::FormatError;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const BRICK_CORE_DIM: u32 = 64;
+pub const BRICK_HALO: u32 = 1;
+pub const BRICK_PAYLOAD_DIM: u32 = BRICK_CORE_DIM + 2 * BRICK_HALO;
+pub const BRICK_PAYLOAD_VOXELS: usize =
+    (BRICK_PAYLOAD_DIM as usize) * (BRICK_PAYLOAD_DIM as usize) * (BRICK_PAYLOAD_DIM as usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntensityType {
+    U8,
+    U16,
+}
+
+impl IntensityType {
+    pub fn bytes_per_voxel(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+        }
+    }
+
+    pub fn max_value(self) -> u16 {
+        match self {
+            Self::U8 => u8::MAX as u16,
+            Self::U16 => u16::MAX,
+        }
+    }
+
+    pub fn histogram_bins(self) -> usize {
+        usize::from(self.max_value()) + 1
+    }
+
+    pub fn payload_bytes(self) -> usize {
+        BRICK_PAYLOAD_VOXELS * self.bytes_per_voxel()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhysicalUnit {
+    #[serde(rename = "Å")]
+    Angstrom,
+    #[serde(rename = "nm")]
+    Nanometer,
+    #[serde(rename = "µm")]
+    Micrometer,
+    #[serde(rename = "mm")]
+    Millimeter,
+    #[serde(rename = "cm")]
+    Centimeter,
+}
+
+impl PhysicalUnit {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Angstrom => "Å",
+            Self::Nanometer => "nm",
+            Self::Micrometer => "µm",
+            Self::Millimeter => "mm",
+            Self::Centimeter => "cm",
+        }
+    }
+
+    pub fn micrometers_per_unit(self) -> f64 {
+        match self {
+            Self::Angstrom => 1e-4,
+            Self::Nanometer => 1e-3,
+            Self::Micrometer => 1.0,
+            Self::Millimeter => 1e3,
+            Self::Centimeter => 1e4,
+        }
+    }
+
+    pub fn from_micrometers(self, micrometers: f64) -> f64 {
+        micrometers / self.micrometers_per_unit()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelInfo {
+    pub dimensions_xyz: [u32; 3],
+    pub scale_xyz: [u32; 3],
+}
+
+impl LevelInfo {
+    pub fn brick_grid_xyz(&self) -> [u32; 3] {
+        [
+            self.dimensions_xyz[0].div_ceil(BRICK_CORE_DIM),
+            self.dimensions_xyz[1].div_ceil(BRICK_CORE_DIM),
+            self.dimensions_xyz[2].div_ceil(BRICK_CORE_DIM),
+        ]
+    }
+
+    pub fn brick_count(&self) -> u64 {
+        let g = self.brick_grid_xyz();
+        u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub label: String,
+    pub source_type: String,
+    pub package_range: [u16; 2],
+    pub source_range: [f64; 2],
+    pub valid_observed_range: [f64; 2],
+}
+
+impl ChannelInfo {
+    pub fn package_to_source(&self, package_value: f64) -> f64 {
+        let p0 = f64::from(self.package_range[0]);
+        let p1 = f64::from(self.package_range[1]);
+        let s0 = self.source_range[0];
+        let s1 = self.source_range[1];
+        if (p1 - p0).abs() <= f64::EPSILON {
+            return s0;
+        }
+        let t = (package_value - p0) / (p1 - p0);
+        s0 + t * (s1 - s0)
+    }
+
+    pub fn source_to_package(&self, source_value: f64) -> f64 {
+        let p0 = f64::from(self.package_range[0]);
+        let p1 = f64::from(self.package_range[1]);
+        let s0 = self.source_range[0];
+        let s1 = self.source_range[1];
+        if (s1 - s0).abs() <= f64::EPSILON {
+            return p0;
+        }
+        let t = (source_value - s0) / (s1 - s0);
+        (p0 + t * (p1 - p0)).clamp(p0, p1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagedSegmentationInfo {
+    pub label: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub package_identifier: Uuid,
+    pub dataset_name: String,
+    pub dataset_description: String,
+    pub dimensions_xyz: [u32; 3],
+    pub timepoint_count: u32,
+    pub voxel_spacing_micrometers: Option<[f64; 3]>,
+    pub preferred_physical_unit: Option<PhysicalUnit>,
+    pub time_step_seconds: Option<f64>,
+    pub intensity_type: IntensityType,
+    pub brick_core_dim: u32,
+    pub brick_halo: u32,
+    pub levels: Vec<LevelInfo>,
+    pub channels: Vec<ChannelInfo>,
+    #[serde(default)]
+    pub packaged_segmentations: Vec<PackagedSegmentationInfo>,
+    pub shard_count: u32,
+}
+
+impl Manifest {
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(FormatError::InvalidManifest(format!(
+                "unsupported format_version {} (expected {FORMAT_VERSION})",
+                self.format_version
+            )));
+        }
+        if self.dataset_name.trim().is_empty() {
+            return Err(FormatError::InvalidManifest(
+                "dataset_name must not be empty".to_string(),
+            ));
+        }
+        if self.dimensions_xyz.contains(&0) {
+            return Err(FormatError::InvalidManifest(
+                "dimensions_xyz must be positive".to_string(),
+            ));
+        }
+        if self.timepoint_count == 0 {
+            return Err(FormatError::InvalidManifest(
+                "timepoint_count must be positive".to_string(),
+            ));
+        }
+        if self.brick_core_dim != BRICK_CORE_DIM || self.brick_halo != BRICK_HALO {
+            return Err(FormatError::InvalidManifest(format!(
+                "unsupported brick geometry core={} halo={}",
+                self.brick_core_dim, self.brick_halo
+            )));
+        }
+        if let Some(spacing) = self.voxel_spacing_micrometers
+            && spacing.iter().any(|&s| !s.is_finite() || s <= 0.0)
+        {
+            return Err(FormatError::InvalidManifest(
+                "voxel_spacing_micrometers must be finite and positive".to_string(),
+            ));
+        }
+        if let Some(dt) = self.time_step_seconds
+            && (!dt.is_finite() || dt <= 0.0)
+        {
+            return Err(FormatError::InvalidManifest(
+                "time_step_seconds must be finite and positive".to_string(),
+            ));
+        }
+        if self.levels.is_empty() {
+            return Err(FormatError::InvalidManifest(
+                "levels must not be empty".to_string(),
+            ));
+        }
+        if self.levels[0].dimensions_xyz != self.dimensions_xyz
+            || self.levels[0].scale_xyz != [1, 1, 1]
+        {
+            return Err(FormatError::InvalidManifest(
+                "level 0 must match base dimensions with scale [1, 1, 1]".to_string(),
+            ));
+        }
+        for (idx, level) in self.levels.iter().enumerate() {
+            if level.dimensions_xyz.contains(&0) || level.scale_xyz.contains(&0) {
+                return Err(FormatError::InvalidManifest(format!(
+                    "level {idx} has zero dimension or scale"
+                )));
+            }
+            if idx > 0 {
+                let prev = &self.levels[idx - 1];
+                for axis in 0..3 {
+                    if level.scale_xyz[axis] < prev.scale_xyz[axis] {
+                        return Err(FormatError::InvalidManifest(format!(
+                            "level {idx} scale decreased on axis {axis}"
+                        )));
+                    }
+                }
+            }
+        }
+        if self.channels.is_empty() {
+            return Err(FormatError::InvalidManifest(
+                "channels must not be empty".to_string(),
+            ));
+        }
+        for (idx, ch) in self.channels.iter().enumerate() {
+            if ch.label.trim().is_empty() {
+                return Err(FormatError::InvalidManifest(format!(
+                    "channel {idx} label must not be empty"
+                )));
+            }
+            if ch.source_range.iter().any(|v| !v.is_finite())
+                || ch.valid_observed_range.iter().any(|v| !v.is_finite())
+            {
+                return Err(FormatError::InvalidManifest(format!(
+                    "channel {idx} has non-finite range"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_spacing_micrometers(&self) -> [f64; 3] {
+        self.voxel_spacing_micrometers.unwrap_or([1.0, 1.0, 1.0])
+    }
+
+    pub fn level_spacing_micrometers(&self, lod: usize) -> [f64; 3] {
+        let base = self.effective_spacing_micrometers();
+        let scale = self.levels[lod].scale_xyz;
+        [
+            base[0] * f64::from(scale[0]),
+            base[1] * f64::from(scale[1]),
+            base[2] * f64::from(scale[2]),
+        ]
+    }
+}
+
+pub fn compute_anisotropy_aware_levels(
+    dimensions_xyz: [u32; 3],
+    voxel_spacing_micrometers: Option<[f64; 3]>,
+) -> Vec<LevelInfo> {
+    let mut levels = vec![LevelInfo {
+        dimensions_xyz,
+        scale_xyz: [1, 1, 1],
+    }];
+    let base_spacing = voxel_spacing_micrometers.unwrap_or([1.0, 1.0, 1.0]);
+    let mut dims = dimensions_xyz;
+    let mut scale = [1u32; 3];
+
+    while dims.iter().any(|&d| d > BRICK_CORE_DIM) {
+        let cur_spacing = [
+            base_spacing[0] * f64::from(scale[0]),
+            base_spacing[1] * f64::from(scale[1]),
+            base_spacing[2] * f64::from(scale[2]),
+        ];
+        let max_spacing = cur_spacing[0].max(cur_spacing[1]).max(cur_spacing[2]);
+        let mut factor = [1u32; 3];
+        let mut any_halved = false;
+        for axis in 0..3 {
+            if dims[axis] > 1 && cur_spacing[axis] <= max_spacing * 0.500_001 {
+                factor[axis] = 2;
+                any_halved = true;
+            }
+        }
+        if !any_halved {
+            for axis in 0..3 {
+                if dims[axis] > 1 {
+                    factor[axis] = 2;
+                }
+            }
+        }
+        let next_dims = [
+            dims[0].div_ceil(factor[0]),
+            dims[1].div_ceil(factor[1]),
+            dims[2].div_ceil(factor[2]),
+        ];
+        let next_scale = [
+            scale[0].saturating_mul(factor[0]),
+            scale[1].saturating_mul(factor[1]),
+            scale[2].saturating_mul(factor[2]),
+        ];
+        if next_dims == dims {
+            break;
+        }
+        dims = next_dims;
+        scale = next_scale;
+        levels.push(LevelInfo {
+            dimensions_xyz: dims,
+            scale_xyz: scale,
+        });
+    }
+    levels
+}
+
+pub fn auto_contrast_window(histogram: &[u64], clip_fraction: f64) -> [f64; 2] {
+    if histogram.is_empty() {
+        return [0.0, 1.0];
+    }
+    let total: u64 = histogram.iter().sum();
+    if total == 0 {
+        return [0.0, (histogram.len() - 1) as f64];
+    }
+    let frac = clip_fraction.clamp(0.0, 0.49);
+    let low_target = ((total as f64) * frac).floor() as u64;
+    let high_target = ((total as f64) * (1.0 - frac)).ceil() as u64;
+    let mut acc = 0u64;
+    let mut low = 0usize;
+    let mut high = histogram.len() - 1;
+    let mut found_low = false;
+    for (bin, &count) in histogram.iter().enumerate() {
+        acc = acc.saturating_add(count);
+        if !found_low && acc > low_target {
+            low = bin;
+            found_low = true;
+        }
+        if acc >= high_target {
+            high = bin;
+            break;
+        }
+    }
+    if high <= low {
+        let max_bin = histogram.len() - 1;
+        if low < max_bin {
+            high = low + 1;
+        } else {
+            low = low.saturating_sub(1);
+        }
+    }
+    [low as f64, high as f64]
+}

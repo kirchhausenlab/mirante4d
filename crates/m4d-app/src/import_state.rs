@@ -1,0 +1,298 @@
+use crossbeam_channel::{Receiver, unbounded};
+use m4d_format::{IntensityType, PhysicalUnit};
+use m4d_packaging::{
+    BackgroundReplacementConfig, ChannelSourceConfig, ChannelSourceKind, PackagingConfig,
+    PackagingOutput, PackagingPhase, PackagingProgress, PackagingWarning, ResolvedSeed,
+    SourceInspection, inspect_source, run_packaging,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+pub struct PreflightChannelRow {
+    pub source_path: Option<PathBuf>,
+    pub inspection: Option<SourceInspection>,
+    pub inspect_error: Option<String>,
+    pub label: String,
+    pub kind: ChannelSourceKind,
+    pub repeat_across_time: bool,
+    pub bg_values_text: String,
+    pub bg_seeds_text: String,
+    pub resolved_seeds: Vec<ResolvedSeed>,
+    pub seed_error: Option<String>,
+    pub bg_dilation: u32,
+    pub bg_share: bool,
+}
+
+impl Default for PreflightChannelRow {
+    fn default() -> Self {
+        Self {
+            source_path: None,
+            inspection: None,
+            inspect_error: None,
+            label: String::new(),
+            kind: ChannelSourceKind::Intensity,
+            repeat_across_time: false,
+            bg_values_text: String::new(),
+            bg_seeds_text: String::new(),
+            resolved_seeds: Vec::new(),
+            seed_error: None,
+            bg_dilation: 0,
+            bg_share: false,
+        }
+    }
+}
+
+pub struct RunningImport {
+    pub cancel: Arc<AtomicBool>,
+    pub progress_rx: Receiver<PackagingProgress>,
+    pub done_rx: Receiver<Result<PackagingOutput, String>>,
+    pub last_progress: Option<PackagingProgress>,
+}
+
+pub struct ImportWizardState {
+    pub open: bool,
+    pub dataset_name: String,
+    pub dataset_description: String,
+    pub channels: Vec<PreflightChannelRow>,
+    pub target_intensity: IntensityType,
+    pub spacing_unit: PhysicalUnit,
+    pub spacing_xyz: [f64; 3],
+    pub spacing_known: bool,
+    pub package_file_name: String,
+    pub destination_dir: Option<PathBuf>,
+    pub confirm_overwrite: bool,
+    pub running: Option<RunningImport>,
+    pub pending_warnings: Option<(PathBuf, Vec<PackagingWarning>)>,
+    pub finished_path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl Default for ImportWizardState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            dataset_name: String::new(),
+            dataset_description: String::new(),
+            channels: vec![PreflightChannelRow::default()],
+            target_intensity: IntensityType::U16,
+            spacing_unit: PhysicalUnit::Micrometer,
+            spacing_xyz: [1.0, 1.0, 1.0],
+            spacing_known: false,
+            package_file_name: String::new(),
+            destination_dir: None,
+            confirm_overwrite: false,
+            running: None,
+            pending_warnings: None,
+            finished_path: None,
+            error: None,
+        }
+    }
+}
+
+impl ImportWizardState {
+    pub fn set_channel_source(&mut self, index: usize, path: PathBuf) {
+        if index >= self.channels.len() {
+            return;
+        }
+        self.error = None;
+        self.finished_path = None;
+        self.pending_warnings = None;
+        match inspect_source(&path) {
+            Ok(insp) => {
+                if self.dataset_name.trim().is_empty() {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Dataset".to_string());
+                    self.dataset_name = stem.clone();
+                    if self.package_file_name.trim().is_empty() {
+                        self.package_file_name = format!("{stem}.m4d");
+                    }
+                }
+                if self.destination_dir.is_none() {
+                    self.destination_dir = path.parent().map(PathBuf::from);
+                }
+                if !self.spacing_known
+                    && let Some(sp_um) = insp.voxel_spacing_micrometers
+                {
+                    let u = insp
+                        .preferred_physical_unit
+                        .unwrap_or(PhysicalUnit::Micrometer);
+                    let f = 1.0 / u.micrometers_per_unit();
+                    self.spacing_unit = u;
+                    self.spacing_xyz = [sp_um[0] * f, sp_um[1] * f, sp_um[2] * f];
+                    self.spacing_known = true;
+                }
+                let row = &mut self.channels[index];
+                if row.label.trim().is_empty() {
+                    row.label = insp
+                        .channels
+                        .first()
+                        .map(|c| c.label.clone())
+                        .unwrap_or_else(|| format!("Channel {}", index + 1));
+                }
+                row.source_path = Some(path);
+                row.inspection = Some(insp);
+                row.inspect_error = None;
+                row.resolved_seeds.clear();
+                row.seed_error = None;
+            }
+            Err(err) => {
+                let row = &mut self.channels[index];
+                row.source_path = Some(path);
+                row.inspection = None;
+                row.inspect_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn set_destination_dir(&mut self, dir: PathBuf) {
+        self.destination_dir = Some(dir);
+    }
+
+    pub fn resolved_destination(&self) -> Option<PathBuf> {
+        let dir = self.destination_dir.as_ref()?;
+        let raw = self.package_file_name.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let name = if raw.ends_with(".m4d") {
+            raw.to_string()
+        } else {
+            format!("{raw}.m4d")
+        };
+        Some(dir.join(name))
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let Some(run) = self.running.as_mut() else {
+            return false;
+        };
+        while let Ok(p) = run.progress_rx.try_recv() {
+            run.last_progress = Some(p);
+        }
+        if let Ok(done) = run.done_rx.try_recv() {
+            self.running = None;
+            match done {
+                Ok(out) => {
+                    if out.warnings.is_empty() {
+                        self.finished_path = Some(out.destination_path);
+                    } else {
+                        self.pending_warnings = Some((out.destination_path, out.warnings));
+                    }
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        true
+    }
+
+    pub fn start(&mut self) {
+        let Some(dest) = self.resolved_destination() else {
+            self.error = Some("Destination path is required".to_string());
+            return;
+        };
+        let mut ch_cfgs = Vec::new();
+        for row in &self.channels {
+            let Some(ref path) = row.source_path else {
+                continue;
+            };
+            let values = parse_f64_list(&row.bg_values_text);
+            let seeds = parse_seed_list(&row.bg_seeds_text);
+            let bg = BackgroundReplacementConfig {
+                enabled: !values.is_empty() || !seeds.is_empty(),
+                values,
+                seeds,
+                threshold: 0.0,
+                replacement_value: 0,
+                dilation_radius: row.bg_dilation,
+                share_with_other_channels: row.bg_share,
+            };
+            ch_cfgs.push(ChannelSourceConfig {
+                source_path: path.clone(),
+                label: row.label.clone(),
+                kind: row.kind,
+                repeat_across_time: row.repeat_across_time,
+                background: bg,
+            });
+        }
+        if ch_cfgs.is_empty() {
+            self.error = Some("Add at least one channel source".to_string());
+            return;
+        }
+        let mut cfg = PackagingConfig::default_for(ch_cfgs[0].source_path.clone(), dest);
+        cfg.channels = ch_cfgs;
+        cfg.dataset_name = self.dataset_name.trim().to_string();
+        cfg.dataset_description = self.dataset_description.clone();
+        cfg.target_intensity = self.target_intensity;
+        if self.spacing_known {
+            let f = self.spacing_unit.micrometers_per_unit();
+            cfg.voxel_spacing_micrometers = Some([
+                self.spacing_xyz[0] * f,
+                self.spacing_xyz[1] * f,
+                self.spacing_xyz[2] * f,
+            ]);
+            cfg.preferred_physical_unit = Some(self.spacing_unit);
+        }
+        cfg.overwrite = self.confirm_overwrite;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (ptx, prx) = unbounded();
+        let (dtx, drx) = unbounded();
+        std::thread::spawn(move || {
+            let res = run_packaging(&cfg, &cancel_bg, Some(&ptx)).map_err(|e| e.to_string());
+            let _ = dtx.send(res);
+        });
+        self.error = None;
+        self.finished_path = None;
+        self.pending_warnings = None;
+        self.running = Some(RunningImport {
+            cancel,
+            progress_rx: prx,
+            done_rx: drx,
+            last_progress: None,
+        });
+    }
+}
+
+pub enum ImportUiAction {
+    PickChannelFile(usize),
+    PickChannelFolder(usize),
+    PickDestinationDir,
+    OpenPackaged(PathBuf),
+    ToggleTheme,
+    Close,
+}
+
+pub(crate) fn phase_label(phase: PackagingPhase) -> &'static str {
+    match phase {
+        PackagingPhase::Inspecting => "Inspecting sources",
+        PackagingPhase::Calibrating => "Scanning intensity range",
+        PackagingPhase::Building => "Encoding bricks",
+        PackagingPhase::Finalizing => "Finalizing package",
+        PackagingPhase::Done => "Done",
+    }
+}
+
+pub(crate) fn parse_f64_list(s: &str) -> Vec<f64> {
+    s.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter_map(|tok| tok.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
+pub(crate) fn parse_seed_list(s: &str) -> Vec<[u32; 3]> {
+    let mut out = Vec::new();
+    for entry in s.split(';') {
+        let nums: Vec<u32> = entry
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|tok| tok.trim().parse::<u32>().ok())
+            .collect();
+        if nums.len() == 3 {
+            out.push([nums[0], nums[1], nums[2]]);
+        }
+    }
+    out
+}

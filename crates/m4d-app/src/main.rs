@@ -1,0 +1,338 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use m4d_app::AppUi;
+use m4d_render::GpuContext;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    VrWake,
+}
+
+struct WindowState {
+    window: Arc<Window>,
+    gpu: GpuContext,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    app_ui: AppUi,
+}
+
+impl WindowState {
+    fn new(
+        window: Arc<Window>,
+        initial_path: Option<PathBuf>,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self, String> {
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let (gpu, surface) =
+            GpuContext::new_for_surface(window.clone()).map_err(|e| e.to_string())?;
+        eprintln!(
+            "Mirante4D GPU: {} ({:?}, {:?})",
+            gpu.capabilities.adapter_name, gpu.capabilities.backend, gpu.capabilities.device_type
+        );
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "no supported surface format".to_string())?;
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::default(),
+            width,
+            height,
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&gpu.device, &config);
+
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu.capabilities.max_texture_dimension_2d as usize),
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        let mut app_ui = AppUi::new_native(&gpu)?;
+        app_ui.set_vr_wakeup(Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::VrWake);
+        }));
+        if let Some(path) = initial_path
+            && let Err(err) = app_ui.open_package(&gpu, &path)
+        {
+            eprintln!("Failed to open {}: {err}", path.display());
+            app_ui.set_status_error(err);
+        }
+
+        Ok(Self {
+            window,
+            gpu,
+            surface,
+            config,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            app_ui,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.config.width != w || self.config.height != h {
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.gpu.device, &self.config);
+            let sf = self.window.scale_factor() as f32;
+            self.app_ui.config.window_width = (w as f32 / sf).max(640.0);
+            self.app_ui.config.window_height = (h as f32 / sf).max(480.0);
+        }
+    }
+
+    fn render(&mut self) {
+        let now = Instant::now();
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let gpu = &self.gpu;
+        let egui_renderer = &mut self.egui_renderer;
+        let app_ui = &mut self.app_ui;
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            app_ui.draw_ui(ui, gpu, Some(egui_renderer), now);
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+
+        let tris = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for delta in &deltas {
+                self.egui_renderer
+                    .update_texture(&self.gpu.device, &self.gpu.queue, id, delta);
+            }
+        }
+        let free_ids: Vec<_> = full_output.textures_delta.free.drain().collect();
+
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: self.window.scale_factor() as f32,
+        };
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                for id in &free_ids {
+                    self.egui_renderer.free_texture(id);
+                }
+                return;
+            }
+            _ => {
+                for id in &free_ids {
+                    self.egui_renderer.free_texture(id);
+                }
+                return;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame-encoder"),
+            });
+        self.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_descriptor,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.07,
+                            g: 0.08,
+                            b: 0.10,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            self.egui_renderer
+                .render(&mut pass, &tris, &screen_descriptor);
+        }
+        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu.queue.present(frame);
+
+        for id in &free_ids {
+            self.egui_renderer.free_texture(id);
+        }
+    }
+}
+
+struct DesktopApp {
+    initial_path: Option<PathBuf>,
+    proxy: EventLoopProxy<UserEvent>,
+    state: Option<WindowState>,
+    next_redraw: Option<Instant>,
+}
+
+impl ApplicationHandler<UserEvent> for DesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let cfg = m4d_app::AppConfig::load();
+        let attrs = WindowAttributes::default()
+            .with_title("Mirante4D")
+            .with_inner_size(LogicalSize::new(
+                f64::from(cfg.window_width.clamp(640.0, 3840.0)),
+                f64::from(cfg.window_height.clamp(480.0, 2160.0)),
+            ));
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        match WindowState::new(window, self.initial_path.take(), self.proxy.clone()) {
+            Ok(state) => {
+                self.state = Some(state);
+            }
+            Err(err) => {
+                eprintln!("Mirante4D initialization failed: {err}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            UserEvent::VrWake => {
+                if state.app_ui.tick_vr(&state.gpu, Instant::now()) {
+                    state.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let response = state.egui_state.on_window_event(&state.window, &event);
+        if response.repaint {
+            state.window.request_redraw();
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                state.app_ui.close_package();
+                state.app_ui.config.save();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                state.resize(size.width, size.height);
+                state.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.next_redraw = None;
+                state.render();
+                if state.app_ui.quit_requested {
+                    state.app_ui.close_package();
+                    state.app_ui.config.save();
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        if state.app_ui.is_vr_active() {
+            if state.app_ui.tick_vr(&state.gpu, now) {
+                state.window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(8)));
+            return;
+        }
+        if let Some(deadline) = self.next_redraw
+            && now >= deadline
+        {
+            self.next_redraw = None;
+            state.window.request_redraw();
+            return;
+        }
+        if let Some(wait) = state.app_ui.next_repaint_wait(now) {
+            if wait <= std::time::Duration::from_millis(2) {
+                self.next_redraw = None;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
+                state.window.request_redraw();
+            } else {
+                let target = now + wait;
+                self.next_redraw = Some(target);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+            }
+        } else {
+            self.next_redraw = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+fn main() {
+    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .expect("create event loop");
+    let proxy = event_loop.create_proxy();
+    let mut app = DesktopApp {
+        initial_path,
+        proxy,
+        state: None,
+        next_redraw: None,
+    };
+    event_loop.run_app(&mut app).expect("run event loop");
+}

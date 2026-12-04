@@ -1,0 +1,460 @@
+use crate::theme::{UiPalette, semibold_text};
+use crate::widgets::segmented_button;
+use egui::RichText;
+use m4d_annotations::TiffExportLayout;
+use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiffTimeScope {
+    Current,
+    All,
+    Range,
+}
+
+pub struct ExportTiffModal {
+    pub layout: TiffExportLayout,
+    pub scope: TiffTimeScope,
+    pub first_t: u32,
+    pub last_t: u32,
+}
+
+pub struct ImportFromSegModal {
+    pub seg_channel_id: u32,
+    pub full_channel: bool,
+    pub selected_labels: HashSet<u16>,
+    pub target_name: String,
+}
+
+pub struct CopySegModal {
+    pub src_channel_id: u32,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ClearAllSeg,
+    ClearAllTracks,
+    ReturnFrontPage,
+    QuitApp,
+}
+
+#[derive(Default)]
+pub struct ModalState {
+    pub show_controls: bool,
+    pub show_about: bool,
+    pub copy_seg: Option<CopySegModal>,
+    pub export_tiff: Option<ExportTiffModal>,
+    pub import_from_seg: Option<ImportFromSegModal>,
+    pub confirm: Option<ConfirmAction>,
+}
+
+pub enum ModalOutput {
+    ExportTiffPickFile {
+        first_t: u32,
+    },
+    ExportTiffPickDir {
+        first_t: u32,
+        last_t: u32,
+        layout: TiffExportLayout,
+    },
+    ReturnFrontPage,
+    QuitApp,
+    SelectDynamicTab,
+}
+
+pub fn show_modals(
+    ctx: &egui::Context,
+    modals: &mut ModalState,
+    session: &mut ViewerSession,
+) -> Option<ModalOutput> {
+    let mut output = None;
+    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc_pressed
+        && (modals.export_tiff.take().is_some()
+            || modals.copy_seg.take().is_some()
+            || modals.import_from_seg.take().is_some()
+            || modals.confirm.take().is_some()
+            || modals.show_controls
+            || modals.show_about)
+    {
+        modals.show_controls = false;
+        modals.show_about = false;
+        return None;
+    }
+
+    if modals.show_controls {
+        let mut open = modals.show_controls;
+        egui::Window::new("Controls")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                let pal = UiPalette::from_visuals(ui.visuals());
+                egui::Grid::new("controls-cheat")
+                    .num_columns(2)
+                    .spacing([16.0, 5.0])
+                    .show(ui, |ui| {
+                        let rows = [
+                            ("3D Left-drag", "Orbit"),
+                            ("3D Shift+Left-drag", "Pan"),
+                            ("3D Wheel", "Zoom"),
+                            ("2D Left-drag", "Pan"),
+                            ("2D Shift+Left-drag", "Oblique rotate slices"),
+                            ("2D Wheel / Shift+Wheel", "Step slice ±1 / ±10"),
+                            ("2D Ctrl+Wheel", "Zoom around pointer"),
+                            ("Right-click", "Center view on point"),
+                            ("Left-click", "Pick track"),
+                            ("Ctrl+Left click/drag", "Execute active tool"),
+                            ("W/S, A/D, Q/E", "Forward/back, left/right, up/down"),
+                            ("Z / C", "Roll 3D camera"),
+                            ("Space / Left-Right", "Play-pause / step timepoint"),
+                            ("PageUp / PageDown", "Step label or object"),
+                            ("1 – 8", "Select channel"),
+                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
+                            ("Esc", "Switch to Hand tool"),
+                        ];
+                        for (k, v) in rows {
+                            ui.label(semibold_text(k, 12.5).color(pal.text_primary));
+                            ui.label(RichText::new(v).color(pal.text_secondary));
+                            ui.end_row();
+                        }
+                    });
+            });
+        modals.show_controls = open;
+    }
+
+    if modals.show_about {
+        let mut open = modals.show_about;
+        egui::Window::new("About Mirante4D")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let pal = UiPalette::from_visuals(ui.visuals());
+                ui.label(semibold_text("Mirante4D", 18.0).color(pal.text_primary));
+                ui.label(
+                    RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui.label("4D Microscopy Volume & Slice Viewer");
+                ui.add_space(4.0);
+                ui.hyperlink_to(
+                    "github.com/mirante4d/mirante4d",
+                    "https://github.com/mirante4d/mirante4d",
+                );
+            });
+        modals.show_about = open;
+    }
+
+    if let Some(mut modal) = modals.copy_seg.take() {
+        let mut keep = true;
+        egui::Window::new("Copy segmentation")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut modal.new_name);
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() && !modal.new_name.trim().is_empty() {
+                        if let Ok(ch) = session
+                            .annotations_mut()
+                            .copy_seg_channel(modal.src_channel_id, modal.new_name.trim())
+                        {
+                            session.dispatch(ViewerCommand::SetSelection(
+                                ChannelSelection::Segmentation(ch.id),
+                            ));
+                            session.mark_all_dirty();
+                            output = Some(ModalOutput::SelectDynamicTab);
+                        }
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+        if keep {
+            modals.copy_seg = Some(modal);
+        }
+    }
+
+    if let Some(mut modal) = modals.export_tiff.take() {
+        let mut keep = true;
+        let t_count = session.manifest().timepoint_count;
+        let cur_t = session.state().timepoint;
+        egui::Window::new("Export segmentation TIFF")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Format");
+                    if segmented_button(
+                        ui,
+                        "3D stack",
+                        modal.layout == TiffExportLayout::Stack3D,
+                        84.0,
+                    )
+                    .clicked()
+                    {
+                        modal.layout = TiffExportLayout::Stack3D;
+                    }
+                    if segmented_button(
+                        ui,
+                        "2D slices",
+                        modal.layout == TiffExportLayout::Slices2D,
+                        84.0,
+                    )
+                    .clicked()
+                    {
+                        modal.layout = TiffExportLayout::Slices2D;
+                    }
+                });
+                if t_count > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label("Timepoints");
+                        if segmented_button(
+                            ui,
+                            "Current T",
+                            modal.scope == TiffTimeScope::Current,
+                            76.0,
+                        )
+                        .clicked()
+                        {
+                            modal.scope = TiffTimeScope::Current;
+                        }
+                        if segmented_button(ui, "All T", modal.scope == TiffTimeScope::All, 56.0)
+                            .clicked()
+                        {
+                            modal.scope = TiffTimeScope::All;
+                        }
+                        if segmented_button(ui, "Range", modal.scope == TiffTimeScope::Range, 60.0)
+                            .clicked()
+                        {
+                            modal.scope = TiffTimeScope::Range;
+                        }
+                    });
+                    if modal.scope == TiffTimeScope::Range {
+                        let mut first_1 = (modal.first_t + 1).clamp(1, t_count);
+                        let mut last_1 = (modal.last_t + 1).clamp(1, t_count);
+                        ui.horizontal(|ui| {
+                            ui.label("First T");
+                            if ui
+                                .add(egui::DragValue::new(&mut first_1).range(1..=t_count))
+                                .changed()
+                            {
+                                modal.first_t = first_1.saturating_sub(1);
+                            }
+                            ui.label("Last T");
+                            if ui
+                                .add(egui::DragValue::new(&mut last_1).range(1..=t_count))
+                                .changed()
+                            {
+                                modal.last_t = last_1.saturating_sub(1);
+                            }
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export...").clicked() {
+                        let (first_t, last_t) = match modal.scope {
+                            TiffTimeScope::Current => (cur_t, cur_t),
+                            TiffTimeScope::All => (0, t_count.saturating_sub(1)),
+                            TiffTimeScope::Range => (
+                                modal.first_t.min(modal.last_t),
+                                modal.first_t.max(modal.last_t),
+                            ),
+                        };
+                        if modal.layout == TiffExportLayout::Stack3D && first_t == last_t {
+                            output = Some(ModalOutput::ExportTiffPickFile { first_t });
+                        } else {
+                            output = Some(ModalOutput::ExportTiffPickDir {
+                                first_t,
+                                last_t,
+                                layout: modal.layout,
+                            });
+                        }
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+        if keep {
+            modals.export_tiff = Some(modal);
+        }
+    }
+
+    if let Some(mut modal) = modals.import_from_seg.take() {
+        let mut keep = true;
+        let seg_channels = session.annotations().seg_channels();
+        egui::Window::new("Import from segmentation")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let cur_name = seg_channels
+                    .iter()
+                    .find(|c| c.id == modal.seg_channel_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Segmentation");
+                ui.horizontal(|ui| {
+                    ui.label("Source");
+                    egui::ComboBox::from_id_salt("imp-seg-src")
+                        .selected_text(cur_name)
+                        .show_ui(ui, |ui| {
+                            for sc in &seg_channels {
+                                ui.selectable_value(&mut modal.seg_channel_id, sc.id, &sc.name);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Target name");
+                    ui.text_edit_singleline(&mut modal.target_name);
+                });
+                ui.horizontal(|ui| {
+                    if segmented_button(ui, "Full channel", modal.full_channel, 104.0).clicked() {
+                        modal.full_channel = true;
+                    }
+                    if segmented_button(ui, "Selected labels", !modal.full_channel, 112.0).clicked()
+                    {
+                        modal.full_channel = false;
+                    }
+                });
+                if !modal.full_channel {
+                    let labels = session
+                        .annotations()
+                        .seg()
+                        .and_then(|s| s.list_labels(modal.seg_channel_id).ok())
+                        .unwrap_or_default();
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for lbl in &labels {
+                                let mut checked = modal.selected_labels.contains(&lbl.label_id);
+                                if ui
+                                    .checkbox(
+                                        &mut checked,
+                                        format!("#{} {}", lbl.label_id, lbl.name),
+                                    )
+                                    .changed()
+                                {
+                                    if checked {
+                                        modal.selected_labels.insert(lbl.label_id);
+                                    } else {
+                                        modal.selected_labels.remove(&lbl.label_id);
+                                    }
+                                }
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        let filter = (!modal.full_channel).then_some(&modal.selected_labels);
+                        let name = if modal.target_name.trim().is_empty() {
+                            format!("{cur_name} Tracks")
+                        } else {
+                            modal.target_name.trim().to_string()
+                        };
+                        if session
+                            .annotations_mut()
+                            .convert_seg_to_tracks(modal.seg_channel_id, &name, filter)
+                            .is_ok()
+                        {
+                            if let Some(tid) = session.annotations().active_track_channel {
+                                session.dispatch(ViewerCommand::SetSelection(
+                                    ChannelSelection::Tracks(tid),
+                                ));
+                            }
+                            session.mark_all_dirty();
+                            output = Some(ModalOutput::SelectDynamicTab);
+                        }
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+        if keep {
+            modals.import_from_seg = Some(modal);
+        }
+    }
+
+    if let Some(conf) = modals.confirm {
+        let mut close = false;
+        let (title, prompt, confirm_lbl) = match conf {
+            ConfirmAction::ClearAllSeg => (
+                "Clear all labels",
+                "Delete all labels and voxels in this channel?",
+                "Clear all",
+            ),
+            ConfirmAction::ClearAllTracks => (
+                "Clear all objects",
+                "Delete all objects and points in this channel?",
+                "Clear all",
+            ),
+            ConfirmAction::ReturnFrontPage => (
+                "Unsaved changes",
+                "Discard unsaved annotation changes and return?",
+                "Discard",
+            ),
+            ConfirmAction::QuitApp => (
+                "Unsaved changes",
+                "Discard unsaved annotation changes and quit?",
+                "Quit",
+            ),
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(prompt);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(confirm_lbl).clicked() {
+                        match conf {
+                            ConfirmAction::ClearAllSeg => {
+                                let _ = session.annotations_mut().clear_all_labels();
+                                session.mark_all_dirty();
+                            }
+                            ConfirmAction::ClearAllTracks => {
+                                if let Some(ch) = session.annotations().active_track_channel
+                                    && let Some(tracks) = session.annotations_mut().tracks_mut()
+                                {
+                                    let _ = tracks.clear_all_tracks(ch);
+                                    session.annotations_mut().active_track_id = None;
+                                    session.mark_all_dirty();
+                                }
+                            }
+                            ConfirmAction::ReturnFrontPage => {
+                                output = Some(ModalOutput::ReturnFrontPage);
+                            }
+                            ConfirmAction::QuitApp => {
+                                output = Some(ModalOutput::QuitApp);
+                            }
+                        }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            modals.confirm = None;
+        }
+    }
+
+    output
+}

@@ -1,0 +1,27 @@
+mod residency;
+mod segmentation;
+
+use m4d_render::{ENTRY_EMPTY, GpuContext, VolumeRenderer};
+use std::sync::OnceLock;
+
+static SHARED_GPU: OnceLock<GpuContext> = OnceLock::new();
+
+pub fn shared_gpu() -> &'static GpuContext {
+    SHARED_GPU.get_or_init(|| GpuContext::new_headless().expect("headless GPU"))
+}
+
+pub fn page_table_lod_counts(renderer: &VolumeRenderer) -> (usize, usize) {
+    let mut l0 = 0usize;
+    let mut l1 = 0usize;
+    for e in renderer.page_table().entries() {
+        if e.flags == ENTRY_EMPTY {
+            continue;
+        }
+        match e.lod() {
+            0 => l0 += 1,
+            1 => l1 += 1,
+            _ => {}
+        }
+    }
+    (l0, l1)
+}

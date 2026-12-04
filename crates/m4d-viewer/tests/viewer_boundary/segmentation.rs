@@ -1,0 +1,319 @@
+use crate::shared_gpu;
+use glam::{DQuat, DVec3};
+use m4d_format::{
+    BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, ChannelInfo, FORMAT_VERSION,
+    IntensityType, LevelInfo, Manifest, PackageWriter, PhysicalUnit,
+};
+use m4d_render::{OffscreenTarget, VolumeRenderer};
+use m4d_testkit::packages::build_4d_2lod_multibrick_pkg;
+use m4d_viewer::{
+    LayoutMode, MemoryBudgets, PanelKind, PanelViewports, ViewerCommand, ViewerSession,
+};
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+use uuid::Uuid;
+
+#[test]
+fn resident_tail_avoids_reloads_and_sparse_labels_never_bleed_into_empty_chunks() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = build_4d_2lod_multibrick_pkg(dir.path());
+    let gpu = shared_gpu();
+
+    let mut session = ViewerSession::open(&pkg_dir, MemoryBudgets::auto_detect()).unwrap();
+    let mut renderer = VolumeRenderer::new(
+        gpu,
+        session.manifest().intensity_type,
+        session.state().budgets.vram_bytes,
+    )
+    .unwrap();
+
+    let t_xy = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 512, 512, true).unwrap();
+    let targets = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let vps = PanelViewports {
+        xy: [256, 256],
+        xz: [256, 256],
+        yz: [256, 256],
+        vol3d: [512, 512],
+    };
+
+    let now = Instant::now();
+    let mut settled = false;
+    for _ in 0..80 {
+        let rep = session.update_and_render(
+            gpu,
+            &mut renderer,
+            targets,
+            vps,
+            now,
+            Duration::from_millis(50),
+        );
+        if !rep.needs_repaint && rep.resident_volume_lod == Some(0) {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(settled);
+
+    let mut reload_ops = 0usize;
+    for cmd in [
+        ViewerCommand::Zoom3D { factor: 10.0 },
+        ViewerCommand::Zoom3D { factor: 0.1 },
+        ViewerCommand::SetLayout(LayoutMode::Volume3D),
+        ViewerCommand::SetLayout(LayoutMode::FourPanelRight),
+    ] {
+        session.dispatch(cmd);
+        let rep = session.update_and_render(
+            gpu,
+            &mut renderer,
+            targets,
+            vps,
+            now,
+            Duration::from_millis(50),
+        );
+        reload_ops += rep.residency.decoded_this_tick + rep.residency.uploaded_this_tick;
+    }
+    assert_eq!(reload_ops, 0);
+
+    session.dispatch(ViewerCommand::SetChannelVisible {
+        ch: 0,
+        visible: false,
+    });
+    session.dispatch(ViewerCommand::SetChannelVisible {
+        ch: 1,
+        visible: false,
+    });
+    session.dispatch(ViewerCommand::SetSliceCursor(DVec3::new(32.5, 32.5, 32.5)));
+    let ch = session
+        .annotations_mut()
+        .create_seg_channel("SparseTest")
+        .unwrap();
+    let mut red = session
+        .annotations_mut()
+        .allocate_label(Some("Red"))
+        .unwrap();
+    red.color_srgb = [1.0, 0.0, 0.0];
+    session.annotations_mut().update_label(&red).unwrap();
+    session
+        .annotations_mut()
+        .set_seg_channel_style(ch.id, true, 1.0)
+        .unwrap();
+    session.annotations_mut().brush_radius = 12.0;
+    session.annotations_mut().brush_3d = true;
+    session
+        .annotations_mut()
+        .begin_seg_stroke(
+            PanelKind::Xy,
+            0,
+            [32.0, 32.0, 32.0],
+            false,
+            DQuat::IDENTITY,
+            None,
+        )
+        .unwrap();
+    session.annotations_mut().finish_seg_stroke(false).unwrap();
+    session.mark_all_dirty();
+
+    let rep_lbl = session.update_and_render(
+        gpu,
+        &mut renderer,
+        targets,
+        vps,
+        now,
+        Duration::from_millis(50),
+    );
+    assert_eq!(rep_lbl.seg_label_lods, Some((0, 0)));
+
+    let xy_px = t_xy.read_rgba8(gpu).unwrap();
+    let plane_xy = session.state().slices.to_slice_plane(PanelKind::Xy, vps.xy);
+    let sample_xy = |vox: DVec3| -> [u8; 4] {
+        let w = m4d_format::voxel_to_physical(session.manifest(), vox);
+        let rel = w - plane_xy.origin_world;
+        let u = rel.dot(plane_xy.u_axis) / plane_xy.half_extent_uv[0];
+        let v = rel.dot(plane_xy.v_axis) / plane_xy.half_extent_uv[1];
+        let px = ((u * 0.5 + 0.5) * f64::from(vps.xy[0])).floor() as usize;
+        let py = ((0.5 - v * 0.5) * f64::from(vps.xy[1])).floor() as usize;
+        let idx = (py * vps.xy[0] as usize + px) * 4;
+        [xy_px[idx], xy_px[idx + 1], xy_px[idx + 2], xy_px[idx + 3]]
+    };
+    let painted = sample_xy(DVec3::new(32.5, 32.5, 32.5));
+    let empty = sample_xy(DVec3::new(96.5, 32.5, 32.5));
+    assert!(painted[0] > 180 && painted[1] < 40);
+    assert!(empty[0] < 40 && empty[1] < 40 && empty[2] < 45);
+    session.close_clean();
+}
+
+#[test]
+fn multi_lod_segmentation_gpu_sync_and_hidden_intensity_3d_label_picking() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("seg_2lod.m4d");
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        package_identifier: Uuid::new_v4(),
+        dataset_name: "Seg2Lod".to_string(),
+        dataset_description: "2-LOD seg test".to_string(),
+        dimensions_xyz: [128, 128, 128],
+        timepoint_count: 1,
+        voxel_spacing_micrometers: Some([1.0, 1.0, 1.0]),
+        preferred_physical_unit: Some(PhysicalUnit::Micrometer),
+        time_step_seconds: None,
+        intensity_type: IntensityType::U8,
+        brick_core_dim: BRICK_CORE_DIM,
+        brick_halo: BRICK_HALO,
+        levels: vec![
+            LevelInfo {
+                dimensions_xyz: [128, 128, 128],
+                scale_xyz: [1, 1, 1],
+            },
+            LevelInfo {
+                dimensions_xyz: [64, 64, 64],
+                scale_xyz: [2, 2, 2],
+            },
+        ],
+        channels: vec![ChannelInfo {
+            label: "Ch0".to_string(),
+            source_type: "u8".to_string(),
+            package_range: [0, 255],
+            source_range: [0.0, 255.0],
+            valid_observed_range: [0.0, 255.0],
+        }],
+        shard_count: 1,
+        packaged_segmentations: Vec::new(),
+    };
+    let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+    let brick = vec![40u8; BRICK_PAYLOAD_VOXELS];
+    for bz in 0..2 {
+        for by in 0..2 {
+            for bx in 0..2 {
+                writer
+                    .write_brick_u8(
+                        BrickKey {
+                            t: 0,
+                            c: 0,
+                            lod: 0,
+                            bx,
+                            by,
+                            bz,
+                        },
+                        &brick,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    writer
+        .write_brick_u8(
+            BrickKey {
+                t: 0,
+                c: 0,
+                lod: 1,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            },
+            &brick,
+        )
+        .unwrap();
+    let mut hist = vec![0u64; 256];
+    hist[40] = 128 * 128 * 128;
+    writer.finish(&[hist], true).unwrap();
+
+    let gpu = shared_gpu();
+    let budgets = MemoryBudgets {
+        ram_bytes: 256 * 1024 * 1024,
+        vram_bytes: 128 * 1024 * 1024,
+    };
+    let mut session = ViewerSession::open(&dest, budgets).unwrap();
+    let mut renderer =
+        VolumeRenderer::new(gpu, session.manifest().intensity_type, budgets.vram_bytes).unwrap();
+    session.dispatch(ViewerCommand::SetChannelVisible {
+        ch: 0,
+        visible: false,
+    });
+    assert!(session.pick_panel(PanelKind::Xy, 32.0, 32.0, [64, 64]).hit);
+
+    let seg_ch = session
+        .annotations_mut()
+        .create_seg_channel("Mask")
+        .unwrap();
+    session.annotations_mut().brush_3d = true;
+    session.annotations_mut().brush_radius = 16.0;
+    assert!(
+        session
+            .annotations_mut()
+            .begin_seg_stroke(
+                PanelKind::Xy,
+                0,
+                [48.5, 64.5, 64.5],
+                false,
+                DQuat::IDENTITY,
+                Some(DVec3::Z),
+            )
+            .unwrap()
+    );
+    assert!(
+        session
+            .annotations_mut()
+            .move_seg_stroke([64.5, 64.5, 64.5])
+            .unwrap()
+    );
+    assert!(
+        session
+            .annotations_mut()
+            .move_seg_stroke([80.5, 64.5, 64.5])
+            .unwrap()
+    );
+    assert!(session.annotations_mut().finish_seg_stroke(false).unwrap());
+    assert_eq!(
+        session
+            .annotations()
+            .seg()
+            .unwrap()
+            .undo_history()
+            .undo_len(),
+        1
+    );
+
+    session.annotations_mut().select_seg_channel(seg_ch.id);
+    session.mark_all_dirty();
+
+    let t_xy = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 64, 64, true).unwrap();
+    let targets = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let vps = PanelViewports {
+        xy: [64, 64],
+        xz: [64, 64],
+        yz: [64, 64],
+        vol3d: [64, 64],
+    };
+    session.dispatch(ViewerCommand::Zoom3D { factor: 2.5 });
+    let rep = session.update_and_render(
+        gpu,
+        &mut renderer,
+        targets,
+        vps,
+        Instant::now(),
+        Duration::from_millis(50),
+    );
+    assert_eq!(rep.slice_lods[0], 0);
+    assert_eq!(rep.volume_lod, 1);
+
+    let c = (32 * 64 + 32) * 4;
+    let px_xy = t_xy.read_rgba8(gpu).unwrap();
+    assert!(px_xy[c].max(px_xy[c + 1]).max(px_xy[c + 2]) > 80);
+    let px_3d = t_3d.read_rgba8(gpu).unwrap();
+    assert!(px_3d[c].max(px_3d[c + 1]).max(px_3d[c + 2]) > 80);
+
+    session.dispatch(ViewerCommand::ResetCamera);
+    assert!(
+        session
+            .pick_panel(PanelKind::Volume3D, 32.0, 32.0, [64, 64])
+            .hit
+    );
+    session.close_clean();
+}

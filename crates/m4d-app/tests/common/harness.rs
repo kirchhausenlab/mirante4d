@@ -1,0 +1,547 @@
+use crate::common::{ScriptedDialogProvider, shared_gpu};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+use m4d_app::{AppConfig, AppUi};
+use m4d_render::{GpuContext, OffscreenTarget};
+use m4d_viewer::PanelKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+struct DroppedPath(PathBuf);
+
+impl egui::DroppedFile for DroppedPath {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+pub struct E2eApp {
+    pub gpu: &'static GpuContext,
+    pub app: AppUi,
+    pub dialogs: ScriptedDialogProvider,
+    ctx: egui::Context,
+    egui_renderer: egui_wgpu::Renderer,
+    target: OffscreenTarget,
+    pub width: u32,
+    pub height: u32,
+    pub clock: Instant,
+    pub last_texts: Vec<(String, Rect)>,
+    pub last_accessible: Vec<(String, Rect)>,
+    last_pointer: Option<Pos2>,
+}
+
+impl E2eApp {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self::with_config(width, height, AppConfig::default())
+    }
+
+    pub fn with_config(width: u32, height: u32, config: AppConfig) -> Self {
+        let gpu = shared_gpu();
+        let dialogs = ScriptedDialogProvider::new();
+        let app = AppUi::new(gpu, config, Arc::new(dialogs.clone())).expect("AppUi::new");
+        let target = OffscreenTarget::new(gpu, width, height, false).expect("target");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        );
+        Self {
+            gpu,
+            app,
+            dialogs,
+            ctx,
+            egui_renderer,
+            target,
+            width,
+            height,
+            clock: Instant::now(),
+            last_texts: Vec::new(),
+            last_accessible: Vec::new(),
+            last_pointer: None,
+        }
+    }
+
+    pub fn open_package(&mut self, path: &Path) {
+        self.app.open_package(self.gpu, path).expect("open_package");
+        self.settle(40);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.target.ensure_size(self.gpu, width, height).unwrap();
+        self.step();
+        self.step();
+    }
+
+    pub fn step(&mut self) {
+        self.clock += Duration::from_millis(16);
+        self.step_at(self.clock, Vec::new(), Modifiers::NONE, Vec::new());
+    }
+
+    pub fn step_events(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+        self.clock += Duration::from_millis(16);
+        self.step_at(self.clock, events, modifiers, Vec::new());
+    }
+
+    pub fn step_at(
+        &mut self,
+        now: Instant,
+        mut events: Vec<Event>,
+        modifiers: Modifiers,
+        dropped_files: Vec<Arc<dyn egui::DroppedFile + Send + Sync>>,
+    ) {
+        self.clock = now;
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(self.width as f32, self.height as f32),
+            )),
+            events,
+            dropped_files,
+            ..Default::default()
+        };
+        let gpu = self.gpu;
+        let app = &mut self.app;
+        let egui_renderer = &mut self.egui_renderer;
+        let mut full_output = self.ctx.run_ui(raw, |ui| {
+            app.draw_ui(ui, gpu, Some(egui_renderer), now);
+        });
+
+        self.last_texts.clear();
+        for cs in &full_output.shapes {
+            collect_texts(&cs.shape, &mut self.last_texts);
+        }
+        self.last_accessible.clear();
+        if let Some(ref update) = full_output.platform_output.accesskit_update {
+            for (_, node) in &update.nodes {
+                if let (Some(label), Some(b)) = (node.label(), node.bounds()) {
+                    let r = Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    );
+                    self.last_accessible.push((label.to_string(), r));
+                }
+            }
+        }
+
+        let tris = self
+            .ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for delta in &deltas {
+                self.egui_renderer
+                    .update_texture(&self.gpu.device, &self.gpu.queue, id, delta);
+            }
+        }
+        let sd = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.width, self.height],
+            pixels_per_point: 1.0,
+        };
+        let mut enc = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.egui_renderer
+            .update_buffers(&self.gpu.device, &self.gpu.queue, &mut enc, &tris, &sd);
+        {
+            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: self.target.color_view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            self.egui_renderer.render(&mut pass, &tris, &sd);
+        }
+        self.gpu.queue.submit(Some(enc.finish()));
+        for id in full_output.textures_delta.free.drain() {
+            self.egui_renderer.free_texture(&id);
+        }
+    }
+
+    pub fn settle(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            self.step();
+            if !self.app.needs_repaint {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.step();
+    }
+
+    pub fn panel_rect(&self, kind: PanelKind) -> Rect {
+        self.app
+            .panel_rect(kind)
+            .unwrap_or_else(|| panic!("panel {kind:?} is not visible"))
+    }
+
+    pub fn panel_center(&self, kind: PanelKind) -> Pos2 {
+        self.panel_rect(kind).center()
+    }
+
+    pub fn find_exact_text(&self, exact: &str) -> Option<Rect> {
+        self.last_texts
+            .iter()
+            .find(|(t, _)| t == exact)
+            .map(|(_, r)| *r)
+    }
+
+    pub fn find_text_containing(&self, needle: &str) -> Option<(String, Rect)> {
+        self.last_texts
+            .iter()
+            .find(|(t, _)| t.contains(needle))
+            .cloned()
+    }
+
+    pub fn all_text_joined(&self) -> String {
+        self.last_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    pub fn click_exact_text(&mut self, exact: &str) {
+        let r = self.find_exact_text(exact).unwrap_or_else(|| {
+            panic!(
+                "could not find exact text {exact:?} in: {}",
+                self.all_text_joined()
+            )
+        });
+        self.click_pos(r.center());
+    }
+
+    pub fn find_accessible(&self, exact: &str) -> Option<Rect> {
+        self.last_accessible
+            .iter()
+            .find(|(t, _)| t == exact)
+            .map(|(_, r)| *r)
+    }
+
+    pub fn click_accessible(&mut self, exact: &str) {
+        let r = self.find_accessible(exact).unwrap_or_else(|| {
+            let joined = self
+                .last_accessible
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            panic!("could not find accessible label {exact:?} in: {joined}");
+        });
+        self.click_pos(r.center());
+    }
+
+    pub fn move_pointer(&mut self, pos: Pos2) {
+        self.last_pointer = Some(pos);
+        self.step_events(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+    }
+
+    pub fn leave_pointer(&mut self) {
+        self.last_pointer = None;
+        self.step_events(vec![Event::PointerGone], Modifiers::NONE);
+        self.step();
+    }
+
+    pub fn click_pos(&mut self, pos: Pos2) {
+        self.last_pointer = Some(pos);
+        self.step_events(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        self.step_events(
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        self.step_events(
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        self.step();
+    }
+
+    pub fn right_click_pos(&mut self, pos: Pos2) {
+        self.last_pointer = Some(pos);
+        self.step_events(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        self.step_events(
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        self.step_events(
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        self.step();
+    }
+
+    pub fn drag(&mut self, points: &[Pos2], modifiers: Modifiers) {
+        assert!(!points.is_empty());
+        let first = points[0];
+        let last = *points.last().unwrap();
+        self.step_events(vec![Event::PointerMoved(first)], modifiers);
+        self.step_events(
+            vec![Event::PointerButton {
+                pos: first,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            modifiers,
+        );
+        for &p in &points[1..] {
+            self.step_events(vec![Event::PointerMoved(p)], modifiers);
+        }
+        self.step_events(
+            vec![Event::PointerButton {
+                pos: last,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            Modifiers::NONE,
+        );
+        self.step();
+    }
+
+    pub fn ctrl_click(&mut self, pos: Pos2) {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        self.drag(&[pos], ctrl);
+    }
+
+    pub fn ctrl_drag(&mut self, points: &[Pos2]) {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        self.drag(points, ctrl);
+    }
+
+    pub fn ctrl_drag_and_escape(&mut self, points: &[Pos2]) {
+        assert!(points.len() >= 2);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let first = points[0];
+        let last = *points.last().unwrap();
+        self.step_events(vec![Event::PointerMoved(first)], ctrl);
+        self.step_events(
+            vec![Event::PointerButton {
+                pos: first,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        for &p in &points[1..] {
+            self.step_events(vec![Event::PointerMoved(p)], ctrl);
+        }
+        self.step_events(
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        self.step_events(
+            vec![
+                Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: last,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+        );
+        self.step();
+    }
+
+    pub fn wheel(&mut self, pos: Pos2, dy: f32, modifiers: Modifiers) {
+        self.step_events(vec![Event::PointerMoved(pos)], modifiers);
+        self.step_events(
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers,
+            }],
+            modifiers,
+        );
+        self.step();
+    }
+
+    pub fn key_tap(&mut self, key: Key, modifiers: Modifiers) {
+        self.step_events(
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        self.step_events(
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        self.step();
+    }
+
+    pub fn hold_key_for(&mut self, key: Key, steps: usize, step_dt: Duration) {
+        self.step_at(
+            self.clock + Duration::from_millis(16),
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            Vec::new(),
+        );
+        for _ in 0..steps {
+            let next = self.clock + step_dt;
+            self.step_at(next, Vec::new(), Modifiers::NONE, Vec::new());
+        }
+        self.step_at(
+            self.clock + Duration::from_millis(16),
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            Vec::new(),
+        );
+        self.step();
+    }
+
+    pub fn drop_file(&mut self, path: PathBuf) {
+        let df: Arc<dyn egui::DroppedFile + Send + Sync> = Arc::new(DroppedPath(path));
+        let next = self.clock + Duration::from_millis(16);
+        self.step_at(next, Vec::new(), Modifiers::NONE, vec![df]);
+        self.step();
+    }
+
+    pub fn read_frame_rgba8(&self) -> Vec<u8> {
+        self.target.read_rgba8(self.gpu).expect("read frame rgba8")
+    }
+
+    pub fn read_panel_rgba8(&self, kind: PanelKind) -> (u32, u32, Vec<u8>) {
+        self.app
+            .read_panel_rgba8(self.gpu, kind)
+            .expect("read panel rgba8")
+    }
+
+    pub fn frame_pixel(&self, rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let cx = x.min(self.width.saturating_sub(1)) as usize;
+        let cy = y.min(self.height.saturating_sub(1)) as usize;
+        let idx = (cy * self.width as usize + cx) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    pub fn count_pixels_in_rect(
+        &self,
+        rgba: &[u8],
+        rect: Rect,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> usize {
+        let x0 = (rect.left().max(0.0) as u32).min(self.width);
+        let x1 = (rect.right().max(0.0) as u32).min(self.width);
+        let y0 = (rect.top().max(0.0) as u32).min(self.height);
+        let y1 = (rect.bottom().max(0.0) as u32).min(self.height);
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if pred(self.frame_pixel(rgba, x, y)) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}
+
+impl Drop for E2eApp {
+    fn drop(&mut self) {
+        self.app.close_package();
+    }
+}
+
+fn collect_texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Text(ts) => {
+            let text = ts.galley.text().to_string();
+            let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+            out.push((text, rect));
+        }
+        Shape::Vec(list) => {
+            for s in list {
+                collect_texts(s, out);
+            }
+        }
+        _ => {}
+    }
+}

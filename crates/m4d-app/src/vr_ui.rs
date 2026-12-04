@@ -1,0 +1,467 @@
+use crate::app::SidebarTab;
+use crate::app_shell::draw_sidebar_tabs;
+use crate::channel_ui::show_channel_panel;
+use crate::config::{AppConfig, ThemeMode};
+use crate::render_ui::{show_render_tab, show_settings_tab};
+use crate::seg_ui::{SegUiAction, show_seg_panel};
+use crate::theme::{
+    UiPalette, UiSurface, apply_theme, install_fonts, section_heading, semibold_text,
+};
+use crate::tracks_ui::{TracksUiAction, show_tracks_panel};
+use crate::viewer_bar::{TopBarAction, show_channels_bar};
+use crate::widgets::{labeled_row, segmented_button};
+use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+use m4d_video_enc::EncoderBackendKind;
+use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
+use m4d_vr::{
+    FoveationMode, VrCompression, VrMenuActions, VrPreferences, VrSessionState, VrSliceMode,
+    VrStatus,
+};
+use std::time::Instant;
+
+pub enum VrDesktopAction {
+    None,
+    ReturnToDesktop,
+    UpdatePrefs(VrPreferences),
+}
+
+pub fn draw_vr_desktop_screen(
+    ui: &mut egui::Ui,
+    status: &VrStatus,
+    mut prefs: VrPreferences,
+    pal: &UiPalette,
+) -> VrDesktopAction {
+    let mut action = VrDesktopAction::None;
+    let orig_prefs = prefs;
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(pal.background))
+        .show(ui, |ui| {
+            let avail_h = ui.available_height();
+            let top_pad = ((avail_h - 560.0) * 0.5).max(16.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(top_pad);
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_max_width(480.0);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            semibold_text("VR Session", 18.0)
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.add_space(6.0);
+                                        let badge_col = match status.state {
+                                            VrSessionState::Active => pal.indicator,
+                                            VrSessionState::Fault(_) => pal.error,
+                                            _ => pal.warn,
+                                        };
+                                        ui.label(
+                                            semibold_text(status.state.label(), 13.0)
+                                                .color(badge_col),
+                                        );
+                                        if let VrSessionState::Fault(ref err) = status.state {
+                                            ui.add_space(4.0);
+                                            ui.colored_label(pal.error, err);
+                                        }
+
+                                        if let Some(ref pairing) = status.pairing {
+                                            ui.add_space(14.0);
+                                            draw_qr_matrix(ui, &pairing.qr_matrix, 176.0);
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new(&pairing.url)
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(format!("PIN  {}", pairing.pin))
+                                                    .monospace()
+                                                    .size(20.0)
+                                                    .strong()
+                                                    .color(pal.indicator),
+                                            );
+                                        }
+
+                                        ui.add_space(14.0);
+                                        let enc_lbl = match status.encoder_backend {
+                                            EncoderBackendKind::Nvenc => "NVENC",
+                                            EncoderBackendKind::VaApi => "VA-API",
+                                            EncoderBackendKind::VideoToolbox => "VideoToolbox",
+                                            EncoderBackendKind::MediaFoundation => {
+                                                "MediaFoundation"
+                                            }
+                                            EncoderBackendKind::LosslessZstd => "Zstd Lossless",
+                                        };
+                                        let mode_lbl = if status.passthrough_active {
+                                            "AR"
+                                        } else {
+                                            "VR"
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{mode_lbl}  ·  {enc_lbl}  ·  {}×{}  ·  {:.0} FPS",
+                                                status.eye_size[0], status.eye_size[1], status.fps
+                                            ))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(pal.text_secondary),
+                                        );
+                                    });
+
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+
+                                    labeled_row(ui, "Passthrough", |ui| {
+                                        ui.checkbox(&mut prefs.passthrough, "");
+                                    });
+                                    labeled_row(ui, "Compression", |ui| {
+                                        ui.horizontal(|ui| {
+                                            for (mode, lbl) in [
+                                                (VrCompression::AutoHardware, "Auto"),
+                                                (VrCompression::H264, "H.264"),
+                                                (VrCompression::Hevc, "HEVC"),
+                                                (VrCompression::LosslessZstd, "Lossless"),
+                                            ] {
+                                                if segmented_button(
+                                                    ui,
+                                                    lbl,
+                                                    prefs.compression == mode,
+                                                    62.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    prefs.compression = mode;
+                                                }
+                                            }
+                                        });
+                                    });
+                                    labeled_row(ui, "Foveation", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if segmented_button(
+                                                ui,
+                                                "Strong",
+                                                prefs.foveation == FoveationMode::Strong,
+                                                80.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                prefs.foveation = FoveationMode::Strong;
+                                            }
+                                            if segmented_button(
+                                                ui,
+                                                "Off",
+                                                prefs.foveation == FoveationMode::Off,
+                                                80.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                prefs.foveation = FoveationMode::Off;
+                                            }
+                                        });
+                                    });
+                                    labeled_row(ui, "Eye size", |ui| {
+                                        ui.horizontal(|ui| {
+                                            for sz in [768u32, 1024, 1280, 1536] {
+                                                if segmented_button(
+                                                    ui,
+                                                    &format!("{sz}"),
+                                                    prefs.eye_size == sz,
+                                                    56.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    prefs.eye_size = sz;
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(14.0);
+                                    ui.vertical_centered(|ui| {
+                                        let btn = egui::Button::new(
+                                            semibold_text("Return to desktop", 13.5)
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.highlight)
+                                        .stroke(Stroke::new(1.0, pal.indicator))
+                                        .min_size(Vec2::new(200.0, 34.0));
+                                        if ui.add(btn).clicked() {
+                                            action = VrDesktopAction::ReturnToDesktop;
+                                        }
+                                    });
+                                });
+                            });
+                    });
+                });
+        });
+
+    if matches!(action, VrDesktopAction::None) && prefs != orig_prefs {
+        action = VrDesktopAction::UpdatePrefs(prefs);
+    }
+    action
+}
+
+pub fn draw_vr_in_headset_menu(
+    ui: &mut egui::Ui,
+    session: &mut ViewerSession,
+    config: &mut AppConfig,
+    tab: &mut SidebarTab,
+    actions: &mut VrMenuActions,
+    now: Instant,
+) {
+    let ctx = ui.ctx().clone();
+    let fonts_key = ui.make_persistent_id("vr_fonts_installed");
+    let installed = ctx.data_mut(|d| d.get_temp::<bool>(fonts_key).unwrap_or(false));
+    if !installed {
+        install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(fonts_key, true));
+    }
+    let theme_key = ui.make_persistent_id("vr_theme_applied");
+    let prev_theme = ctx.data_mut(|d| d.get_temp::<ThemeMode>(theme_key));
+    if prev_theme != Some(config.theme) {
+        apply_theme(&ctx, config.theme);
+        ctx.data_mut(|d| d.insert_temp(theme_key, config.theme));
+    }
+    let pal = UiPalette::for_mode(config.theme);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui.button("Reset placement").clicked() {
+            actions.reset_placement = true;
+        }
+        let theme_lbl = match config.theme {
+            ThemeMode::Dark => "Light",
+            ThemeMode::Light => "Dark",
+        };
+        if ui.button(theme_lbl).clicked() {
+            config.theme = match config.theme {
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::Dark,
+            };
+            config.save();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Return to desktop").clicked() {
+                actions.return_to_desktop = true;
+            }
+        });
+    });
+
+    ui.separator();
+
+    let t_count = session.state().timepoint_count;
+    if t_count > 1 {
+        let cur_t = session.state().timepoint;
+        let playing = session.playback().is_playing();
+        ui.horizontal(|ui| {
+            if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
+                session.playback_mut().toggle(cur_t, now);
+            }
+            let mut t_val = cur_t;
+            if ui
+                .add_enabled(
+                    !playing,
+                    egui::Slider::new(&mut t_val, 0..=t_count.saturating_sub(1)),
+                )
+                .changed()
+            {
+                session.dispatch(ViewerCommand::SetTimepoint(t_val));
+                session.playback_mut().on_manual_seek(t_val, now);
+            }
+        });
+        ui.separator();
+    }
+
+    if let Some(top_act) = show_channels_bar(ui, session, UiSurface::Vr) {
+        match top_act {
+            TopBarAction::SelectDynamicTab => *tab = SidebarTab::Dynamic,
+            TopBarAction::OpenCopySegModal(ch_id) => {
+                if let Some(name) = session
+                    .annotations()
+                    .seg_channels()
+                    .into_iter()
+                    .find(|c| c.id == ch_id)
+                    .map(|c| format!("{} copy", c.name))
+                {
+                    let _ = session.annotations_mut().copy_seg_channel(ch_id, &name);
+                    session.mark_all_dirty();
+                }
+            }
+            _ => {}
+        }
+    }
+    ui.separator();
+
+    let dyn_lbl = match session.state().selection {
+        ChannelSelection::Intensity(_) => "Channel",
+        ChannelSelection::Segmentation(_) => "Seg",
+        ChannelSelection::Tracks(_) => "Tracks",
+    };
+    draw_sidebar_tabs(ui, tab, dyn_lbl, &pal);
+
+    egui::ScrollArea::vertical()
+        .max_height(390.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| match *tab {
+            SidebarTab::Dynamic => match session.state().selection {
+                ChannelSelection::Intensity(_) => show_channel_panel(ui, session),
+                ChannelSelection::Segmentation(_) => {
+                    if let Some(seg_act) = show_seg_panel(ui, session) {
+                        match seg_act {
+                            SegUiAction::OpenCopyModal(ch_id) => {
+                                if let Some(name) = session
+                                    .annotations()
+                                    .seg_channels()
+                                    .into_iter()
+                                    .find(|c| c.id == ch_id)
+                                    .map(|c| format!("{} copy", c.name))
+                                {
+                                    let _ =
+                                        session.annotations_mut().copy_seg_channel(ch_id, &name);
+                                    session.mark_all_dirty();
+                                }
+                            }
+                            SegUiAction::ConfirmClearAll => {
+                                let _ = session.annotations_mut().clear_all_labels();
+                                session.mark_all_dirty();
+                            }
+                        }
+                    }
+                }
+                ChannelSelection::Tracks(_) => {
+                    if let Some(TracksUiAction::ConfirmClearAll) =
+                        show_tracks_panel(ui, session, UiSurface::Vr)
+                        && let Some(ch_id) = session.annotations().active_track_channel
+                        && let Some(tracks) = session.annotations_mut().tracks_mut()
+                    {
+                        let _ = tracks.clear_all_tracks(ch_id);
+                        session.annotations_mut().active_track_id = None;
+                        session.mark_all_dirty();
+                    }
+                }
+            },
+            SidebarTab::Render => {
+                section_heading(ui, "VR Slice");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for mode in [
+                        VrSliceMode::Off,
+                        VrSliceMode::ClipAndSlice,
+                        VrSliceMode::ClipOnly,
+                        VrSliceMode::SliceOnly,
+                    ] {
+                        if segmented_button(ui, mode.label(), actions.slice_mode == mode, 82.0)
+                            .clicked()
+                        {
+                            actions.slice_mode = mode;
+                        }
+                    }
+                });
+                if ui.button("Place slice").clicked() {
+                    actions.place_slice = true;
+                }
+                ui.separator();
+                show_render_tab(ui, session, config, UiSurface::Vr);
+            }
+            SidebarTab::Settings => {
+                section_heading(ui, "VR");
+                labeled_row(ui, "Passthrough", |ui| {
+                    ui.checkbox(&mut actions.prefs.passthrough, "");
+                });
+                labeled_row(ui, "Compression", |ui| {
+                    ui.horizontal(|ui| {
+                        for (mode, lbl) in [
+                            (VrCompression::AutoHardware, "Auto"),
+                            (VrCompression::H264, "H.264"),
+                            (VrCompression::Hevc, "HEVC"),
+                            (VrCompression::LosslessZstd, "Lossless"),
+                        ] {
+                            if segmented_button(ui, lbl, actions.prefs.compression == mode, 56.0)
+                                .clicked()
+                            {
+                                actions.prefs.compression = mode;
+                            }
+                        }
+                    });
+                });
+                labeled_row(ui, "Foveation", |ui| {
+                    ui.horizontal(|ui| {
+                        if segmented_button(
+                            ui,
+                            "Strong",
+                            actions.prefs.foveation == FoveationMode::Strong,
+                            72.0,
+                        )
+                        .clicked()
+                        {
+                            actions.prefs.foveation = FoveationMode::Strong;
+                        }
+                        if segmented_button(
+                            ui,
+                            "Off",
+                            actions.prefs.foveation == FoveationMode::Off,
+                            72.0,
+                        )
+                        .clicked()
+                        {
+                            actions.prefs.foveation = FoveationMode::Off;
+                        }
+                    });
+                });
+                labeled_row(ui, "Eye size", |ui| {
+                    ui.horizontal(|ui| {
+                        for sz in [768u32, 1024, 1280, 1536] {
+                            if segmented_button(
+                                ui,
+                                &format!("{sz}"),
+                                actions.prefs.eye_size == sz,
+                                50.0,
+                            )
+                            .clicked()
+                            {
+                                actions.prefs.eye_size = sz;
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                let _ = show_settings_tab(ui, session, config, now, UiSurface::Vr);
+            }
+        });
+}
+
+fn draw_qr_matrix(ui: &mut egui::Ui, matrix: &[Vec<bool>], size_px: f32) {
+    let n = matrix.len();
+    if n == 0 {
+        return;
+    }
+    let quiet = 2usize;
+    let total = n + quiet * 2;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size_px), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, Color32::WHITE);
+    let cell = size_px / (total as f32);
+    for (y, row) in matrix.iter().enumerate() {
+        for (x, &dark) in row.iter().enumerate() {
+            if dark {
+                let min = Pos2::new(
+                    rect.min.x + ((x + quiet) as f32) * cell,
+                    rect.min.y + ((y + quiet) as f32) * cell,
+                );
+                let max = Pos2::new(min.x + cell + 0.3, min.y + cell + 0.3);
+                painter.rect_filled(Rect::from_min_max(min, max), 0.0, Color32::BLACK);
+            }
+        }
+    }
+}

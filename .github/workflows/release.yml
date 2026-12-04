@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --target x86_64-unknown-linux-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary (glibc 2.28)
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p m4d-app --bin m4d-app
+
+      - name: Verify Linux ABI (GLIBC <= 2.28, base C runtime only)
+        run: bash packaging/linux/verify-abi.sh target/x86_64-unknown-linux-gnu/release/m4d-app 2.28
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/mirante4d-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/m4d-app dist/mirante4d-linux-x86_64/mirante4d
+          cp packaging/linux/mirante4d.desktop dist/mirante4d-linux-x86_64/
+          cp README.md dist/mirante4d-linux-x86_64/
+          cp LICENSE dist/mirante4d-linux-x86_64/
+          cp assets/fonts/LICENSE.txt dist/mirante4d-linux-x86_64/FONT_LICENSE.txt
+          tar --owner=0 --group=0 -C dist -czf dist/mirante4d-linux-x86_64.tar.gz mirante4d-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirante4d-linux-x86_64.tar.gz
+          path: dist/mirante4d-linux-x86_64.tar.gz
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            artifact: mirante4d-macos-arm64.dmg
+          - target: x86_64-apple-darwin
+            artifact: mirante4d-macos-x86_64.dmg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} -p m4d-app --bin m4d-app
+
+      - name: Assemble Mirante4D.app bundle
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          fi
+          BUNDLE_VERSION="${VERSION%%-*}"
+          APP="dist/Mirante4D.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/m4d-app" "$APP/Contents/MacOS/Mirante4D"
+          cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          cp LICENSE "$APP/Contents/Resources/LICENSE"
+          cp assets/fonts/LICENSE.txt "$APP/Contents/Resources/FONT_LICENSE.txt"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUNDLE_VERSION" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+
+      - name: Sign and package DMG
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          APP="dist/Mirante4D.app"
+          STAGE="dist/dmg-stage"
+          DMG="dist/${{ matrix.artifact }}"
+          rm -rf "$STAGE" "$DMG"
+          mkdir -p "$STAGE"
+
+          if [[ -n "$APPLE_CERT_P12_BASE64" ]]; then
+            KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+            echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security import "$CERT_PATH" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security list-keychain -d user -s "$KEYCHAIN"
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+            codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
+            cp -R "$APP" "$STAGE/Mirante4D.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "Mirante4D" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+            codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+            if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+              xcrun notarytool submit "$DMG" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG"
+            fi
+          else
+            codesign --force --deep --sign - "$APP"
+            cp -R "$APP" "$STAGE/Mirante4D.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "Mirante4D" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc -p m4d-app --bin m4d-app
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/mirante4d-windows-x86_64
+          Copy-Item target/x86_64-pc-windows-msvc/release/m4d-app.exe dist/mirante4d-windows-x86_64/Mirante4D.exe
+          Copy-Item README.md dist/mirante4d-windows-x86_64/
+          Copy-Item LICENSE dist/mirante4d-windows-x86_64/
+          Copy-Item assets/fonts/LICENSE.txt dist/mirante4d-windows-x86_64/FONT_LICENSE.txt
+          Compress-Archive -Path dist/mirante4d-windows-x86_64/* -DestinationPath dist/mirante4d-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirante4d-windows-x86_64.zip
+          path: dist/mirante4d-windows-x86_64.zip
+
+  publish:
+    needs: [build-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

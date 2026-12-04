@@ -1,0 +1,21 @@
+[package]
+name = "m4d-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+m4d-format.workspace = true
+glam.workspace = true
+png.workspace = true
+tiff.workspace = true
+uuid.workspace = true

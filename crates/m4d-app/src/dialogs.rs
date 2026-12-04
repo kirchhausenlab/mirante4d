@@ -1,0 +1,227 @@
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub enum DialogResult {
+    OpenPackage(Option<PathBuf>),
+    SaveScreenshot(Option<PathBuf>),
+    PickImportSource {
+        channel_idx: usize,
+        path: Option<PathBuf>,
+    },
+    PickImportFile {
+        channel_idx: usize,
+        path: Option<PathBuf>,
+    },
+    PickPackageOutputDir(Option<PathBuf>),
+    ExportSegTiff(Option<PathBuf>),
+    ExportSegTiffDir(Option<PathBuf>),
+    LoadSegSqlite(Option<PathBuf>),
+    SaveSegSqlite(Option<PathBuf>),
+    LoadTracksSqlite(Option<PathBuf>),
+    ImportTracksCsv(Option<PathBuf>),
+    ExportTracksCsv(Option<PathBuf>),
+    SaveTracksSqlite(Option<PathBuf>),
+}
+
+pub trait DialogProvider: Send + Sync {
+    fn open_package(&self, start_dir: Option<&Path>, tx: Sender<DialogResult>);
+    fn save_screenshot(
+        &self,
+        start_dir: Option<&Path>,
+        default_name: &str,
+        tx: Sender<DialogResult>,
+    );
+    fn pick_import_source(
+        &self,
+        channel_idx: usize,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+    );
+    fn pick_import_file(
+        &self,
+        channel_idx: usize,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+    );
+    fn pick_folder_as(
+        &self,
+        title: &str,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    );
+    fn save_file_as(
+        &self,
+        title: &str,
+        ext: &str,
+        start_dir: Option<&Path>,
+        default_name: &str,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    );
+    fn open_file_as(
+        &self,
+        title: &str,
+        ext: &str,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    );
+}
+
+pub struct NativeDialogProvider;
+
+impl DialogProvider for NativeDialogProvider {
+    fn open_package(&self, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
+        let dir = start_dir.map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Open .m4d Package");
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let picked = dialog.pick_folder();
+            let _ = tx.send(DialogResult::OpenPackage(picked));
+        });
+    }
+
+    fn save_screenshot(
+        &self,
+        start_dir: Option<&Path>,
+        default_name: &str,
+        tx: Sender<DialogResult>,
+    ) {
+        let dir = start_dir.map(Path::to_path_buf);
+        let name = default_name.to_string();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Save Screenshot")
+                .add_filter("PNG", &["png"])
+                .set_file_name(&name);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let picked = dialog.save_file();
+            let _ = tx.send(DialogResult::SaveScreenshot(picked));
+        });
+    }
+
+    fn pick_import_source(
+        &self,
+        channel_idx: usize,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+    ) {
+        let dir = start_dir.map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Select Source Folder");
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let picked = dialog.pick_folder();
+            let _ = tx.send(DialogResult::PickImportSource {
+                channel_idx,
+                path: picked,
+            });
+        });
+    }
+
+    fn pick_import_file(
+        &self,
+        channel_idx: usize,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+    ) {
+        let dir = start_dir.map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Select TIFF or MRC File")
+                .add_filter("Microscopy", &["tif", "tiff", "mrc", "rec", "st", "map"]);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let picked = dialog.pick_file();
+            let _ = tx.send(DialogResult::PickImportFile {
+                channel_idx,
+                path: picked,
+            });
+        });
+    }
+
+    fn pick_folder_as(
+        &self,
+        title: &str,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    ) {
+        let title = title.to_string();
+        let dir = start_dir.map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(&title);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let _ = tx.send(map(dialog.pick_folder()));
+        });
+    }
+
+    fn save_file_as(
+        &self,
+        title: &str,
+        ext: &str,
+        start_dir: Option<&Path>,
+        default_name: &str,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    ) {
+        let title = title.to_string();
+        let ext = ext.to_string();
+        let dir = start_dir.map(Path::to_path_buf);
+        let name = default_name.to_string();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(&title)
+                .add_filter(&ext, &[ext.as_str()])
+                .set_file_name(&name);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let _ = tx.send(map(dialog.save_file()));
+        });
+    }
+
+    fn open_file_as(
+        &self,
+        title: &str,
+        ext: &str,
+        start_dir: Option<&Path>,
+        tx: Sender<DialogResult>,
+        map: fn(Option<PathBuf>) -> DialogResult,
+    ) {
+        let title = title.to_string();
+        let ext = ext.to_string();
+        let dir = start_dir.map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(&title)
+                .add_filter(&ext, &[ext.as_str()]);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            let _ = tx.send(map(dialog.pick_file()));
+        });
+    }
+}
+
+pub struct DialogChannel {
+    pub tx: Sender<DialogResult>,
+    pub rx: Receiver<DialogResult>,
+}
+
+impl Default for DialogChannel {
+    fn default() -> Self {
+        let (tx, rx) = unbounded();
+        Self { tx, rx }
+    }
+}

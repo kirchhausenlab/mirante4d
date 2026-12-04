@@ -1,0 +1,27 @@
+[package]
+name = "m4d-viewer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+m4d-format.workspace = true
+m4d-annotations.workspace = true
+m4d-render.workspace = true
+crossbeam-channel.workspace = true
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+m4d-testkit.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

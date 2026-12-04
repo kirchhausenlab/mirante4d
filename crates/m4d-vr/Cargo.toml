@@ -1,0 +1,41 @@
+[package]
+name = "m4d-vr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+m4d-format.workspace = true
+m4d-annotations.workspace = true
+m4d-render.workspace = true
+m4d-viewer.workspace = true
+m4d-video-enc.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+local-ip-address.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tungstenite.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+m4d-testkit.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

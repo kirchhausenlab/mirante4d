@@ -1,0 +1,8 @@
+/target
+/crates/m4d-vr/zstd-wasm/target
+/dist
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

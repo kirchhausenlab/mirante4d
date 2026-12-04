@@ -1,0 +1,45 @@
+[package]
+name = "m4d-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+m4d-format.workspace = true
+m4d-packaging.workspace = true
+m4d-annotations.workspace = true
+m4d-render.workspace = true
+m4d-viewer.workspace = true
+m4d-video-enc.workspace = true
+m4d-vr.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+png.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiff.workspace = true
+uuid.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[dev-dependencies]
+m4d-testkit.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tungstenite.workspace = true

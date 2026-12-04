@@ -1,0 +1,18 @@
+[package]
+name = "m4d-zstd-wasm"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ruzstd = { version = "0.7", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

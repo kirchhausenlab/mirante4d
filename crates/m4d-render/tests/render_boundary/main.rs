@@ -1,0 +1,54 @@
+mod goldens;
+mod pipelines;
+mod precision_and_atlas;
+mod stereo_and_clip;
+
+use m4d_format::{BrickKey, PackageReader};
+use m4d_render::{ENTRY_RESIDENT, GpuContext, PageTableEntry, VolumeRenderer};
+use std::sync::OnceLock;
+
+static SHARED_GPU: OnceLock<GpuContext> = OnceLock::new();
+
+pub fn shared_gpu() -> &'static GpuContext {
+    SHARED_GPU.get_or_init(|| GpuContext::new_headless().expect("headless GPU"))
+}
+
+pub fn upload_l0_bricks(gpu: &GpuContext, reader: &PackageReader, renderer: &mut VolumeRenderer) {
+    let manifest = reader.manifest();
+    let grid = manifest.levels[0].brick_grid_xyz();
+    let mut entries = Vec::new();
+    for c in 0..manifest.channels.len() as u32 {
+        for bz in 0..grid[2] {
+            for by in 0..grid[1] {
+                for bx in 0..grid[0] {
+                    let key = BrickKey {
+                        t: 0,
+                        c,
+                        lod: 0,
+                        bx,
+                        by,
+                        bz,
+                    };
+                    let rec = reader.lookup_brick(key).unwrap();
+                    if let Some(raw) = reader.read_brick_raw_bytes(key).unwrap() {
+                        let slot = renderer
+                            .atlas_mut()
+                            .upload_brick(gpu, key, &raw, rec.min_val, rec.max_val)
+                            .unwrap();
+                        entries.push(PageTableEntry {
+                            bx,
+                            by,
+                            bz,
+                            channel_lod: PageTableEntry::pack_channel_lod(c, 0),
+                            page_slot: PageTableEntry::pack_page_slot(slot.page, slot.local_slot),
+                            min_max: PageTableEntry::pack_min_max(rec.min_val, rec.max_val),
+                            flags: ENTRY_RESIDENT,
+                            _pad: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    renderer.update_page_table(gpu, &entries);
+}
