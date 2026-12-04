@@ -242,6 +242,26 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
         "expected cyan Focus ROI overlay on XY slice, got {cyan_xy}"
     );
 
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::RotateSliceOblique {
+            kind: PanelKind::Xy,
+            dx_px: 35.0,
+            dy_px: 25.0,
+            viewport: [400, 400],
+            anchor_px: None,
+        });
+    app.step();
+    let oblique_frame = app.read_frame_rgba8();
+    let cyan_oblique = app.count_pixels_in_rect(&oblique_frame, xy_rect, |p| {
+        p[2] > 180 && p[1] > 160 && p[0] < 120
+    });
+    assert!(
+        cyan_oblique > 15,
+        "expected cyan Focus ROI oblique polygon on rotated XY slice, got {cyan_oblique}"
+    );
+
     let p0 = app.panel_center(PanelKind::Volume3D);
     app.drag(&[p0, Pos2::new(p0.x + 60.0, p0.y - 30.0)], Modifiers::NONE);
     app.step();

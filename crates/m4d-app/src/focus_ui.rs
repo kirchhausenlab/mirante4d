@@ -372,7 +372,9 @@ pub fn draw_focus_2d_overlay(
     let extent = dataset_physical_extent(session.manifest());
     let editing = session.state().focus_roi.editing;
 
+    let stroke_w = if editing { 1.8 } else { 1.3 };
     if !is_axis_aligned_slice(session) {
+        draw_oblique_focus_polygon(painter, plane, rect, vp, extent, fb, stroke_w);
         return;
     }
 
@@ -381,7 +383,6 @@ pub fn draw_focus_2d_overlay(
     let box_rect = focus_rect_on_2d_slice(plane, rect, vp, extent, fb, u_ax, v_ax);
 
     if intersects_slice {
-        let stroke_w = if editing { 1.8 } else { 1.3 };
         painter.rect_stroke(
             box_rect,
             0.0,
@@ -412,6 +413,106 @@ pub fn draw_focus_2d_overlay(
 
 pub fn is_axis_aligned_slice(session: &ViewerSession) -> bool {
     session.state().slices.rotation.w.abs() > 0.9999
+}
+
+fn draw_oblique_focus_polygon(
+    painter: &egui::Painter,
+    plane: &SlicePlane,
+    rect: Rect,
+    vp: [u32; 2],
+    extent: DVec3,
+    fb: ClipBounds,
+    stroke_w: f32,
+) {
+    let n = plane.u_axis.cross(plane.v_axis).normalize_or_zero();
+    if n.length_squared() < 1e-9 {
+        return;
+    }
+    let bmin = DVec3::new(
+        extent.x * fb.min_norm[0],
+        extent.y * fb.min_norm[1],
+        extent.z * fb.min_norm[2],
+    );
+    let bmax = DVec3::new(
+        extent.x * fb.max_norm[0],
+        extent.y * fb.max_norm[1],
+        extent.z * fb.max_norm[2],
+    );
+    let corners = [
+        DVec3::new(bmin.x, bmin.y, bmin.z),
+        DVec3::new(bmax.x, bmin.y, bmin.z),
+        DVec3::new(bmax.x, bmax.y, bmin.z),
+        DVec3::new(bmin.x, bmax.y, bmin.z),
+        DVec3::new(bmin.x, bmin.y, bmax.z),
+        DVec3::new(bmax.x, bmin.y, bmax.z),
+        DVec3::new(bmax.x, bmax.y, bmax.z),
+        DVec3::new(bmin.x, bmax.y, bmax.z),
+    ];
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let eps = extent.length().max(1.0) * 1e-6;
+    let dup_sq = (eps * 10.0) * (eps * 10.0);
+    let mut hits: Vec<DVec3> = Vec::with_capacity(6);
+    let mut push_unique = |pt: DVec3| {
+        if !hits.iter().any(|h| h.distance_squared(pt) <= dup_sq) {
+            hits.push(pt);
+        }
+    };
+    for (i0, i1) in EDGES {
+        let p0 = corners[i0];
+        let p1 = corners[i1];
+        let d0 = (p0 - plane.origin_world).dot(n);
+        let d1 = (p1 - plane.origin_world).dot(n);
+        if d0.abs() <= eps {
+            push_unique(p0);
+        }
+        if d1.abs() <= eps {
+            push_unique(p1);
+        }
+        if (d0 < -eps && d1 > eps) || (d0 > eps && d1 < -eps) {
+            let t = d0 / (d0 - d1);
+            push_unique(p0 + (p1 - p0) * t);
+        }
+    }
+    if hits.len() < 3 {
+        return;
+    }
+    let vw = vp[0].max(1) as f32;
+    let vh = vp[1].max(1) as f32;
+    let mut pts: Vec<Pos2> = hits
+        .into_iter()
+        .map(|w| {
+            let (px, _) = project_world_to_slice(plane, w);
+            Pos2::new(
+                rect.left() + (px[0] / vw) * rect.width(),
+                rect.top() + (px[1] / vh) * rect.height(),
+            )
+        })
+        .collect();
+    let inv_n = 1.0 / (pts.len() as f32);
+    let cx = pts.iter().map(|p| p.x).sum::<f32>() * inv_n;
+    let cy = pts.iter().map(|p| p.y).sum::<f32>() * inv_n;
+    pts.sort_by(|a, b| {
+        let aa = (a.y - cy).atan2(a.x - cx);
+        let ba = (b.y - cy).atan2(b.x - cx);
+        aa.total_cmp(&ba)
+    });
+    painter.add(egui::Shape::closed_line(
+        pts,
+        Stroke::new(stroke_w, FOCUS_COLOR),
+    ));
 }
 
 fn slice_intersects_focus_box(
