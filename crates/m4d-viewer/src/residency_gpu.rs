@@ -390,10 +390,7 @@ impl ResidencyManager {
                 return false;
             }
         }
-        if plan.show_3d && !self.is_slice_gpu_ready(renderer, &plan.volume_bricks) {
-            return false;
-        }
-        true
+        !plan.show_3d || self.is_slice_gpu_ready(renderer, &plan.volume_bricks)
     }
 
     pub(crate) fn is_plan_target_ram_ready(&self, plan: &FrameBrickPlan) -> bool {
@@ -402,10 +399,7 @@ impl ResidencyManager {
                 return false;
             }
         }
-        if plan.show_3d && !plan.volume_bricks.iter().all(|&k| self.cache.contains(k)) {
-            return false;
-        }
-        true
+        !plan.show_3d || plan.volume_bricks.iter().all(|&k| self.cache.contains(k))
     }
 
     pub(crate) fn resolve_presentation(

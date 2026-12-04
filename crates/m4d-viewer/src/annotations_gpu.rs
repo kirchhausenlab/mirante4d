@@ -218,7 +218,7 @@ impl AnnotationBridge {
             updated = true;
         } else if !self.dirty_chunks.is_empty() {
             let mut uploaded_any = false;
-            let dirty: Vec<LabelChunkKey> = self.dirty_chunks.drain(..).collect();
+            let dirty = std::mem::take(&mut self.dirty_chunks);
             for key in dirty {
                 if key.t == t
                     && key.channel == ch_id

@@ -247,8 +247,7 @@ pub fn show_import_wizard(
                     let mut remove_req: Option<usize> = None;
                     let ch_len = state.channels.len();
 
-                    for idx in 0..ch_len {
-                        let row = &mut state.channels[idx];
+                    for (idx, row) in state.channels.iter_mut().enumerate() {
                         card_frame(&pal).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {

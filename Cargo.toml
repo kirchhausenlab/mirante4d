@@ -34,7 +34,6 @@ m4d-render = { path = "crates/m4d-render" }
 m4d-viewer = { path = "crates/m4d-viewer" }
 m4d-vr = { path = "crates/m4d-vr" }
 
-blake3 = "1.8"
 bytemuck = { version = "1.25", features = ["derive"] }
 crc32c = "0.6"
 crossbeam-channel = "0.5"

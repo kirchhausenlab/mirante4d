@@ -170,7 +170,7 @@ impl AnnotationBridge {
     }
 
     pub fn discard_recoverable_and_start_fresh(&mut self) -> Result<(), AnnotationError> {
-        let recs: Vec<RecoverableSession> = self.recoverable.drain(..).collect();
+        let recs = std::mem::take(&mut self.recoverable);
         for r in &recs {
             let _ = AnnotationSessionDir::discard(r);
         }
