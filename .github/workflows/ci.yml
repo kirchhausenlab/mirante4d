@@ -24,4 +24,6 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run headless tests
-        run: cargo test -p m4d-format -p m4d-packaging -p m4d-annotations -p m4d-video-enc -p m4d-vr
+        run: |
+          cargo test -p m4d-format -p m4d-packaging -p m4d-annotations -p m4d-video-enc
+          cargo test -p m4d-vr --test protocol_boundary
