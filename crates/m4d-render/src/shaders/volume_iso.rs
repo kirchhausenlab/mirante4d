@@ -77,24 +77,20 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
 "#
     };
 
-    let labeled_init = if hardware_filterable {
-        "let uvw0 = b_org + sv0 * inv_page_texels;\n                let duvw = dsv * inv_page_texels;"
-    } else {
-        ""
-    };
-
-    let labeled_sample_expr = if hardware_filterable {
+    let masked_unlabeled_loop = if hardware_filterable {
         r#"
-                    if b_ch_active {
-                        var raw_norm = b_const_val;
-                        if !b_const {
-                            let uvw = uvw0 + f32(i) * duvw;
-                            if trilinear != 0u {
-                                raw_norm = sample_page_linear(b_page, uvw);
-                            } else {
-                                raw_norm = sample_page_nearest(b_page, uvw);
-                            }
+                let uvw0 = b_org + sv0 * inv_page_texels;
+                let duvw = dsv * inv_page_texels;
+                if trilinear != 0u {
+                    for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                        let sv = sv0 + f32(i) * dsv;
+                        let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                        if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                            iso_code = 0u;
+                            continue;
                         }
+                        let uvw = uvw0 + f32(i) * duvw;
+                        let raw_norm = sample_page_linear(b_page, uvw);
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
@@ -105,15 +101,16 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                         }
                         iso_code = u32(side + 2);
                     }
-"#
-    } else {
-        r#"
-                    if b_ch_active {
-                        var raw_norm = b_const_val;
-                        if !b_const {
-                            let sv = sv0 + f32(i) * dsv;
-                            raw_norm = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
+                } else {
+                    for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                        let sv = sv0 + f32(i) * dsv;
+                        let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                        if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                            iso_code = 0u;
+                            continue;
                         }
+                        let uvw = uvw0 + f32(i) * duvw;
+                        let raw_norm = sample_page_nearest(b_page, uvw);
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
@@ -123,6 +120,101 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                             break;
                         }
                         iso_code = u32(side + 2);
+                    }
+                }
+"#
+    } else {
+        r#"
+                for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                    let sv = sv0 + f32(i) * dsv;
+                    let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                    if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                        iso_code = 0u;
+                        continue;
+                    }
+                    let raw_norm = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
+                    let side = iso_side(raw_norm, ch0);
+                    let prev_side = i32(iso_code) - 2;
+                    if side == 0 || (iso_code != 0u && prev_side * side < 0) {
+                        hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                        hit_prev_code = iso_code;
+                        hit_opaque = true;
+                        break;
+                    }
+                    iso_code = u32(side + 2);
+                }
+"#
+    };
+
+    let labeled_init = if hardware_filterable {
+        "let uvw0 = b_org + sv0 * inv_page_texels;\n                let duvw = dsv * inv_page_texels;"
+    } else {
+        ""
+    };
+
+    let labeled_sample_expr = if hardware_filterable {
+        r#"
+                    if b_ch_active {
+                        var sample_ok = true;
+                        var raw_norm = b_const_val;
+                        if !b_const {
+                            if b_mask_base != 0u {
+                                let sv = sv0 + f32(i) * dsv;
+                                let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                                sample_ok = is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z);
+                            }
+                            if sample_ok {
+                                let uvw = uvw0 + f32(i) * duvw;
+                                if trilinear != 0u {
+                                    raw_norm = sample_page_linear(b_page, uvw);
+                                } else {
+                                    raw_norm = sample_page_nearest(b_page, uvw);
+                                }
+                            }
+                        }
+                        if sample_ok {
+                            let side = iso_side(raw_norm, ch0);
+                            let prev_side = i32(iso_code) - 2;
+                            if side == 0 || (iso_code != 0u && prev_side * side < 0) {
+                                hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                                hit_prev_code = iso_code;
+                                hit_opaque = true;
+                                break;
+                            }
+                            iso_code = u32(side + 2);
+                        } else {
+                            iso_code = 0u;
+                        }
+                    }
+"#
+    } else {
+        r#"
+                    if b_ch_active {
+                        var sample_ok = true;
+                        var raw_norm = b_const_val;
+                        if !b_const {
+                            let sv = sv0 + f32(i) * dsv;
+                            if b_mask_base != 0u {
+                                let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                                sample_ok = is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z);
+                            }
+                            if sample_ok {
+                                raw_norm = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
+                            }
+                        }
+                        if sample_ok {
+                            let side = iso_side(raw_norm, ch0);
+                            let prev_side = i32(iso_code) - 2;
+                            if side == 0 || (iso_code != 0u && prev_side * side < 0) {
+                                hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                                hit_prev_code = iso_code;
+                                hit_opaque = true;
+                                break;
+                            }
+                            iso_code = u32(side + 2);
+                        } else {
+                            iso_code = 0u;
+                        }
                     }
 "#
     };
@@ -152,28 +244,34 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
         var b_page = 0u;
         var b_flod = target_lod;
         var b_org = vec3<f32>(0.0);
+        var b_mask_base = 0u;
         if ch0_vis {{
 {scalar_lookup}
-            if entry.flags != 0u {{
+            if entry.flags != 0u && entry.flags != 4u {{
                 let b_max = f32(entry.min_max >> 16u) * max_val_inv;
                 let b_min = f32(entry.min_max & 0xFFFFu) * max_val_inv;
-                if b_max < ch0.iso_low && (iso_code == 0u || iso_code == 1u) {{
+                if entry.flags != 3u && b_max < ch0.iso_low && (iso_code == 0u || iso_code == 1u) {{
                     iso_code = 1u;
-                }} else if b_min > ch0.iso_high && (iso_code == 0u || iso_code == 3u) {{
+                }} else if entry.flags != 3u && b_min > ch0.iso_high && (iso_code == 0u || iso_code == 3u) {{
                     iso_code = 3u;
                 }} else {{
                     b_ch_active = true;
                     brick_any_active = true;
                     b_flod = found_lod;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         b_page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
                         b_org = brick_origin_precomp(slot, u.page_slots.xyz, inv_page_texels);
+                        if entry.flags == 3u {{
+                            b_mask_base = mask_base_for_slot(b_page, slot, u.page_slots.xyz);
+                        }}
                     }} else {{
                         b_const = true;
                         b_const_val = b_min;
                     }}
                 }}
+            }} else {{
+                iso_code = 0u;
             }}
         }}
 
@@ -203,7 +301,11 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
 {steps_setup}
 
         if !brick_has_label {{
-            {fast_unlabeled_loop}
+            if b_mask_base == 0u {{
+                {fast_unlabeled_loop}
+            }} else {{
+                {masked_unlabeled_loop}
+            }}
             if hit_opaque {{
                 break;
             }}
@@ -261,7 +363,8 @@ pub(crate) fn all_iso_body_wgsl(tier: VolumeChTier) -> String {
     let scalar_lookup = scalar_brick_lookup_wgsl("ch");
     let skip_empty = empty_brick_skip_wgsl();
     let lbl_step = label_step_check_wgsl(false);
-    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk);
+    let sample_packed =
+        sample_packed_brick_wgsl(tv.sample_brk, "iso_state = set_iso_code(iso_state, c, 0u);");
     let iso_shade = iso_surface_shade_wgsl("sample_t", "prev_code");
     let brk_decls = tv.decls;
     let brk_reset = tv.reset;
@@ -304,27 +407,28 @@ pub(crate) fn all_iso_body_wgsl(tier: VolumeChTier) -> String {
                         continue;
                     }}
 {scalar_lookup}
-                    if entry.flags == 0u {{
+                    if entry.flags == 0u || entry.flags == 4u {{
+                        iso_state = set_iso_code(iso_state, c, 0u);
                         continue;
                     }}
                     let b_max = f32(entry.min_max >> 16u) * max_val_inv;
                     let b_min = f32(entry.min_max & 0xFFFFu) * max_val_inv;
                     let iso_code = (iso_state >> (c * 2u)) & 3u;
-                    if b_max < ch.iso_low && (iso_code == 0u || iso_code == 1u) {{
+                    if entry.flags != 3u && b_max < ch.iso_low && (iso_code == 0u || iso_code == 1u) {{
                         iso_state = set_iso_code(iso_state, c, 1u);
                         continue;
                     }}
-                    if b_min > ch.iso_high && (iso_code == 0u || iso_code == 3u) {{
+                    if entry.flags != 3u && b_min > ch.iso_high && (iso_code == 0u || iso_code == 3u) {{
                         iso_state = set_iso_code(iso_state, c, 3u);
                         continue;
                     }}
 
                     brick_any_active = true;
                     var packed = 0u;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         let page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
-                        packed = (1u << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
+                        packed = (entry.flags << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
                         {set_org}
                     }} else {{
                         packed = (2u << 30u) | (entry.min_max & 0xFFFFu);

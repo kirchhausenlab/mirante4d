@@ -49,21 +49,83 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
 "#
     };
 
+    let masked_unlabeled_loop = if hardware_filterable {
+        r#"
+                let uvw0 = b_org + sv0 * inv_page_texels;
+                let duvw = dsv * inv_page_texels;
+                if trilinear != 0u {
+                    for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                        let sv = sv0 + f32(i) * dsv;
+                        let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                        if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                            continue;
+                        }
+                        let uvw = uvw0 + f32(i) * duvw;
+                        let raw_n = sample_page_linear(b_page, uvw);
+                        let lin = select(raw_n, 1.0 - raw_n, inv0);
+                        if lin > best_lin {
+                            best_lin = lin;
+                            hit_any = true;
+                        }
+                    }
+                } else {
+                    for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                        let sv = sv0 + f32(i) * dsv;
+                        let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                        if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                            continue;
+                        }
+                        let uvw = uvw0 + f32(i) * duvw;
+                        let raw_n = sample_page_nearest(b_page, uvw);
+                        let lin = select(raw_n, 1.0 - raw_n, inv0);
+                        if lin > best_lin {
+                            best_lin = lin;
+                            hit_any = true;
+                        }
+                    }
+                }
+"#
+    } else {
+        r#"
+                for (var i: u32 = 0u; i < n_steps; i = i + 1u) {
+                    let sv = sv0 + f32(i) * dsv;
+                    let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                    if !is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z) {
+                        continue;
+                    }
+                    let raw_n = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
+                    let lin = select(raw_n, 1.0 - raw_n, inv0);
+                    if lin > best_lin {
+                        best_lin = lin;
+                        hit_any = true;
+                    }
+                }
+"#
+    };
+
     let labeled_sample_expr = if hardware_filterable {
         r#"
                     if b_ch_active {
+                        var sample_ok = true;
                         var lin = b_const_lin;
                         if !b_const {
-                            let uvw = uvw0 + f32(i) * duvw;
-                            var raw_n = 0.0;
-                            if trilinear != 0u {
-                                raw_n = sample_page_linear(b_page, uvw);
-                            } else {
-                                raw_n = sample_page_nearest(b_page, uvw);
+                            if b_mask_base != 0u {
+                                let sv = sv0 + f32(i) * dsv;
+                                let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                                sample_ok = is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z);
                             }
-                            lin = select(raw_n, 1.0 - raw_n, inv0);
+                            if sample_ok {
+                                let uvw = uvw0 + f32(i) * duvw;
+                                var raw_n = 0.0;
+                                if trilinear != 0u {
+                                    raw_n = sample_page_linear(b_page, uvw);
+                                } else {
+                                    raw_n = sample_page_nearest(b_page, uvw);
+                                }
+                                lin = select(raw_n, 1.0 - raw_n, inv0);
+                            }
                         }
-                        if lin > best_lin {
+                        if sample_ok && lin > best_lin {
                             best_lin = lin;
                             hit_any = true;
                         }
@@ -72,13 +134,20 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
     } else {
         r#"
                     if b_ch_active {
+                        var sample_ok = true;
                         var lin = b_const_lin;
                         if !b_const {
                             let sv = sv0 + f32(i) * dsv;
-                            let raw_n = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
-                            lin = select(raw_n, 1.0 - raw_n, inv0);
+                            if b_mask_base != 0u {
+                                let mlv = vec3<u32>(clamp(vec3<i32>(floor(sv)), vec3<i32>(0), vec3<i32>(63)));
+                                sample_ok = is_mask_valid(b_mask_base, mlv.x, mlv.y, mlv.z);
+                            }
+                            if sample_ok {
+                                let raw_n = sample_brick_precomp(b_page, b_org, sv, u.page_texels.xyz, inv_page_texels, trilinear);
+                                lin = select(raw_n, 1.0 - raw_n, inv0);
+                            }
                         }
-                        if lin > best_lin {
+                        if sample_ok && lin > best_lin {
                             best_lin = lin;
                             hit_any = true;
                         }
@@ -118,9 +187,10 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
         var b_page = 0u;
         var b_flod = target_lod;
         var b_org = vec3<f32>(0.0);
+        var b_mask_base = 0u;
         if ch0_vis {{
 {scalar_lookup}
-            if entry.flags != 0u {{
+            if entry.flags != 0u && entry.flags != 4u {{
                 let b_max = f32(entry.min_max >> 16u) * max_val_inv;
                 let b_min = f32(entry.min_max & 0xFFFFu) * max_val_inv;
                 let b_best = select(b_max, 1.0 - b_min, inv0);
@@ -128,10 +198,13 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
                     b_ch_active = true;
                     brick_any_active = true;
                     b_flod = found_lod;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         b_page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
                         b_org = brick_origin_precomp(slot, u.page_slots.xyz, inv_page_texels);
+                        if entry.flags == 3u {{
+                            b_mask_base = mask_base_for_slot(b_page, slot, u.page_slots.xyz);
+                        }}
                     }} else {{
                         b_const = true;
                         b_const_lin = select(b_min, 1.0 - b_min, inv0);
@@ -164,7 +237,11 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
 {steps_setup}
 
         if !brick_has_label {{
-            {fast_unlabeled_loop}
+            if b_mask_base == 0u {{
+                {fast_unlabeled_loop}
+            }} else {{
+                {masked_unlabeled_loop}
+            }}
             if label_u.params.x == 0u && hit_any && best_lin >= sat0 {{
                 break;
             }}
@@ -230,7 +307,7 @@ pub(crate) fn all_mip_multi_body_wgsl() -> String {
     let scalar_lookup = scalar_brick_lookup_wgsl("ch");
     let skip_empty = empty_brick_skip_wgsl();
     let lbl_step = label_step_check_wgsl(true);
-    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk);
+    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk, "");
     let brk_decls = tv.decls;
     let brk_reset = tv.reset;
     let set_org = tv.set_org;
@@ -280,7 +357,7 @@ pub(crate) fn all_mip_multi_body_wgsl() -> String {
                         continue;
                     }}
 {scalar_lookup}
-                    if entry.flags == 0u {{
+                    if entry.flags == 0u || entry.flags == 4u {{
                         continue;
                     }}
                     let b_max = f32(entry.min_max >> 16u) * max_val_inv;
@@ -295,10 +372,10 @@ pub(crate) fn all_mip_multi_body_wgsl() -> String {
 
                     brick_any_active = true;
                     var packed = 0u;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         let page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
-                        packed = (1u << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
+                        packed = (entry.flags << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
                         {set_org}
                     }} else {{
                         packed = (2u << 30u) | (entry.min_max & 0xFFFFu);

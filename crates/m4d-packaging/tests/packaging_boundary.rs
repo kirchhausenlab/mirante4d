@@ -1,8 +1,8 @@
 use m4d_annotations::{LabelChunkKey, SegmentationStore};
 use m4d_format::{BrickData, BrickKey, IntensityType, PackageReader};
 use m4d_packaging::{
-    BackgroundReplacementConfig, ChannelSourceConfig, ChannelSourceKind, PackagingConfig,
-    PackagingError, SourceDataset, inspect_source, resolve_background_seeds, run_packaging,
+    BackgroundMaskConfig, ChannelSourceConfig, ChannelSourceKind, PackagingConfig, PackagingError,
+    SourceDataset, detect_border_padding, inspect_source, resolve_background_seeds, run_packaging,
 };
 use m4d_testkit::sources::{
     write_synthetic_float32_tiff_with_nan, write_synthetic_imagej_hyperstack,
@@ -93,7 +93,7 @@ fn ome_tiff_mode_a_and_mode_b_produce_identical_v1_packages() {
             bz: 0,
         })
         .unwrap();
-    let BrickData::U16(v) = b0 else {
+    let BrickData::U16 { voxels: v, .. } = b0 else {
         panic!("expected U16 brick");
     };
     let expected = (2 * 10000 + 2 * 5000 + 5 * 40 + 7 * 20 + 3 * 80) as u16;
@@ -204,18 +204,16 @@ fn mrc_f32_4d_packaging_background_replacement_and_cancellation() {
     }
     let bg_dest = dir.path().join("bg.m4d");
     let mut bg_cfg = PackagingConfig::default_for(bg_tif, bg_dest.clone());
-    bg_cfg.background = BackgroundReplacementConfig {
-        enabled: true,
-        values: Vec::new(),
+    bg_cfg.background = BackgroundMaskConfig {
+        values: vec![0.0],
         seeds: Vec::new(),
-        threshold: 0.0,
-        replacement_value: 12345,
+        remove_nonfinite: false,
         dilation_radius: 1,
         share_with_other_channels: false,
     };
     run_packaging(&bg_cfg, &cancel, None).unwrap();
     let bg_rdr = PackageReader::open(&bg_dest).unwrap();
-    let BrickData::U16(bv) = bg_rdr
+    let brick = bg_rdr
         .read_brick(BrickKey {
             t: 0,
             c: 0,
@@ -224,14 +222,23 @@ fn mrc_f32_4d_packaging_background_replacement_and_cancellation() {
             by: 0,
             bz: 0,
         })
-        .unwrap()
+        .unwrap();
+    assert!(!brick.is_core_voxel_valid(0, 0, 0));
+    assert!(!brick.is_core_voxel_valid(4, 4, 4));
+    assert!(brick.is_core_voxel_valid(5, 5, 5));
+    assert!(brick.is_core_voxel_valid(7, 7, 7));
+    let BrickData::U16 {
+        voxels: bv,
+        valid_mask,
+    } = brick
     else {
         panic!("expected U16 brick");
     };
-    assert_eq!(bv[(66 + 1) * 66 + 1], 12345);
-    assert_eq!(bv[(5 * 66 + 5) * 66 + 5], 12345);
+    assert!(valid_mask.is_some());
     assert_eq!(bv[(6 * 66 + 6) * 66 + 6], 40000);
     assert_eq!(bv[(8 * 66 + 8) * 66 + 8], 0);
+    assert_eq!(bv[(5 * 66 + 5) * 66 + 5], 40000);
+    assert_eq!(bg_rdr.histograms()[0].iter().sum::<u64>(), 6 * 6 * 6);
 
     let cancelled_dest = dir.path().join("cancelled.m4d");
     let cancel_flag = Arc::new(AtomicBool::new(true));
@@ -311,12 +318,10 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
             label: "Actin".to_string(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
-            background: BackgroundReplacementConfig {
-                enabled: true,
+            background: BackgroundMaskConfig {
                 values: Vec::new(),
                 seeds: vec![[0, 0, 0]],
-                threshold: 0.0,
-                replacement_value: 0,
+                remove_nonfinite: false,
                 dilation_radius: 0,
                 share_with_other_channels: true,
             },
@@ -326,14 +331,14 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
             label: "Membrane".to_string(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
-            background: BackgroundReplacementConfig::default(),
+            background: BackgroundMaskConfig::default(),
         },
         ChannelSourceConfig {
             source_path: seg_path,
             label: "Nuclei".to_string(),
             kind: ChannelSourceKind::Segmentation,
             repeat_across_time: true,
-            background: BackgroundReplacementConfig::default(),
+            background: BackgroundMaskConfig::default(),
         },
     ];
 
@@ -345,7 +350,7 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
     assert_eq!(rdr.manifest().channels.len(), 2);
     assert_eq!(rdr.manifest().packaged_segmentations.len(), 1);
 
-    let BrickData::U16(b0) = rdr
+    let d0 = rdr
         .read_brick(BrickKey {
             t: 0,
             c: 0,
@@ -354,11 +359,8 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
             by: 0,
             bz: 0,
         })
-        .unwrap()
-    else {
-        panic!("expected U16");
-    };
-    let BrickData::U16(b1) = rdr
+        .unwrap();
+    let d1 = rdr
         .read_brick(BrickKey {
             t: 0,
             c: 1,
@@ -367,12 +369,17 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
             by: 0,
             bz: 0,
         })
-        .unwrap()
-    else {
+        .unwrap();
+    assert!(!d0.is_core_voxel_valid(0, 0, 0));
+    assert!(!d1.is_core_voxel_valid(0, 0, 0));
+    assert!(d0.is_core_voxel_valid(5, 5, 3));
+    assert!(d1.is_core_voxel_valid(5, 5, 3));
+    let BrickData::U16 { voxels: b0, .. } = d0 else {
         panic!("expected U16");
     };
-    assert_eq!(b0[(66 + 1) * 66 + 1], 0);
-    assert_eq!(b1[(66 + 1) * 66 + 1], 0);
+    let BrickData::U16 { voxels: b1, .. } = d1 else {
+        panic!("expected U16");
+    };
     assert_eq!(b0[(4 * 66 + 6) * 66 + 6], 30000);
     assert_eq!(b1[(4 * 66 + 6) * 66 + 6], 45000);
 
@@ -405,47 +412,79 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
 }
 
 #[test]
-fn u8_packaging_output_and_background_replacement_threshold_with_explicit_values() {
+fn u8_packaging_output_and_multi_value_autodetect_dilation_and_t0_reuse() {
     let dir = tempdir().unwrap();
-    let src_path = dir.path().join("u8_bg.tif");
-    let ome_xml = r#"<?xml version="1.0" encoding="UTF-8"?><OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06"><Image ID="Image:0"><Pixels DimensionOrder="XYZCT" SizeX="16" SizeY="16" SizeZ="8" SizeC="1" SizeT="1" PhysicalSizeX="0.25" PhysicalSizeY="0.25" PhysicalSizeZ="0.5" PhysicalSizeXUnit="um"><Channel ID="Channel:0" Name="Ch0"/></Pixels></Image></OME>"#;
+    let src_path = dir.path().join("u8_multi_pad.ome.tif");
+    let ome_xml = r#"<?xml version="1.0" encoding="UTF-8"?><OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06"><Image ID="Image:0"><Pixels DimensionOrder="XYZCT" SizeX="72" SizeY="40" SizeZ="12" SizeC="1" SizeT="2" PhysicalSizeX="0.25" PhysicalSizeY="0.25" PhysicalSizeZ="0.5" PhysicalSizeXUnit="um"><Channel ID="Channel:0" Name="Ch0"/></Pixels></Image></OME>"#;
+    let [nx, ny, nz] = [72u32, 40u32, 12u32];
     {
         let file = File::create(&src_path).unwrap();
         let mut enc = TiffEncoder::new(BufWriter::new(file)).unwrap();
-        for z in 0..8u32 {
-            let mut plane = vec![102u16; 16 * 16];
-            for y in 0..16u32 {
-                for x in 0..16u32 {
-                    let idx = (y * 16 + x) as usize;
-                    if (5..11).contains(&x) && (5..11).contains(&y) && (2..6).contains(&z) {
-                        plane[idx] = 40000;
-                    } else if x == 0 && y == 0 {
-                        plane[idx] = 100;
-                    } else if x == 1 && y == 0 {
-                        plane[idx] = 105;
+        let mut first = true;
+        for t in 0..2u32 {
+            for z in 0..nz {
+                let mut plane = vec![0u16; (nx * ny) as usize];
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let idx = (y * nx + x) as usize;
+                        if z < 3 {
+                            plane[idx] = 999;
+                        } else if (8..66).contains(&x)
+                            && (6..34).contains(&y)
+                            && (3..10).contains(&z)
+                        {
+                            let val = 20000 + ((x * 37 + y * 53 + z * 97 + t * 500) % 15000);
+                            plane[idx] = val as u16;
+                        } else if t == 1 && (4..8).contains(&x) && (10..20).contains(&y) && z == 5 {
+                            plane[idx] = 32000;
+                        } else {
+                            plane[idx] = 100;
+                        }
                     }
                 }
+                let mut img = enc.new_image::<Gray16>(nx, ny).unwrap();
+                if first {
+                    img.encoder()
+                        .write_tag(tiff::tags::Tag::ImageDescription, ome_xml)
+                        .unwrap();
+                    first = false;
+                }
+                img.write_data(&plane).unwrap();
             }
-            let mut img = enc.new_image::<Gray16>(16, 16).unwrap();
-            if z == 0 {
-                img.encoder()
-                    .write_tag(tiff::tags::Tag::ImageDescription, ome_xml)
-                    .unwrap();
-            }
-            img.write_data(&plane).unwrap();
         }
     }
+
+    let (ds, _) = SourceDataset::open(&src_path).unwrap();
+    let detected = detect_border_padding(&ds, &[0]).unwrap();
+    assert!(
+        detected
+            .iter()
+            .any(|c| !c.is_nonfinite && (c.value - 100.0).abs() < 1e-6),
+        "expected border padding 100 in {detected:?}"
+    );
+    assert!(
+        detected
+            .iter()
+            .any(|c| !c.is_nonfinite && (c.value - 999.0).abs() < 1e-6),
+        "expected z=0..3 bad slab padding 999 in {detected:?}"
+    );
+    assert!(
+        detected.iter().all(|c| c.value < 5000.0),
+        "noisy interior must not be detected as padding: {detected:?}"
+    );
 
     let dest = dir.path().join("out_u8.m4d");
     let mut cfg = PackagingConfig::default_for(src_path, dest.clone());
     cfg.target_intensity = IntensityType::U8;
-    cfg.background = BackgroundReplacementConfig {
-        enabled: true,
-        values: vec![100.0],
+    cfg.background = BackgroundMaskConfig {
+        values: detected
+            .iter()
+            .filter(|c| !c.is_nonfinite)
+            .map(|c| c.value)
+            .collect(),
         seeds: Vec::new(),
-        threshold: 5.0,
-        replacement_value: 0,
-        dilation_radius: 0,
+        remove_nonfinite: false,
+        dilation_radius: 1,
         share_with_other_channels: false,
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -453,21 +492,102 @@ fn u8_packaging_output_and_background_replacement_threshold_with_explicit_values
 
     let rdr = PackageReader::open(&dest).unwrap();
     assert_eq!(rdr.manifest().intensity_type, IntensityType::U8);
-    let BrickData::U8(b0) = rdr
-        .read_brick(BrickKey {
-            t: 0,
-            c: 0,
-            lod: 0,
-            bx: 0,
-            by: 0,
-            bz: 0,
-        })
-        .unwrap()
-    else {
-        panic!("expected U8 brick payload");
+
+    let mut expected_valid = 0u64;
+    let is_raw_fg = |x: u32, y: u32, z: u32| -> bool {
+        (8..66).contains(&x) && (6..34).contains(&y) && (3..10).contains(&z)
     };
-    assert_eq!(b0[(66 + 1) * 66 + 1], 0);
-    assert_eq!(b0[(66 + 1) * 66 + 2], 0);
-    assert_eq!(b0[(66 + 1) * 66 + 3], 0);
-    assert!(b0[(4 * 66 + 7) * 66 + 7] > 200);
+    let is_eroded_fg = |x: u32, y: u32, z: u32| -> bool {
+        for dz in -1i32..=1 {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx_i = x as i32 + dx;
+                    let ny_i = y as i32 + dy;
+                    let nz_i = z as i32 + dz;
+                    if nx_i >= 0
+                        && nx_i < nx as i32
+                        && ny_i >= 0
+                        && ny_i < ny as i32
+                        && nz_i >= 0
+                        && nz_i < nz as i32
+                        && !is_raw_fg(nx_i as u32, ny_i as u32, nz_i as u32)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    for t in 0..2u32 {
+        let b0 = rdr
+            .read_brick(BrickKey {
+                t,
+                c: 0,
+                lod: 0,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            })
+            .unwrap();
+        let b1 = rdr
+            .read_brick(BrickKey {
+                t,
+                c: 0,
+                lod: 0,
+                bx: 1,
+                by: 0,
+                bz: 0,
+            })
+            .unwrap();
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let exp = is_eroded_fg(x, y, z);
+                    if exp {
+                        expected_valid += 1;
+                    }
+                    let got = if x < 64 {
+                        b0.is_core_voxel_valid(x, y, z)
+                    } else {
+                        b1.is_core_voxel_valid(x - 64, y, z)
+                    };
+                    assert_eq!(got, exp, "mask mismatch at t={t} ({x},{y},{z})");
+                }
+            }
+        }
+        assert!(
+            !b0.is_core_voxel_valid(6, 15, 5),
+            "t=0 mask must be reused at t={t}"
+        );
+        if let BrickData::U8 { voxels, valid_mask } = &b1 {
+            assert!(valid_mask.is_some());
+            assert!(b1.is_core_voxel_valid(0, 15, 5));
+            let val_at_boundary = voxels[(6 * 66 + 16) * 66 + 2];
+            assert!(val_at_boundary > 0, "push-pull must fill boundary halo");
+        }
+    }
+
+    assert_eq!(rdr.histograms()[0].iter().sum::<u64>(), expected_valid);
+    assert!(
+        rdr.manifest().channels[0].valid_observed_range[0] >= 20000.0,
+        "calibration must exclude masked padding values: {:?}",
+        rdr.manifest().channels[0].valid_observed_range
+    );
+
+    if rdr.manifest().levels.len() > 1 {
+        let coarse = rdr
+            .read_brick(BrickKey {
+                t: 0,
+                c: 0,
+                lod: 1,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            })
+            .unwrap();
+        assert!(!coarse.is_core_voxel_valid(0, 0, 0));
+        assert!(coarse.is_core_voxel_valid(15, 10, 6));
+    }
 }

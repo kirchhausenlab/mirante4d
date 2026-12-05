@@ -250,6 +250,7 @@ pub fn pick_volume_ray_cached(
             }
             if app.mode == RenderMode::Iso {
                 let Some(raw) = sampler.sample_iso(world, c as u32) else {
+                    prev_iso_valid[c] = false;
                     continue;
                 };
                 let side = iso_side_cpu(raw, app);
@@ -469,6 +470,8 @@ impl<F: FnMut(u32, u32, u32, [u32; 3]) -> Option<f32>> LevelSampler<'_, F> {
                 } else {
                     t_lo = tm;
                 }
+            } else {
+                t_lo = tm;
             }
         }
         let p_hit = ro + rd * t_hi;

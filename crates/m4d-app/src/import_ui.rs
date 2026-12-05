@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, ThemeMode};
+use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button};
 use crate::import_state::{
     ImportUiAction, ImportWizardState, PreflightChannelRow, parse_seed_list, phase_label,
@@ -8,7 +9,7 @@ use crate::resource_ui::{
 };
 use crate::theme::{UiPalette, section_heading, semibold_text};
 use crate::widgets::{labeled_row, segmented_button, show_memory_controls};
-use egui::{CornerRadius, RichText, Stroke};
+use egui::{CornerRadius, Rect, RichText, Stroke};
 use m4d_format::{IntensityType, PhysicalUnit};
 use m4d_packaging::{ChannelSourceKind, SourceDataset, resolve_background_seeds};
 use std::sync::atomic::Ordering;
@@ -19,9 +20,10 @@ pub fn show_import_wizard(
     config: &mut AppConfig,
     settings_open: &mut bool,
     resources: &ResourceViewData,
-) -> (Option<ImportUiAction>, bool) {
+) -> (Option<ImportUiAction>, bool, Vec<(usize, Rect)>) {
     let mut action = None;
     let mut resource_open = false;
+    let mut channel_drop_rects: Vec<(usize, Rect)> = Vec::new();
     let pal = UiPalette::from_visuals(ui.visuals());
 
     ui.horizontal(|ui| {
@@ -259,7 +261,14 @@ pub fn show_import_wizard(
 
                     let mut move_req: Option<(usize, i32)> = None;
                     let mut remove_req: Option<usize> = None;
+                    let mut clear_req: Option<usize> = None;
+                    let mut kind_req: Option<(usize, ChannelSourceKind)> = None;
                     let ch_len = state.channels.len();
+                    let fallback_drop_idx = state
+                        .channels
+                        .iter()
+                        .position(|c| c.source_path.is_none())
+                        .unwrap_or(ch_len.saturating_sub(1));
 
                     for (idx, row) in state.channels.iter_mut().enumerate() {
                         card_frame(&pal).show(ui, |ui| {
@@ -280,7 +289,7 @@ pub fn show_import_wizard(
                                 )
                                 .clicked()
                                 {
-                                    row.kind = ChannelSourceKind::Intensity;
+                                    kind_req = Some((idx, ChannelSourceKind::Intensity));
                                 }
                                 if segmented_button(
                                     ui,
@@ -290,7 +299,7 @@ pub fn show_import_wizard(
                                 )
                                 .clicked()
                                 {
-                                    row.kind = ChannelSourceKind::Segmentation;
+                                    kind_req = Some((idx, ChannelSourceKind::Segmentation));
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -336,23 +345,40 @@ pub fn show_import_wizard(
                                 );
                             });
 
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if ui.button("File...").clicked() {
-                                    action = Some(ImportUiAction::PickChannelFile(idx));
-                                }
-                                if ui.button("Folder...").clicked() {
-                                    action = Some(ImportUiAction::PickChannelFolder(idx));
-                                }
-                                if let Some(ref p) = row.source_path {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(p.display().to_string())
-                                                .size(11.5)
-                                                .color(pal.text_muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Folder...").clicked() {
+                                            action = Some(ImportUiAction::PickChannelFolder(idx));
+                                        }
+                                        if ui.small_button("File...").clicked() {
+                                            action = Some(ImportUiAction::PickChannelFile(idx));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let drop = path_drop_zone(
+                                                    ui,
+                                                    ("ch-source-drop", idx),
+                                                    &pal,
+                                                    row.source_path.as_deref(),
+                                                    "Drop a file or folder here, or click to browse",
+                                                    idx == fallback_drop_idx,
+                                                    !ui.is_enabled(),
+                                                );
+                                                channel_drop_rects.push((idx, drop.rect));
+                                                if drop.browse_clicked {
+                                                    action =
+                                                        Some(ImportUiAction::PickChannelFile(idx));
+                                                } else if drop.clear_clicked {
+                                                    clear_req = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
                             });
 
                             if let Some(ref err) = row.inspect_error {
@@ -382,12 +408,35 @@ pub fn show_import_wizard(
                             let show_bg = row.kind == ChannelSourceKind::Intensity
                                 && shared_owner.is_none_or(|owner| owner == idx);
                             if show_bg {
-                                egui::CollapsingHeader::new("Background replacement")
-                                    .id_salt(("bg-replace", idx))
-                                    .default_open(false)
+                                let has_detected = !row.detected_padding.is_empty();
+                                egui::CollapsingHeader::new("Background mask")
+                                    .id_salt(("bg-mask", idx, row.source_path.as_ref()))
+                                    .default_open(has_detected)
                                     .show(ui, |ui| {
+                                        if has_detected {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Detected padding");
+                                                for (cand, checked) in &mut row.detected_padding {
+                                                    let pct = cand.estimated_fraction * 100.0;
+                                                    let pct_str = if pct < 1.0 {
+                                                        "<1%".to_string()
+                                                    } else {
+                                                        format!("~{pct:.0}%")
+                                                    };
+                                                    let label = if cand.is_nonfinite {
+                                                        format!("Non-finite ({pct_str})")
+                                                    } else {
+                                                        format!(
+                                                            "{} ({pct_str})",
+                                                            format_padding_value(cand.value)
+                                                        )
+                                                    };
+                                                    ui.checkbox(checked, label);
+                                                }
+                                            });
+                                        }
                                         ui.horizontal(|ui| {
-                                            ui.label("Background values");
+                                            ui.label("Custom values");
                                             ui.text_edit_singleline(&mut row.bg_values_text);
                                         });
                                         ui.horizontal(|ui| {
@@ -452,12 +501,20 @@ pub fn show_import_wizard(
                         });
                         ui.add_space(6.0);
                     }
+                    if let Some(idx) = clear_req {
+                        state.clear_channel_source(idx);
+                    }
+                    if let Some((idx, kind)) = kind_req {
+                        state.set_channel_kind(idx, kind);
+                    }
                     if let Some((idx, delta)) = move_req {
                         let target = (idx as i32 + delta).clamp(0, ch_len as i32 - 1) as usize;
                         state.channels.swap(idx, target);
+                        channel_drop_rects.clear();
                     }
                     if let Some(idx) = remove_req {
                         state.channels.remove(idx);
+                        channel_drop_rects.clear();
                     }
 
                     card_frame(&pal).show(ui, |ui| {
@@ -586,7 +643,21 @@ pub fn show_import_wizard(
             });
         });
 
-    (action, resource_open)
+    (action, resource_open, channel_drop_rects)
+}
+
+fn format_padding_value(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if v.fract() == 0.0 && v.abs() < 1e12 {
+        return format!("{}", v as i64);
+    }
+    if v.abs() < 1e-3 || v.abs() >= 1e7 {
+        return format!("{v:.3e}");
+    }
+    let s = format!("{v:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn card_frame(pal: &UiPalette) -> egui::Frame {

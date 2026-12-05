@@ -1,8 +1,9 @@
 use crate::app::{AppUi, SidebarTab};
-use crate::dialogs::DialogResult;
+use crate::dialogs::{DialogChannel, DialogResult};
+use crate::drop_zone::{SingleDrop, is_m4d_dir, read_single_drop};
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
-use crate::start_ui::{OpenPreviewState, StartAction, detect_dropped_package, show_start_screen};
+use crate::start_ui::{OpenDatasetState, OpenPreviewState, StartAction, show_start_screen};
 use crate::tabs::TabContent;
 use crate::theme::UiPalette;
 use egui::{Pos2, Rect, Sense, Stroke, TextureId, Vec2};
@@ -62,27 +63,11 @@ impl AppUi {
         gpu: &GpuContext,
         import_active: bool,
     ) {
-        if let Some(dropped) = detect_dropped_package(ctx) {
-            if self.active_tab_is_preprocessing() {
-                self.request_open_in_new_tab(gpu, &dropped);
-            } else if !self.check_and_flag_duplicate(&dropped) {
-                match OpenPreviewState::inspect(dropped) {
-                    Ok(prev) => {
-                        if let Some(TabContent::Start {
-                            open_preview,
-                            import_wizard,
-                            ..
-                        }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
-                        {
-                            *open_preview = Some(prev);
-                            import_wizard.open = false;
-                        }
-                        self.status_error = None;
-                    }
-                    Err(e) => self.status_error = Some(e),
-                }
-            }
-        }
+        let drop = if self.tab_confirm.is_none() {
+            read_single_drop(ctx)
+        } else {
+            SingleDrop::None
+        };
         let pal = UiPalette::for_mode(self.config.theme);
         let resources = self.resource_view_data(gpu);
         let is_import_open = matches!(
@@ -93,6 +78,8 @@ impl AppUi {
             let mut import_act = None;
             let mut res_open = false;
             let mut still_running = false;
+            let mut has_pending_warnings = false;
+            let mut drop_rects: Vec<(usize, Rect)> = Vec::new();
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -100,26 +87,72 @@ impl AppUi {
                         .inner_margin(egui::Margin::same(16)),
                 )
                 .show(ui, |ui| {
-                    if let Some(TabContent::Start {
-                        import_wizard,
-                        settings_open,
-                        ..
-                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
-                    {
-                        let (act, ro) = show_import_wizard(
-                            ui,
+                    ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                        if let Some(TabContent::Start {
                             import_wizard,
-                            &mut self.config,
                             settings_open,
-                            &resources,
-                        );
-                        import_act = act;
-                        res_open = ro;
-                        still_running = import_wizard.running.is_some();
-                    }
+                            ..
+                        }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                        {
+                            let (act, ro, rects) = show_import_wizard(
+                                ui,
+                                import_wizard,
+                                &mut self.config,
+                                settings_open,
+                                &resources,
+                            );
+                            import_act = act;
+                            res_open = ro;
+                            still_running = import_wizard.running.is_some();
+                            has_pending_warnings = import_wizard.pending_warnings.is_some();
+                            drop_rects = rects;
+                        }
+                    });
                 });
             self.telemetry_visible = res_open;
             self.telemetry.set_active(res_open);
+            let wizard_busy = still_running || has_pending_warnings;
+            let mut drop_handled = false;
+            match drop {
+                SingleDrop::None => {}
+                SingleDrop::Multiple => {
+                    if !wizard_busy
+                        && let Some(TabContent::Start { import_wizard, .. }) =
+                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        import_wizard.error = Some("Drop one file or folder at a time".to_string());
+                        drop_handled = true;
+                    }
+                }
+                SingleDrop::Path(path) => {
+                    if is_m4d_dir(&path) {
+                        self.request_open_in_new_tab(gpu, &path);
+                        drop_handled = true;
+                    } else if !wizard_busy
+                        && let Some(TabContent::Start { import_wizard, .. }) =
+                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        let pointer = ctx.input(|i| i.pointer.latest_pos());
+                        let hit_idx = pointer.and_then(|pos| {
+                            drop_rects
+                                .iter()
+                                .find(|(_, r)| r.contains(pos))
+                                .map(|(idx, _)| *idx)
+                        });
+                        let target_idx = hit_idx
+                            .or_else(|| {
+                                import_wizard
+                                    .channels
+                                    .iter()
+                                    .position(|c| c.source_path.is_none())
+                            })
+                            .unwrap_or(import_wizard.channels.len().saturating_sub(1));
+                        import_wizard.set_channel_source(target_idx, path);
+                        drop_handled = true;
+                    }
+                }
+            }
+            let act_ran = import_act.is_some();
             if let Some(act) = import_act {
                 match act {
                     ImportUiAction::PickChannelFile(idx) => {
@@ -165,11 +198,85 @@ impl AppUi {
                         {
                             import_wizard.open = false;
                         }
+                        self.dialog_ch = DialogChannel::default();
                     }
                 }
             }
-            self.needs_repaint = import_active || still_running;
+            self.needs_repaint =
+                import_active || still_running || drop_handled || act_ran || self.session.is_some();
             return;
+        }
+
+        let mut drop_handled = false;
+        match drop {
+            SingleDrop::None => {}
+            SingleDrop::Multiple => {
+                let msg = "Drop one .m4d dataset at a time".to_string();
+                if let Some(TabContent::Start {
+                    open_dataset: Some(od),
+                    ..
+                }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                {
+                    od.preview = None;
+                    od.error = Some(msg);
+                    self.status_error = None;
+                } else {
+                    self.status_error = Some(msg);
+                }
+                self.duplicate_notice = None;
+                drop_handled = true;
+            }
+            SingleDrop::Path(dropped) => {
+                drop_handled = true;
+                if !is_m4d_dir(&dropped) {
+                    let msg = "Drop a .m4d dataset folder".to_string();
+                    if let Some(TabContent::Start {
+                        open_dataset: Some(od),
+                        ..
+                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        od.preview = None;
+                        od.error = Some(msg);
+                        self.status_error = None;
+                    } else {
+                        self.status_error = Some(msg);
+                    }
+                    self.duplicate_notice = None;
+                } else if !self.check_and_flag_duplicate(&dropped) {
+                    match OpenPreviewState::inspect(dropped) {
+                        Ok(prev) => {
+                            if let Some(TabContent::Start {
+                                open_dataset,
+                                import_wizard,
+                                ..
+                            }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                            {
+                                *open_dataset = Some(OpenDatasetState {
+                                    preview: Some(Box::new(prev)),
+                                    error: None,
+                                });
+                                import_wizard.open = false;
+                            }
+                            self.status_error = None;
+                            self.duplicate_notice = None;
+                        }
+                        Err(e) => {
+                            if let Some(TabContent::Start {
+                                open_dataset: Some(od),
+                                ..
+                            }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                            {
+                                od.preview = None;
+                                od.error = Some(e);
+                                self.status_error = None;
+                            } else {
+                                self.status_error = Some(e);
+                            }
+                            self.duplicate_notice = None;
+                        }
+                    }
+                }
+            }
         }
 
         let gpu_label = format!(
@@ -185,45 +292,73 @@ impl AppUi {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ui, |ui| {
-                if let Some(TabContent::Start {
-                    open_preview,
-                    settings_open,
-                    ..
-                }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
-                {
-                    let (act, ro) = show_start_screen(
-                        ui,
-                        &mut self.config,
-                        open_preview.as_ref(),
+                ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                    if let Some(TabContent::Start {
+                        open_dataset,
                         settings_open,
-                        &gpu_label,
-                        self.status_error.as_deref(),
-                        &resources,
-                    );
-                    action = act;
-                    res_open = ro;
-                }
+                        ..
+                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        let (act, ro) = show_start_screen(
+                            ui,
+                            &mut self.config,
+                            open_dataset.as_ref(),
+                            settings_open,
+                            &gpu_label,
+                            self.status_error.as_deref(),
+                            &resources,
+                        );
+                        action = act;
+                        res_open = ro;
+                    }
+                });
             });
         self.telemetry_visible = res_open;
         self.telemetry.set_active(res_open);
+        let act_ran = action.is_some();
         if let Some(act) = action {
             match act {
-                StartAction::OpenDialog => {
+                StartAction::OpenDatasetScreen => {
+                    if let Some(TabContent::Start { open_dataset, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        *open_dataset = Some(OpenDatasetState::default());
+                    }
+                    self.status_error = None;
+                    self.duplicate_notice = None;
+                }
+                StartAction::BrowsePackage => {
                     self.dialogs.open_package(
                         self.config.last_directory.as_deref(),
                         self.dialog_ch.tx.clone(),
                     );
                 }
+                StartAction::ClearSelectedPackage => {
+                    if let Some(TabContent::Start {
+                        open_dataset: Some(od),
+                        ..
+                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        od.preview = None;
+                        od.error = None;
+                    }
+                    self.status_error = None;
+                    self.duplicate_notice = None;
+                }
                 StartAction::PreviewPath(path) => {
                     if !self.check_and_flag_duplicate(&path) {
                         match OpenPreviewState::inspect(path) {
                             Ok(prev) => {
-                                if let Some(TabContent::Start { open_preview, .. }) =
+                                if let Some(TabContent::Start { open_dataset, .. }) =
                                     self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                                 {
-                                    *open_preview = Some(prev);
+                                    *open_dataset = Some(OpenDatasetState {
+                                        preview: Some(Box::new(prev)),
+                                        error: None,
+                                    });
                                 }
                                 self.status_error = None;
+                                self.duplicate_notice = None;
                             }
                             Err(e) => self.status_error = Some(e),
                         }
@@ -237,26 +372,35 @@ impl AppUi {
                     }
                 }
                 StartAction::CancelPreview => {
-                    if let Some(TabContent::Start { open_preview, .. }) =
+                    if let Some(TabContent::Start { open_dataset, .. }) =
                         self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
-                        *open_preview = None;
+                        *open_dataset = None;
                     }
+                    self.dialog_ch = DialogChannel::default();
+                    self.status_error = None;
+                    self.duplicate_notice = None;
                 }
                 StartAction::OpenImport => {
-                    if let Some(TabContent::Start { import_wizard, .. }) =
-                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    if let Some(TabContent::Start {
+                        open_dataset,
+                        import_wizard,
+                        ..
+                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
+                        *open_dataset = None;
                         import_wizard.open = true;
                     }
+                    self.dialog_ch = DialogChannel::default();
                     self.status_error = None;
+                    self.duplicate_notice = None;
                 }
                 StartAction::ToggleTheme => {
                     self.toggle_theme();
                 }
             }
         }
-        self.needs_repaint = false;
+        self.needs_repaint = drop_handled || act_ran || self.session.is_some();
     }
 }
 

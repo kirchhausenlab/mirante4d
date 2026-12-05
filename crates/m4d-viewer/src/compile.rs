@@ -1,9 +1,12 @@
+use crate::compile_lod::{
+    SharedSliceOptions, choose_coarse_base_lod_for_budget, choose_resident_tail_floor_with_counts,
+    choose_shared_slice_lod, choose_volume_lod_for_views_with_budget, compute_extra_3d_per_lod,
+    leftover_3d_slot_budget,
+};
 use crate::focus::{focus_bounds_signature, level_brick_range_for_bounds, quantize_focus_bounds};
 use crate::state::{PanelKind, ViewerState};
-use m4d_format::{
-    BRICK_CORE_DIM, BrickKey, Manifest, PackageReader, dataset_physical_extent, physical_to_voxel,
-};
-use m4d_render::{CameraView, ClipBounds, Projection, SlicePlane};
+use m4d_format::{BRICK_CORE_DIM, BrickKey, Manifest, PackageReader, physical_to_voxel};
+use m4d_render::{ClipBounds, SlicePlane};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -162,6 +165,7 @@ pub struct FrameBrickPlan {
     pub slice_visible: [bool; 3],
     pub slice_lods: [u32; 3],
     pub slice_bricks: [Vec<BrickKey>; 3],
+    pub slice_non_const_slots: usize,
     pub show_3d: bool,
     pub volume_lod: u32,
     pub volume_bricks: Arc<Vec<BrickKey>>,
@@ -212,6 +216,7 @@ impl FrameBrickPlan {
         self.visible_channels.hash(&mut h);
         self.focus_sig.hash(&mut h);
         self.coarse_lod.hash(&mut h);
+        self.coarse_bricks.hash(&mut h);
         self.tail_floor.hash(&mut h);
         self.slice_visible.hash(&mut h);
         self.slice_lods.hash(&mut h);
@@ -242,246 +247,6 @@ pub struct FramePlanOptions {
     pub horizon_frames: usize,
     pub timepoint: u32,
     pub previous_volume_lod: Option<u32>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SliceLodOptions {
-    pub timepoint: u32,
-    pub atlas_slot_capacity: usize,
-    pub show_3d: bool,
-    pub is_playing: bool,
-    pub horizon_frames: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct VolumeLodOptions {
-    pub atlas_slot_capacity: usize,
-    pub timepoint: u32,
-    pub is_playing: bool,
-    pub quality_preference: bool,
-    pub horizon_frames: usize,
-    pub previous_lod: Option<u32>,
-}
-
-pub fn choose_slice_lod(
-    reader: &PackageReader,
-    plane: &SlicePlane,
-    visible_channels: &[u32],
-    opts: SliceLodOptions,
-) -> u32 {
-    let manifest = reader.manifest();
-    let max_non_const = if opts.is_playing {
-        (opts.atlas_slot_capacity / (opts.horizon_frames.max(2) * 4)).clamp(16, 256)
-    } else if opts.show_3d {
-        (opts.atlas_slot_capacity / 6).clamp(64, 1536)
-    } else {
-        ((opts.atlas_slot_capacity * 3) / 4).clamp(64, 4096)
-    };
-    let mut scratch = Vec::new();
-    for lod in 0..manifest.levels.len() {
-        scratch.clear();
-        collect_slice_bricks(
-            manifest,
-            plane,
-            opts.timepoint,
-            lod as u32,
-            visible_channels,
-            &mut scratch,
-        );
-        let non_const = scratch
-            .iter()
-            .filter(|&&k| reader.lookup_brick(k).is_ok_and(|r| !r.is_constant()))
-            .count();
-        if non_const <= max_non_const {
-            return lod as u32;
-        }
-    }
-    manifest.levels.len().saturating_sub(1) as u32
-}
-
-pub fn choose_coarse_base_lod(manifest: &Manifest, visible_channels: usize) -> u32 {
-    let ch_count = visible_channels.max(1);
-    for (lod, level) in manifest.levels.iter().enumerate() {
-        let g = level.brick_grid_xyz();
-        let bricks = (g[0] as usize)
-            .saturating_mul(g[1] as usize)
-            .saturating_mul(g[2] as usize)
-            .saturating_mul(ch_count);
-        if bricks <= 48 {
-            return lod as u32;
-        }
-    }
-    manifest.levels.len().saturating_sub(1) as u32
-}
-
-pub fn choose_resident_tail_floor_with_counts(
-    non_const_per_lod: &[usize],
-    atlas_slot_capacity: usize,
-    is_playing: bool,
-) -> Option<u32> {
-    if is_playing || non_const_per_lod.is_empty() || atlas_slot_capacity == 0 {
-        return None;
-    }
-    let tail_budget = ((atlas_slot_capacity * 90) / 100).max(1);
-    let mut sum = 0usize;
-    let mut floor = None;
-    for lod in (0..non_const_per_lod.len()).rev() {
-        let next = sum.saturating_add(non_const_per_lod[lod]);
-        if next <= tail_budget || (floor.is_none() && next <= atlas_slot_capacity) {
-            sum = next;
-            floor = Some(lod as u32);
-        } else {
-            break;
-        }
-    }
-    floor
-}
-
-pub fn choose_volume_lod(
-    reader: &PackageReader,
-    view: &CameraView,
-    visible_channels: &[u32],
-    opts: VolumeLodOptions,
-) -> u32 {
-    let manifest = reader.manifest();
-    let counts: Vec<usize> = (0..manifest.levels.len())
-        .map(|lod| {
-            if visible_channels.is_empty() {
-                0
-            } else {
-                reader.count_non_constant_bricks(opts.timepoint, lod as u32, visible_channels)
-            }
-        })
-        .collect();
-    choose_volume_lod_with_counts(manifest, &counts, view, opts, None)
-}
-
-fn view_world_per_px(
-    manifest: &Manifest,
-    view: &CameraView,
-    focus_bounds: Option<ClipBounds>,
-) -> f64 {
-    let vp_w = f64::from(view.viewport[0].max(1));
-    let vp_h = f64::from(view.viewport[1].max(1));
-    let extent = dataset_physical_extent(manifest);
-    let (bmin, bmax) = if let Some(fb) = focus_bounds.map(ClipBounds::clamped) {
-        (
-            glam::DVec3::new(
-                extent.x * fb.min_norm[0],
-                extent.y * fb.min_norm[1],
-                extent.z * fb.min_norm[2],
-            ),
-            glam::DVec3::new(
-                extent.x * fb.max_norm[0],
-                extent.y * fb.max_norm[1],
-                extent.z * fb.max_norm[2],
-            ),
-        )
-    } else {
-        (glam::DVec3::ZERO, extent)
-    };
-    match view.projection {
-        Projection::Orthographic { half_height } => (2.0 * half_height) / vp_h,
-        Projection::Perspective { vertical_fov_rad } => {
-            let nearest = glam::DVec3::new(
-                view.eye_world.x.clamp(bmin.x, bmax.x),
-                view.eye_world.y.clamp(bmin.y, bmax.y),
-                view.eye_world.z.clamp(bmin.z, bmax.z),
-            );
-            let dist = (nearest - view.eye_world)
-                .dot(view.forward())
-                .max((nearest - view.eye_world).length())
-                .max(view.near.max(1e-3));
-            (2.0 * dist * (vertical_fov_rad * 0.5).tan()) / vp_h
-        }
-        Projection::Frustum {
-            tan_left,
-            tan_right,
-            tan_bottom,
-            tan_top,
-        } => {
-            let nearest = glam::DVec3::new(
-                view.eye_world.x.clamp(bmin.x, bmax.x),
-                view.eye_world.y.clamp(bmin.y, bmax.y),
-                view.eye_world.z.clamp(bmin.z, bmax.z),
-            );
-            let dist = (nearest - view.eye_world)
-                .dot(view.forward())
-                .max((nearest - view.eye_world).length())
-                .max(view.near.max(1e-9));
-            let w_per_px = (dist * (tan_right - tan_left).abs()) / vp_w;
-            let h_per_px = (dist * (tan_top - tan_bottom).abs()) / vp_h;
-            w_per_px.min(h_per_px)
-        }
-    }
-}
-
-fn choose_volume_lod_with_counts(
-    manifest: &Manifest,
-    non_const_per_lod: &[usize],
-    view: &CameraView,
-    opts: VolumeLodOptions,
-    focus_bounds: Option<ClipBounds>,
-) -> u32 {
-    choose_volume_lod_for_views(manifest, non_const_per_lod, &[view], opts, focus_bounds)
-}
-
-pub(crate) fn choose_volume_lod_for_views(
-    manifest: &Manifest,
-    non_const_per_lod: &[usize],
-    views: &[&CameraView],
-    opts: VolumeLodOptions,
-    focus_bounds: Option<ClipBounds>,
-) -> u32 {
-    let usable_slots = if opts.is_playing && !opts.quality_preference {
-        (((opts.atlas_slot_capacity * 3) / 4) / opts.horizon_frames.max(2)).clamp(1, 160)
-    } else {
-        ((opts.atlas_slot_capacity * 9) / 10).max(1)
-    };
-    let mut min_lod = manifest.levels.len().saturating_sub(1) as u32;
-    for (lod, &non_const) in non_const_per_lod.iter().enumerate() {
-        if non_const <= usable_slots {
-            min_lod = lod as u32;
-            break;
-        }
-    }
-
-    let world_per_px = views
-        .iter()
-        .map(|v| view_world_per_px(manifest, v, focus_bounds))
-        .fold(f64::INFINITY, f64::min);
-    let world_per_px = if world_per_px.is_finite() {
-        world_per_px
-    } else {
-        1.0
-    };
-    let sp = manifest.effective_spacing_micrometers();
-    let min_sp = sp[0].min(sp[1]).min(sp[2]).max(1e-9);
-    let target_vox_per_px = (world_per_px / min_sp * 0.65).max(1.0);
-    let max_lod = manifest.levels.len().saturating_sub(1) as u32;
-    let level_scale = |lod: u32| -> f64 {
-        let lvl = &manifest.levels[lod as usize];
-        f64::from(lvl.scale_xyz[0].max(lvl.scale_xyz[1]).max(lvl.scale_xyz[2])).max(1.0)
-    };
-
-    if let Some(prev) = opts.previous_lod {
-        let mut lod = prev.clamp(min_lod, max_lod);
-        while lod > min_lod && level_scale(lod) / target_vox_per_px > 1.10 {
-            lod -= 1;
-        }
-        while lod < max_lod && level_scale(lod + 1) / target_vox_per_px < 0.90 {
-            lod += 1;
-        }
-        return lod;
-    }
-
-    let mut chosen = min_lod;
-    for (lod, _) in manifest.levels.iter().enumerate().skip(min_lod as usize) {
-        if level_scale(lod as u32) <= target_vox_per_px {
-            chosen = lod as u32;
-        }
-    }
-    chosen
 }
 
 pub fn compile_frame_plan(
@@ -516,116 +281,184 @@ pub fn compile_frame_plan_cached(
         .filter_map(|(i, c)| c.visible.then_some(i as u32))
         .collect();
 
-    let focus_bounds = state.active_focus_bounds();
-    let focus_sig = focus_bounds_signature(manifest, focus_bounds);
-    brick_cache.ensure(reader, timepoint, &visible_channels, focus_bounds);
-
-    let (coarse_lod, coarse_bricks) = if !visible_channels.is_empty() && manifest.levels.len() > 1 {
-        let clod = choose_coarse_base_lod(manifest, visible_channels.len());
-        let bricks = brick_cache.full_level_bricks(manifest, timepoint, clod, &visible_channels);
-        (Some(clod), bricks)
-    } else {
-        (None, Arc::new(Vec::new()))
-    };
-
     let show_3d =
         state.layout.shows(PanelKind::Volume3D) && viewports.vol3d[0] > 0 && viewports.vol3d[1] > 0;
+    let focus_bounds = if show_3d {
+        state.active_focus_bounds()
+    } else {
+        None
+    };
+    let focus_sig = focus_bounds_signature(manifest, focus_bounds);
+    if show_3d {
+        brick_cache.ensure(reader, timepoint, &visible_channels, focus_bounds);
+    }
 
     let slice_panels = [
         (PanelKind::Xy, viewports.xy),
         (PanelKind::Xz, viewports.xz),
         (PanelKind::Yz, viewports.yz),
     ];
-    let needed_slices_for_3d = state.show_slice_planes_3d
-        && state.layout.shows(PanelKind::Volume3D)
-        && !state.layout.is_single();
 
     let mut slice_visible = [false; 3];
     let mut slice_lods = [0u32; 3];
     let mut slice_bricks: [Vec<BrickKey>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut vis_indices = Vec::with_capacity(3);
+    let mut vis_planes = Vec::with_capacity(3);
 
     for (idx, (kind, vp)) in slice_panels.iter().enumerate() {
-        if (!state.layout.shows(*kind) && !needed_slices_for_3d) || vp[0] == 0 || vp[1] == 0 {
+        if !state.layout.shows(*kind) || vp[0] == 0 || vp[1] == 0 {
             continue;
         }
         slice_visible[idx] = true;
-        let plane = state.slices.to_slice_plane(*kind, *vp);
-        let lod = choose_slice_lod(
+        vis_indices.push(idx);
+        vis_planes.push(state.slices.to_slice_plane(*kind, *vp));
+    }
+
+    let mut shared_slice_lod: Option<u32> = None;
+    let mut slice_non_const_keys = HashSet::new();
+    if !vis_planes.is_empty() {
+        let non_const_counts = if show_3d {
+            brick_cache.non_const_counts()
+        } else {
+            &[]
+        };
+        let sel = choose_shared_slice_lod(
             reader,
-            &plane,
+            &vis_planes,
             &visible_channels,
-            SliceLodOptions {
+            &SharedSliceOptions {
                 timepoint,
                 atlas_slot_capacity,
                 show_3d,
                 is_playing,
-                horizon_frames,
-            },
-        );
-        slice_lods[idx] = lod;
-        if !visible_channels.is_empty() {
-            collect_slice_bricks(
-                manifest,
-                &plane,
-                timepoint,
-                lod,
-                &visible_channels,
-                &mut slice_bricks[idx],
-            );
-        }
-    }
-
-    let vol_view = state.camera.to_camera_view(viewports.vol3d);
-    let volume_lod = if show_3d {
-        choose_volume_lod_with_counts(
-            manifest,
-            brick_cache.non_const_counts(),
-            &vol_view,
-            VolumeLodOptions {
-                atlas_slot_capacity,
-                timepoint,
-                is_playing,
                 quality_preference,
                 horizon_frames,
-                previous_lod: previous_volume_lod,
+                non_const_per_lod: non_const_counts,
+                focus_bounds,
             },
-            focus_bounds,
-        )
-    } else {
-        manifest.levels.len().saturating_sub(1) as u32
-    };
-
-    let volume_bricks = if show_3d && !visible_channels.is_empty() {
-        brick_cache.level_bricks(
-            manifest,
-            timepoint,
-            volume_lod,
-            &visible_channels,
-            focus_bounds,
-        )
-    } else {
-        Arc::new(Vec::new())
-    };
-
-    let tail_floor = if !visible_channels.is_empty() {
-        choose_resident_tail_floor_with_counts(
-            brick_cache.non_const_counts(),
-            atlas_slot_capacity,
-            is_playing,
-        )
-    } else {
-        None
-    };
-
-    let mut tail_levels = Vec::new();
-    if let Some(floor) = tail_floor {
-        let max_lod = manifest.levels.len().saturating_sub(1) as u32;
-        for lod in (floor..=max_lod).rev() {
-            let bricks =
-                brick_cache.level_bricks(manifest, timepoint, lod, &visible_channels, focus_bounds);
-            tail_levels.push((lod, bricks));
+        );
+        shared_slice_lod = Some(sel.lod);
+        slice_non_const_keys = sel.unique_non_const_keys;
+        for (&idx, bricks) in vis_indices.iter().zip(sel.per_plane_bricks) {
+            slice_lods[idx] = sel.lod;
+            slice_bricks[idx] = bricks;
         }
     }
+    let slice_non_const_slots = slice_non_const_keys.len();
+
+    let (volume_lod, volume_bricks, tail_floor, tail_levels) = if show_3d {
+        let vol_view = state.camera.to_camera_view(viewports.vol3d);
+        let extra_3d = compute_extra_3d_per_lod(
+            manifest,
+            brick_cache.non_const_counts(),
+            shared_slice_lod,
+            &slice_non_const_keys,
+            focus_bounds,
+        );
+        let min_3d_extra = extra_3d.last().copied().unwrap_or(0);
+        let usable_for_3d = leftover_3d_slot_budget(
+            atlas_slot_capacity,
+            slice_non_const_slots,
+            min_3d_extra,
+            is_playing,
+            quality_preference,
+            horizon_frames,
+        );
+        let vlod = choose_volume_lod_for_views_with_budget(
+            manifest,
+            &extra_3d,
+            &[&vol_view],
+            usable_for_3d,
+            previous_volume_lod,
+            focus_bounds,
+        );
+        let vbricks = if !visible_channels.is_empty() {
+            brick_cache.level_bricks(manifest, timepoint, vlod, &visible_channels, focus_bounds)
+        } else {
+            Arc::new(Vec::new())
+        };
+        let leftover_for_tail = atlas_slot_capacity.saturating_sub(slice_non_const_slots);
+        let tfloor = if !visible_channels.is_empty() {
+            choose_resident_tail_floor_with_counts(&extra_3d, leftover_for_tail, is_playing)
+        } else {
+            None
+        };
+        let mut tlevels = Vec::new();
+        if let Some(floor) = tfloor {
+            let max_lod = manifest.levels.len().saturating_sub(1) as u32;
+            for lod in (floor..=max_lod).rev() {
+                let bricks = brick_cache.level_bricks(
+                    manifest,
+                    timepoint,
+                    lod,
+                    &visible_channels,
+                    focus_bounds,
+                );
+                tlevels.push((lod, bricks));
+            }
+        }
+        (vlod, vbricks, tfloor, tlevels)
+    } else {
+        (
+            manifest.levels.len().saturating_sub(1) as u32,
+            Arc::new(Vec::new()),
+            None,
+            Vec::new(),
+        )
+    };
+
+    let (coarse_lod, coarse_bricks) =
+        if is_playing || visible_channels.is_empty() || manifest.levels.len() <= 1 {
+            (None, Arc::new(Vec::new()))
+        } else if show_3d {
+            let clod = choose_coarse_base_lod_for_budget(
+                manifest,
+                visible_channels.len(),
+                atlas_slot_capacity,
+            );
+            if clod > volume_lod
+                || shared_slice_lod.is_some_and(|slod| slod < clod)
+                || focus_bounds.is_some()
+            {
+                let bricks =
+                    brick_cache.full_level_bricks(manifest, timepoint, clod, &visible_channels);
+                (Some(clod), bricks)
+            } else {
+                (None, Arc::new(Vec::new()))
+            }
+        } else if !vis_planes.is_empty() {
+            let clod = choose_coarse_base_lod_for_budget(
+                manifest,
+                visible_channels.len(),
+                atlas_slot_capacity,
+            );
+            if shared_slice_lod.is_some_and(|slod| slod < clod) {
+                let mut seen = HashSet::new();
+                let mut cbricks = Vec::new();
+                let mut scratch = Vec::new();
+                for plane in &vis_planes {
+                    scratch.clear();
+                    collect_slice_bricks(
+                        manifest,
+                        plane,
+                        timepoint,
+                        clod,
+                        &visible_channels,
+                        &mut scratch,
+                    );
+                    for &k in &scratch {
+                        if seen.insert(k) {
+                            cbricks.push(k);
+                        }
+                    }
+                }
+                (Some(clod), Arc::new(cbricks))
+            } else {
+                (None, Arc::new(Vec::new()))
+            }
+        } else {
+            (None, Arc::new(Vec::new()))
+        };
 
     FrameBrickPlan {
         timepoint,
@@ -636,6 +469,7 @@ pub fn compile_frame_plan_cached(
         slice_visible,
         slice_lods,
         slice_bricks,
+        slice_non_const_slots,
         show_3d,
         volume_lod,
         volume_bricks,

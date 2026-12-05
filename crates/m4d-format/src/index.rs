@@ -12,6 +12,11 @@ pub const HIST_MAGIC: [u8; 8] = *b"M4DHIS01";
 pub const HEADER_BYTES: usize = 36;
 pub const SECTION_ENTRY_BYTES: usize = 44;
 pub const BRICK_RECORD_BYTES: usize = 20;
+pub const BRICK_KIND_SHIFT: u32 = 30;
+pub const BRICK_LEN_MASK: u32 = 0x3FFF_FFFF;
+pub const BRICK_KIND_NORMAL: u32 = 0;
+pub const BRICK_KIND_VOID: u32 = 1;
+pub const BRICK_KIND_BOUNDARY: u32 = 2;
 const EAGER_INDEX_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK_CACHE_RECORDS: u64 = 3276;
 const BLOCK_CACHE_MAX_BLOCKS: usize = 1024;
@@ -49,8 +54,55 @@ impl BrickRecord {
         }
     }
 
+    pub fn void() -> Self {
+        Self {
+            shard_id: 0,
+            offset: 0,
+            compressed_len: BRICK_KIND_VOID << BRICK_KIND_SHIFT,
+            min_val: 0,
+            max_val: 0,
+        }
+    }
+
+    pub fn with_boundary_len(
+        shard_id: u32,
+        offset: u64,
+        payload_len: u32,
+        min_val: u16,
+        max_val: u16,
+    ) -> Self {
+        assert!(payload_len <= BRICK_LEN_MASK);
+        Self {
+            shard_id,
+            offset,
+            compressed_len: (BRICK_KIND_BOUNDARY << BRICK_KIND_SHIFT) | payload_len,
+            min_val,
+            max_val,
+        }
+    }
+
+    pub fn kind_bits(self) -> u32 {
+        self.compressed_len >> BRICK_KIND_SHIFT
+    }
+
+    pub fn payload_len(self) -> u32 {
+        self.compressed_len & BRICK_LEN_MASK
+    }
+
+    pub fn is_void(self) -> bool {
+        self.kind_bits() == BRICK_KIND_VOID
+    }
+
     pub fn is_constant(self) -> bool {
-        self.compressed_len == 0
+        self.kind_bits() == BRICK_KIND_NORMAL && self.payload_len() == 0
+    }
+
+    pub fn is_masked_boundary(self) -> bool {
+        self.kind_bits() == BRICK_KIND_BOUNDARY
+    }
+
+    pub fn needs_atlas_slot(self) -> bool {
+        !self.is_void() && !self.is_constant() && self.payload_len() > 0
     }
 
     pub fn to_bytes(self) -> [u8; BRICK_RECORD_BYTES] {
@@ -313,7 +365,7 @@ impl IndexReader {
                 .as_chunks::<BRICK_RECORD_BYTES>()
                 .0
                 .iter()
-                .filter(|raw| !BrickRecord::from_bytes(raw.as_slice()).is_constant())
+                .filter(|raw| BrickRecord::from_bytes(raw.as_slice()).needs_atlas_slot())
                 .count()
         } else {
             let total_bytes = (section.brick_count as usize) * BRICK_RECORD_BYTES;
@@ -323,7 +375,7 @@ impl IndexReader {
             buf.as_chunks::<BRICK_RECORD_BYTES>()
                 .0
                 .iter()
-                .filter(|raw| !BrickRecord::from_bytes(raw.as_slice()).is_constant())
+                .filter(|raw| BrickRecord::from_bytes(raw.as_slice()).needs_atlas_slot())
                 .count()
         };
         self.block_cache

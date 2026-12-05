@@ -1,7 +1,7 @@
 use crate::app::SidebarTab;
 use crate::icons::{Icon, icon_button};
 use crate::import_state::ImportWizardState;
-use crate::start_ui::OpenPreviewState;
+use crate::start_ui::OpenDatasetState;
 use crate::theme::{UiPalette, semibold_text};
 use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
 use m4d_viewer::{ParkedSession, ViewerSession};
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub(crate) enum TabContent {
     Start {
-        open_preview: Option<OpenPreviewState>,
+        open_dataset: Option<OpenDatasetState>,
         import_wizard: Box<ImportWizardState>,
         settings_open: bool,
     },
@@ -36,7 +36,7 @@ impl TabEntry {
         Self {
             id,
             content: TabContent::Start {
-                open_preview: None,
+                open_dataset: None,
                 import_wizard: Box::new(ImportWizardState::default()),
                 settings_open: false,
             },

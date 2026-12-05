@@ -24,30 +24,25 @@ impl FocusEstimateCache {
         timepoint: u32,
         visible_channels: &[u32],
         bounds: ClipBounds,
-        atlas_slot_capacity: usize,
+        usable_slots: usize,
     ) -> FocusRoiEstimate {
         let bq = quantize_focus_bounds(Some(bounds));
         if let (Some((t, ch, prev_b, cap)), Some(val)) = (&self.key, self.value)
             && *t == timepoint
             && ch.as_slice() == visible_channels
             && *prev_b == bq
-            && *cap == atlas_slot_capacity
+            && *cap == usable_slots
         {
             return val;
         }
-        let est = estimate_focus_roi(
+        let est = estimate_focus_roi_with_budget(
             reader,
             timepoint,
             visible_channels,
             bounds,
-            atlas_slot_capacity,
+            usable_slots,
         );
-        self.key = Some((
-            timepoint,
-            visible_channels.to_vec(),
-            bq,
-            atlas_slot_capacity,
-        ));
+        self.key = Some((timepoint, visible_channels.to_vec(), bq, usable_slots));
         self.value = Some(est);
         est
     }
@@ -119,6 +114,17 @@ pub fn estimate_focus_roi(
     bounds: ClipBounds,
     atlas_slot_capacity: usize,
 ) -> FocusRoiEstimate {
+    let usable_slots = ((atlas_slot_capacity * 9) / 10).max(1);
+    estimate_focus_roi_with_budget(reader, timepoint, visible_channels, bounds, usable_slots)
+}
+
+pub(crate) fn estimate_focus_roi_with_budget(
+    reader: &PackageReader,
+    timepoint: u32,
+    visible_channels: &[u32],
+    bounds: ClipBounds,
+    usable_slots: usize,
+) -> FocusRoiEstimate {
     let manifest = reader.manifest();
     let payload_bytes = manifest.intensity_type.payload_bytes() as u64;
     if visible_channels.is_empty() || manifest.levels.is_empty() {
@@ -129,7 +135,7 @@ pub fn estimate_focus_roi(
             fits_l0: true,
         };
     }
-    let usable_slots = ((atlas_slot_capacity * 9) / 10).max(1);
+    let usable_slots = usable_slots.max(1);
     let mut l0_count = 0usize;
     let mut chosen_lod = manifest.levels.len().saturating_sub(1) as u32;
     let mut chosen_count = 0usize;

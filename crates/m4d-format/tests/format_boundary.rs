@@ -3,9 +3,10 @@ use m4d_format::os::{
     write_file_atomic,
 };
 use m4d_format::{
-    BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickData, BrickKey, ChannelInfo,
-    FORMAT_VERSION, FormatError, IntensityType, Manifest, PackageReader, PackageWriter,
-    PhysicalUnit, auto_contrast_window, compute_anisotropy_aware_levels,
+    BRICK_CORE_DIM, BRICK_HALO, BRICK_MASK_WORDS, BRICK_PAYLOAD_VOXELS, BrickData, BrickKey,
+    ChannelInfo, EncodedBrickKind, EncodedBrickPayload, FORMAT_VERSION, FormatError, IntensityType,
+    Manifest, PackageReader, PackageWriter, PhysicalUnit, auto_contrast_window,
+    compute_anisotropy_aware_levels, encode_masked_brick_u8, encode_masked_brick_u16,
 };
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -127,9 +128,21 @@ fn v1_u16_u8_multishard_constant_omission_and_crc_corruption_rejection() {
     assert!(!rec2.is_constant());
     assert_eq!(rec2.shard_id, 1);
 
-    assert_eq!(reader.read_brick(k0).unwrap(), BrickData::U16(varied0));
+    assert_eq!(
+        reader.read_brick(k0).unwrap(),
+        BrickData::U16 {
+            voxels: varied0,
+            valid_mask: None,
+        }
+    );
     assert_eq!(reader.read_brick(k1).unwrap(), BrickData::Constant(42));
-    assert_eq!(reader.read_brick(k2).unwrap(), BrickData::U16(varied1));
+    assert_eq!(
+        reader.read_brick(k2).unwrap(),
+        BrickData::U16 {
+            voxels: varied1,
+            valid_mask: None,
+        }
+    );
     assert_eq!(
         auto_contrast_window(&reader.histograms()[0], 0.01),
         [10.0, 500.0]
@@ -170,7 +183,13 @@ fn v1_u16_u8_multishard_constant_omission_and_crc_corruption_rejection() {
     u8_hist[120] = 64 * 64 * 64;
     u8_writer.finish(&[u8_hist], true).unwrap();
     let u8_reader = PackageReader::open(&u8_dest).unwrap();
-    assert_eq!(u8_reader.read_brick(k0).unwrap(), BrickData::U8(u8_brick));
+    assert_eq!(
+        u8_reader.read_brick(k0).unwrap(),
+        BrickData::U8 {
+            voxels: u8_brick,
+            valid_mask: None,
+        }
+    );
 }
 
 #[test]
@@ -230,7 +249,13 @@ fn v1_binary_container_golden_matches_schema_and_deterministic_bytes() {
 
     let reader = PackageReader::open(&gdir).unwrap();
     assert_eq!(reader.manifest().package_identifier, fixed_id);
-    assert_eq!(reader.read_brick(key).unwrap(), BrickData::U8(brick));
+    assert_eq!(
+        reader.read_brick(key).unwrap(),
+        BrickData::U8 {
+            voxels: brick,
+            valid_mask: None,
+        }
+    );
 }
 
 #[test]
@@ -351,4 +376,155 @@ fn telemetry_monitor_samples_on_demand_and_brick_range_count_matches_index() {
         reader.count_non_constant_bricks_in_range(0, 0, &[0], [0, 0, 0], [1, 2, 1]),
         2
     );
+}
+
+#[test]
+fn v1_void_and_boundary_masked_brick_roundtrip_and_dual_crc() {
+    let dir = tempdir().unwrap();
+
+    for itype in [IntensityType::U8, IntensityType::U16] {
+        let dest = dir.path().join(format!("masked_{itype:?}.m4d"));
+        let manifest = make_manifest([128, 64, 64], 1, itype, Uuid::new_v4());
+        let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+
+        let k_void = BrickKey {
+            t: 0,
+            c: 0,
+            lod: 0,
+            bx: 0,
+            by: 0,
+            bz: 0,
+        };
+        let k_bnd = BrickKey {
+            t: 0,
+            c: 0,
+            lod: 0,
+            bx: 1,
+            by: 0,
+            bz: 0,
+        };
+
+        let void_payload = EncodedBrickPayload {
+            kind: EncodedBrickKind::Void,
+            bytes: None,
+            min_val: 0,
+            max_val: 0,
+        };
+        writer.write_encoded_brick(k_void, &void_payload).unwrap();
+
+        let mut mask = Box::new([0u32; BRICK_MASK_WORDS]);
+        for z in 10..20usize {
+            for y in 10..20usize {
+                for x in 10..20usize {
+                    let bit = (z * 64 + y) * 64 + x;
+                    mask[bit >> 5] |= 1u32 << (bit & 31);
+                }
+            }
+        }
+
+        let (expected_min, expected_max, encoded_bnd) = match itype {
+            IntensityType::U8 => {
+                let mut vox = vec![0u8; BRICK_PAYLOAD_VOXELS];
+                for z in 9..=20usize {
+                    for y in 9..=20usize {
+                        for x in 9..=20usize {
+                            let idx = ((z + 1) * 66 + (y + 1)) * 66 + (x + 1);
+                            vox[idx] = if (10..20).contains(&x)
+                                && (10..20).contains(&y)
+                                && (10..20).contains(&z)
+                            {
+                                100 + ((x + y + z) % 50) as u8
+                            } else {
+                                100
+                            };
+                        }
+                    }
+                }
+                vox[0] = 250;
+                let enc = encode_masked_brick_u8(&vox, &mask, 3).unwrap();
+                (100u16, 149u16, enc)
+            }
+            IntensityType::U16 => {
+                let mut vox = vec![0u16; BRICK_PAYLOAD_VOXELS];
+                for z in 9..=20usize {
+                    for y in 9..=20usize {
+                        for x in 9..=20usize {
+                            let idx = ((z + 1) * 66 + (y + 1)) * 66 + (x + 1);
+                            vox[idx] = if (10..20).contains(&x)
+                                && (10..20).contains(&y)
+                                && (10..20).contains(&z)
+                            {
+                                5000 + ((x * 7 + y * 13 + z) % 1000) as u16
+                            } else {
+                                5000
+                            };
+                        }
+                    }
+                }
+                vox[0] = 60000;
+                let enc = encode_masked_brick_u16(&vox, &mask, 3).unwrap();
+                (5000u16, 5999u16, enc)
+            }
+        };
+
+        writer.write_encoded_brick(k_bnd, &encoded_bnd).unwrap();
+        let mut hist = vec![0u64; itype.histogram_bins()];
+        hist[100] = 1000;
+        writer.finish(&[hist], false).unwrap();
+
+        let reader = PackageReader::open(&dest).unwrap();
+        let rec_v = reader.lookup_brick(k_void).unwrap();
+        assert!(rec_v.is_void());
+        assert!(!rec_v.is_constant());
+        assert!(!rec_v.needs_atlas_slot());
+        assert_eq!(rec_v.payload_len(), 0);
+        assert_eq!(reader.read_brick(k_void).unwrap(), BrickData::Void);
+        assert!(reader.read_brick_raw_bytes(k_void).unwrap().is_none());
+
+        let rec_b = reader.lookup_brick(k_bnd).unwrap();
+        assert!(rec_b.is_masked_boundary());
+        assert!(!rec_b.is_void());
+        assert!(!rec_b.is_constant());
+        assert!(rec_b.needs_atlas_slot());
+        assert!(rec_b.payload_len() > 0);
+        assert_eq!(rec_b.min_val, expected_min);
+        assert!(rec_b.max_val <= expected_max);
+        assert!(
+            rec_b.max_val
+                < if itype == IntensityType::U8 {
+                    250
+                } else {
+                    60000
+                }
+        );
+        assert_eq!(
+            reader.count_non_constant_bricks_in_range(0, 0, &[0], [0, 0, 0], [2, 1, 1]),
+            1
+        );
+
+        let decoded = reader.read_brick(k_bnd).unwrap();
+        assert!(!decoded.is_core_voxel_valid(0, 0, 0));
+        assert!(decoded.is_core_voxel_valid(15, 15, 15));
+        match decoded {
+            BrickData::U8 { valid_mask, .. } | BrickData::U16 { valid_mask, .. } => {
+                assert_eq!(valid_mask.as_deref(), Some(mask.as_slice()));
+            }
+            other => panic!("expected boundary brick, got {other:?}"),
+        }
+
+        let raw = reader.read_brick_raw_bytes(k_bnd).unwrap().unwrap();
+        assert_eq!(raw.valid_mask.as_deref(), Some(mask.as_slice()));
+
+        let shard_path = dest.join("shards").join("s000000.bin");
+        let orig = std::fs::read(&shard_path).unwrap();
+        let mut bad_end = orig.clone();
+        let last = bad_end.len() - 1;
+        bad_end[last] ^= 0x80;
+        std::fs::write(&shard_path, bad_end).unwrap();
+        assert!(matches!(
+            reader.read_brick(k_bnd).unwrap_err(),
+            FormatError::ChecksumMismatch(_)
+        ));
+        std::fs::write(&shard_path, orig).unwrap();
+    }
 }

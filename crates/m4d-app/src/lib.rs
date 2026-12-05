@@ -5,6 +5,7 @@ mod app_shell;
 mod channel_ui;
 mod config;
 mod dialogs;
+mod drop_zone;
 mod focus_3d;
 mod focus_ui;
 mod icons;

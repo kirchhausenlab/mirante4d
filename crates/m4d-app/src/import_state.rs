@@ -1,9 +1,9 @@
 use crossbeam_channel::{Receiver, unbounded};
 use m4d_format::{IntensityType, PhysicalUnit};
 use m4d_packaging::{
-    BackgroundReplacementConfig, ChannelSourceConfig, ChannelSourceKind, PackagingConfig,
-    PackagingOutput, PackagingPhase, PackagingProgress, PackagingWarning, ResolvedSeed,
-    SourceInspection, inspect_source, run_packaging,
+    BackgroundMaskConfig, ChannelSourceConfig, ChannelSourceKind, DetectedPaddingCandidate,
+    PackagingConfig, PackagingOutput, PackagingPhase, PackagingProgress, PackagingWarning,
+    ResolvedSeed, SourceDataset, SourceInspection, detect_border_padding, run_packaging,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ pub struct PreflightChannelRow {
     pub label: String,
     pub kind: ChannelSourceKind,
     pub repeat_across_time: bool,
+    pub detected_padding: Vec<(DetectedPaddingCandidate, bool)>,
     pub bg_values_text: String,
     pub bg_seeds_text: String,
     pub resolved_seeds: Vec<ResolvedSeed>,
@@ -34,6 +35,7 @@ impl Default for PreflightChannelRow {
             label: String::new(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
+            detected_padding: Vec::new(),
             bg_values_text: String::new(),
             bg_seeds_text: String::new(),
             resolved_seeds: Vec::new(),
@@ -106,8 +108,8 @@ impl ImportWizardState {
         self.error = None;
         self.finished_path = None;
         self.pending_warnings = None;
-        match inspect_source(&path) {
-            Ok(insp) => {
+        match SourceDataset::open(&path) {
+            Ok((ds, insp)) => {
                 if self.dataset_name.trim().is_empty() {
                     let stem = path
                         .file_stem()
@@ -140,9 +142,20 @@ impl ImportWizardState {
                         .map(|c| c.label.clone())
                         .unwrap_or_else(|| format!("Channel {}", index + 1));
                 }
+                let detected_padding = if row.kind == ChannelSourceKind::Intensity {
+                    let ch_indices: Vec<u32> = (0..insp.channels.len() as u32).collect();
+                    detect_border_padding(&ds, &ch_indices)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| (c, true))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 row.source_path = Some(path);
                 row.inspection = Some(insp);
                 row.inspect_error = None;
+                row.detected_padding = detected_padding;
                 row.resolved_seeds.clear();
                 row.seed_error = None;
             }
@@ -150,7 +163,57 @@ impl ImportWizardState {
                 let row = &mut self.channels[index];
                 row.source_path = Some(path);
                 row.inspection = None;
+                row.detected_padding.clear();
+                row.resolved_seeds.clear();
+                row.seed_error = None;
                 row.inspect_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn clear_channel_source(&mut self, index: usize) {
+        let Some(row) = self.channels.get_mut(index) else {
+            return;
+        };
+        row.source_path = None;
+        row.inspection = None;
+        row.inspect_error = None;
+        row.detected_padding.clear();
+        row.resolved_seeds.clear();
+        row.seed_error = None;
+        row.bg_values_text.clear();
+        row.bg_seeds_text.clear();
+        row.bg_dilation = 0;
+        row.bg_share = false;
+        row.repeat_across_time = false;
+    }
+
+    pub fn set_channel_kind(&mut self, index: usize, kind: ChannelSourceKind) {
+        let Some(row) = self.channels.get_mut(index) else {
+            return;
+        };
+        if row.kind == kind {
+            return;
+        }
+        row.kind = kind;
+        match kind {
+            ChannelSourceKind::Intensity => {
+                if row.detected_padding.is_empty()
+                    && let Some(ref insp) = row.inspection
+                    && let Some(ref p) = row.source_path
+                    && let Ok((ds, _)) = SourceDataset::open(p)
+                {
+                    let ch_indices: Vec<u32> = (0..insp.channels.len() as u32).collect();
+                    row.detected_padding = detect_border_padding(&ds, &ch_indices)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| (c, true))
+                        .collect();
+                }
+            }
+            ChannelSourceKind::Segmentation => {
+                row.detected_padding.clear();
+                row.bg_share = false;
             }
         }
     }
@@ -214,21 +277,38 @@ impl ImportWizardState {
             self.error = Some("Destination path is required".to_string());
             return;
         };
+        let shared_owner = self.channels.iter().position(|c| {
+            c.kind == ChannelSourceKind::Intensity && c.bg_share && c.source_path.is_some()
+        });
         let mut ch_cfgs = Vec::new();
-        for row in &self.channels {
+        for (idx, row) in self.channels.iter().enumerate() {
             let Some(ref path) = row.source_path else {
                 continue;
             };
-            let values = parse_f64_list(&row.bg_values_text);
-            let seeds = parse_seed_list(&row.bg_seeds_text);
-            let bg = BackgroundReplacementConfig {
-                enabled: !values.is_empty() || !seeds.is_empty(),
-                values,
-                seeds,
-                threshold: 0.0,
-                replacement_value: 0,
-                dilation_radius: row.bg_dilation,
-                share_with_other_channels: row.bg_share,
+            let bg = if row.kind == ChannelSourceKind::Intensity
+                && shared_owner.is_none_or(|owner| owner == idx)
+            {
+                let mut values: Vec<f64> = row
+                    .detected_padding
+                    .iter()
+                    .filter(|(c, checked)| *checked && !c.is_nonfinite)
+                    .map(|(c, _)| c.value)
+                    .collect();
+                values.extend(parse_f64_list(&row.bg_values_text));
+                let remove_nonfinite = row
+                    .detected_padding
+                    .iter()
+                    .any(|(c, checked)| *checked && c.is_nonfinite);
+                let seeds = parse_seed_list(&row.bg_seeds_text);
+                BackgroundMaskConfig {
+                    values,
+                    seeds,
+                    remove_nonfinite,
+                    dilation_radius: row.bg_dilation,
+                    share_with_other_channels: row.bg_share,
+                }
+            } else {
+                BackgroundMaskConfig::default()
             };
             ch_cfgs.push(ChannelSourceConfig {
                 source_path: path.clone(),

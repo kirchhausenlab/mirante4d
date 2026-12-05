@@ -520,6 +520,10 @@ impl VolumeRenderer {
                 resource: wgpu::BindingResource::TextureView(self.atlas.page_view(i)),
             });
         }
+        entries.push(wgpu::BindGroupEntry {
+            binding: 5 + MAX_SCALAR_PAGES as u32,
+            resource: self.atlas.mask_pool_buffer().as_entire_binding(),
+        });
         cache.atlas_bg = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("atlas-bg"),
             layout: &self.pipelines.atlas_bgl,

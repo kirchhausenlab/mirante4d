@@ -178,13 +178,13 @@ fn write_u4(v: vec4<u32>, i: u32, val: u32) -> vec4<u32> {
 
 fn iso_helpers_wgsl() -> &'static str {
     r#"
-fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_count: u32, mask: u32, trilinear: u32, max_val_inv: f32) -> f32 {
+fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_count: u32, mask: u32, trilinear: u32, max_val_inv: f32) -> vec2<f32> {
     let v_rel = u.eye_level_voxel_frac.xyz + p_rel * u.inv_level_spacing.xyz;
     let vf = vec3<i32>(floor(v_rel));
     let vi = u.eye_level_voxel_int.xyz + vf;
     if vi.x < 0 || vi.y < 0 || vi.z < 0 ||
        u32(vi.x) >= u.level_dims.x || u32(vi.y) >= u.level_dims.y || u32(vi.z) >= u.level_dims.z {
-        return 0.0;
+        return vec2<f32>(0.0, 0.0);
     }
     let vu = vec3<u32>(vi);
     let frac = v_rel - vec3<f32>(vf);
@@ -192,17 +192,26 @@ fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_c
         let de = lookup_scalar_direct(vu.x / 64u, vu.y / 64u, vu.z / 64u, ch_idx);
         let fl = de.flags_page_slot >> 30u;
         if fl == 2u {
-            return f32(de.min_max & 0xFFFFu) * max_val_inv;
+            if (de.flags_page_slot & 1u) != 0u {
+                return vec2<f32>(0.0, 0.0);
+            }
+            return vec2<f32>(f32(de.min_max & 0xFFFFu) * max_val_inv, 1.0);
         }
-        if fl == 1u {
+        if fl == 1u || fl == 3u {
+            let page = (de.flags_page_slot >> 24u) & 7u;
+            let slot = de.flags_page_slot & 0x00FFFFFFu;
+            if fl == 3u {
+                let mb = mask_base_for_slot(page, slot, u.page_slots.xyz);
+                if mb != 0u && !is_mask_valid(mb, vu.x % 64u, vu.y % 64u, vu.z % 64u) {
+                    return vec2<f32>(0.0, 0.0);
+                }
+            }
             let local_v = vec3<f32>(
                 f32(vu.x % 64u) + frac.x,
                 f32(vu.y % 64u) + frac.y,
                 f32(vu.z % 64u) + frac.z
             );
-            let page = (de.flags_page_slot >> 24u) & 7u;
-            let slot = de.flags_page_slot & 0x00FFFFFFu;
-            return sample_brick(page, slot, local_v, u.page_slots.xyz, u.page_texels.xyz, trilinear);
+            return vec2<f32>(sample_brick(page, slot, local_v, u.page_slots.xyz, u.page_texels.xyz, trilinear), 1.0);
         }
     }
     for (var lod: u32 = target_lod; lod < level_count; lod = lod + 1u) {
@@ -212,8 +221,19 @@ fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_c
         if entry.flags == 0u {
             continue;
         }
+        if entry.flags == 4u {
+            return vec2<f32>(0.0, 0.0);
+        }
         if entry.flags == 2u {
-            return f32(entry.min_max & 0xFFFFu) * max_val_inv;
+            return vec2<f32>(f32(entry.min_max & 0xFFFFu) * max_val_inv, 1.0);
+        }
+        let page = entry.page_slot >> 24u;
+        let slot = entry.page_slot & 0x00FFFFFFu;
+        if entry.flags == 3u {
+            let mb = mask_base_for_slot(page, slot, u.page_slots.xyz);
+            if mb != 0u && !is_mask_valid(mb, fvi.x % 64u, fvi.y % 64u, fvi.z % 64u) {
+                return vec2<f32>(0.0, 0.0);
+            }
         }
         let rem = vec3<f32>(vu % r);
         let ffrac = (rem + frac) / vec3<f32>(r);
@@ -222,11 +242,9 @@ fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_c
             f32(fvi.y % 64u) + ffrac.y,
             f32(fvi.z % 64u) + ffrac.z
         );
-        let page = entry.page_slot >> 24u;
-        let slot = entry.page_slot & 0x00FFFFFFu;
-        return sample_brick(page, slot, local_v, u.page_slots.xyz, u.page_texels.xyz, trilinear);
+        return vec2<f32>(sample_brick(page, slot, local_v, u.page_slots.xyz, u.page_texels.xyz, trilinear), 1.0);
     }
-    return 0.0;
+    return vec2<f32>(0.0, 0.0);
 }
 
 fn iso_side(val: f32, ch: ChannelGpu) -> i32 {

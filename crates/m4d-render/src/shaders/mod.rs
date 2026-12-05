@@ -240,6 +240,18 @@ struct ChannelGpu {{
 @group(0) @binding(10) var atlas_page_5: {tex_type};
 @group(0) @binding(11) var atlas_page_6: {tex_type};
 @group(0) @binding(12) var atlas_page_7: {tex_type};
+@group(0) @binding(13) var<storage, read> mask_pool: array<u32>;
+
+fn mask_base_for_slot(page: u32, slot: u32, page_slots: vec3<u32>) -> u32 {{
+    let slots_per_page = page_slots.x * page_slots.y * page_slots.z;
+    return mask_pool[page * slots_per_page + slot];
+}}
+
+fn is_mask_valid(mask_base: u32, lx: u32, ly: u32, lz: u32) -> bool {{
+    let idx = (min(lz, 63u) << 12u) | (min(ly, 63u) << 6u) | min(lx, 63u);
+    let word = mask_pool[mask_base + (idx >> 5u)];
+    return (word & (1u << (idx & 31u))) != 0u;
+}}
 
 fn rotl32(v: u32, r: u32) -> u32 {{
     return (v << r) | (v >> (32u - r));

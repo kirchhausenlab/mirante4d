@@ -69,6 +69,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
     var accum = vec3<f32>(0.0);
     var any_hit = false;
+    var any_void = false;
 
     for (var c: u32 = 0u; c < channel_count; c = c + 1u) {{
         let ch = channels[c];
@@ -78,6 +79,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         var entry: PageTableEntry;
         entry.flags = 0u;
         var sample_local_v = vec3<f32>(0.0);
+        var sample_lv_u = vec3<u32>(0u);
         for (var lod: u32 = target_lod; lod < level_count; lod = lod + 1u) {{
             let sc = u.level_scales[lod].xyz;
             let lv_u = v_u / sc;
@@ -90,6 +92,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
                     f32(lv_u.y % 64u) + lv_frac.y,
                     f32(lv_u.z % 64u) + lv_frac.z
                 );
+                sample_lv_u = lv_u;
                 entry = e;
                 break;
             }}
@@ -97,20 +100,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         if entry.flags == 0u {{
             continue;
         }}
-        any_hit = true;
+        if entry.flags == 4u {{
+            any_void = true;
+            continue;
+        }}
         var raw_norm = 0.0;
         if entry.flags == 2u {{
             raw_norm = f32(entry.min_max & 0xFFFFu) * max_val_inv;
         }} else {{
             let page = entry.page_slot >> 24u;
             let slot = entry.page_slot & 0x00FFFFFFu;
+            if entry.flags == 3u {{
+                let mb = mask_base_for_slot(page, slot, u.page_slots.xyz);
+                if mb != 0u && !is_mask_valid(mb, sample_lv_u.x % 64u, sample_lv_u.y % 64u, sample_lv_u.z % 64u) {{
+                    any_void = true;
+                    continue;
+                }}
+            }}
             raw_norm = sample_brick(page, slot, sample_local_v, u.page_slots.xyz, u.page_texels.xyz, trilinear);
         }}
+        any_hit = true;
         let mapped = map_intensity(raw_norm, ch);
         accum = accum + shade_channel(mapped, ch) * ch.opacity;
     }}
 
-    var out_linear = select(u.bg_linear.rgb * 0.6, clamp(accum, vec3<f32>(0.0), vec3<f32>(1.0)), any_hit);
+    let miss_bg = select(u.bg_linear.rgb * 0.6, u.bg_linear.rgb, any_void);
+    var out_linear = select(miss_bg, clamp(accum, vec3<f32>(0.0), vec3<f32>(1.0)), any_hit);
     if label_u.params.x != 0u {{
         let label_lod = label_u.params.w;
         let lsc = u.level_scales[label_lod].xyz;

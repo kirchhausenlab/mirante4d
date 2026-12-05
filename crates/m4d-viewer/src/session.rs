@@ -24,7 +24,7 @@ pub struct FrameReport {
     pub volume_lod: u32,
     pub resident_volume_lod: Option<u32>,
     pub slice_lods: [u32; 3],
-    pub seg_label_lods: Option<(u32, u32)>,
+    pub seg_label_lods: Option<(Option<u32>, Option<u32>)>,
     pub active_brick_count: usize,
     pub ready_brick_count: usize,
     pub needs_repaint: bool,
@@ -43,6 +43,8 @@ pub struct ViewerSession {
     pub(crate) auto_contrast_stage: Vec<usize>,
     pub(crate) last_published_volume_lod: u32,
     pub(crate) last_target_volume_lod: Option<u32>,
+    pub(crate) last_slice_viewports: [[u32; 2]; 3],
+    pub(crate) last_slice_non_const_slots: usize,
     pub(crate) plan_cache: PlanBrickCache,
     pub(crate) focus_estimate_cache: FocusEstimateCache,
     pub(crate) annotations: AnnotationBridge,
@@ -70,6 +72,8 @@ impl ViewerSession {
             auto_contrast_stage,
             last_published_volume_lod: 0,
             last_target_volume_lod: None,
+            last_slice_viewports: [[0, 0]; 3],
+            last_slice_non_const_slots: 0,
             plan_cache: PlanBrickCache::default(),
             focus_estimate_cache: FocusEstimateCache::default(),
             annotations,
@@ -239,26 +243,30 @@ impl ViewerSession {
     }
 
     pub fn dispatch(&mut self, cmd: ViewerCommand) {
-        let demand_changing = matches!(
+        let layout_cmd = matches!(
             cmd,
             ViewerCommand::SetLayout(_)
                 | ViewerCommand::ToggleMaximizePanel(_)
                 | ViewerCommand::PairPanelWith3D(_)
                 | ViewerCommand::FlipFourPanel
-                | ViewerCommand::SetChannelVisible { .. }
-                | ViewerCommand::SetShowSlicePlanes3D(_)
-                | ViewerCommand::SetFocusRoiActive(_)
-                | ViewerCommand::ClearFocusRoi
-        ) || (self.state.focus_roi.active
-            && (matches!(
+        );
+        let demand_changing = layout_cmd
+            || matches!(
                 cmd,
-                ViewerCommand::SetFocusRoiBounds(_)
-                    | ViewerCommand::PlaceFocusRoiAt { .. }
-                    | ViewerCommand::CopyClipToFocusRoi
-            ) || (matches!(
-                cmd,
-                ViewerCommand::CommitFocusRoiBounds | ViewerCommand::SetFocusRoiEditing(false)
-            ) && self.state.focus_roi.draft_bounds.is_some())));
+                ViewerCommand::SetChannelVisible { .. }
+                    | ViewerCommand::SetFocusRoiActive(_)
+                    | ViewerCommand::ClearFocusRoi
+            )
+            || (self.state.focus_roi.active
+                && (matches!(
+                    cmd,
+                    ViewerCommand::SetFocusRoiBounds(_)
+                        | ViewerCommand::PlaceFocusRoiAt { .. }
+                        | ViewerCommand::CopyClipToFocusRoi
+                ) || (matches!(
+                    cmd,
+                    ViewerCommand::CommitFocusRoiBounds | ViewerCommand::SetFocusRoiEditing(false)
+                ) && self.state.focus_roi.draft_bounds.is_some())));
         if let ViewerCommand::SetChannelWindow { ch, .. } = cmd
             && let Some(slot) = self.auto_contrast_stage.get_mut(ch)
         {
@@ -278,6 +286,10 @@ impl ViewerSession {
             _ => {}
         }
         let effects = apply_command(&mut self.state, self.reader.manifest(), cmd);
+        if layout_cmd {
+            self.last_slice_viewports = [[0, 0]; 3];
+            self.last_slice_non_const_slots = 0;
+        }
         if self.state.channels.iter().all(|c| !c.visible) && self.playback.is_playing() {
             self.playback.pause();
         }
@@ -343,7 +355,16 @@ impl ViewerSession {
             let mut section_planes = Vec::new();
             if self.state.show_slice_planes_3d && !self.state.layout.is_single() {
                 for sk in [PanelKind::Xy, PanelKind::Xz, PanelKind::Yz] {
-                    section_planes.push(self.state.slices.to_slice_plane(sk, viewport));
+                    if !self.state.layout.shows(sk) {
+                        continue;
+                    }
+                    let svp = self.last_slice_viewports[sk.index()];
+                    let vp = if svp[0] > 0 && svp[1] > 0 {
+                        svp
+                    } else {
+                        viewport
+                    };
+                    section_planes.push(self.state.slices.to_slice_plane(sk, vp));
                 }
             }
             let effective_clip = self.state.effective_3d_clip();
@@ -435,6 +456,23 @@ impl ViewerSession {
         now: Instant,
         upload_budget: Duration,
     ) -> FrameReport {
+        self.last_slice_viewports = [
+            if self.state.layout.shows(PanelKind::Xy) {
+                viewports.xy
+            } else {
+                [0, 0]
+            },
+            if self.state.layout.shows(PanelKind::Xz) {
+                viewports.xz
+            } else {
+                [0, 0]
+            },
+            if self.state.layout.shows(PanelKind::Yz) {
+                viewports.yz
+            } else {
+                [0, 0]
+            },
+        ];
         let is_playing = self.playback.is_playing();
         let quality_pref = self.playback.preference() == PlaybackPreference::Quality;
         let atlas_capacity = renderer.atlas().layout().capacity();
@@ -457,6 +495,7 @@ impl ViewerSession {
             },
             &mut self.plan_cache,
         );
+        self.last_slice_non_const_slots = current_plan.slice_non_const_slots;
         if current_plan.show_3d {
             self.last_target_volume_lod = Some(current_plan.volume_lod);
         }
@@ -543,15 +582,19 @@ impl ViewerSession {
         let desired_seg_2d = pub_report
             .published_slice_lods
             .iter()
-            .copied()
-            .min()
-            .unwrap_or(0);
+            .enumerate()
+            .filter(|&(i, _)| current_plan.slice_visible[i])
+            .map(|(_, &lod)| lod)
+            .min();
+        let desired_seg_3d = current_plan
+            .show_3d
+            .then_some(pub_report.published_volume_lod);
         if self.annotations.sync_labels_to_gpu(
             gpu,
             renderer,
             displayed_t,
             desired_seg_2d,
-            pub_report.published_volume_lod,
+            desired_seg_3d,
         ) {
             self.state.mark_all_dirty();
         }
@@ -585,38 +628,38 @@ impl ViewerSession {
                 pub_report.published_slice_lods[2],
             ),
         ];
+        let show_sections_3d = self.state.show_slice_planes_3d
+            && self.state.layout.shows(PanelKind::Volume3D)
+            && !self.state.layout.is_single();
         let mut slice_planes_for_3d = Vec::new();
         for (kind, vp, lod) in slice_specs {
             let idx = kind.index();
-            let visible_2d = self.state.layout.shows(kind);
-            let needed_for_3d = self.state.show_slice_planes_3d
-                && self.state.layout.shows(PanelKind::Volume3D)
-                && !self.state.layout.is_single();
-            if (visible_2d || needed_for_3d) && vp[0] > 0 && vp[1] > 0 {
-                let plane = self.state.slices.to_slice_plane(kind, vp);
-                if self.state.dirty_panels[idx] {
-                    renderer.render_slice(
-                        gpu,
-                        &m4d_render::SliceRenderArgs {
-                            manifest: self.reader.manifest(),
-                            plane: &plane,
-                            lod,
-                            channel_count: ch_count,
-                            filtering: self.state.slice_filtering,
-                            bg_srgb: [0.04, 0.045, 0.055],
-                        },
-                        targets[idx],
-                    );
-                    self.state.dirty_panels[idx] = false;
-                    rendered_panels[idx] = true;
-                }
-                if needed_for_3d {
-                    slice_planes_for_3d.push(SlicePlane3d {
-                        plane,
-                        texture_view: targets[idx].color_view(),
-                        texture_id: targets[idx].unique_id(),
-                    });
-                }
+            if !self.state.layout.shows(kind) || vp[0] == 0 || vp[1] == 0 {
+                continue;
+            }
+            let plane = self.state.slices.to_slice_plane(kind, vp);
+            if self.state.dirty_panels[idx] {
+                renderer.render_slice(
+                    gpu,
+                    &m4d_render::SliceRenderArgs {
+                        manifest: self.reader.manifest(),
+                        plane: &plane,
+                        lod,
+                        channel_count: ch_count,
+                        filtering: self.state.slice_filtering,
+                        bg_srgb: [0.04, 0.045, 0.055],
+                    },
+                    targets[idx],
+                );
+                self.state.dirty_panels[idx] = false;
+                rendered_panels[idx] = true;
+            }
+            if show_sections_3d {
+                slice_planes_for_3d.push(SlicePlane3d {
+                    plane,
+                    texture_view: targets[idx].color_view(),
+                    texture_id: targets[idx].unique_id(),
+                });
             }
         }
 
@@ -636,10 +679,10 @@ impl ViewerSession {
                 self.state.dirty_panels[vol_idx] = true;
             }
         }
-        if self.state.layout.shows(PanelKind::Volume3D)
+        let show_3d = self.state.layout.shows(PanelKind::Volume3D)
             && viewports.vol3d[0] > 0
-            && viewports.vol3d[1] > 0
-        {
+            && viewports.vol3d[1] > 0;
+        if show_3d {
             let target_size = targets[vol_idx].size();
             let view = self.state.camera.to_camera_view(target_size);
             let hover_aid = self.build_hover_aid(displayed_t);
@@ -685,14 +728,22 @@ impl ViewerSession {
 
         self.last_published_volume_lod = pub_report.published_volume_lod;
 
+        let any_visible_dirty = [
+            PanelKind::Xy,
+            PanelKind::Xz,
+            PanelKind::Yz,
+            PanelKind::Volume3D,
+        ]
+        .iter()
+        .any(|&k| self.state.layout.shows(k) && self.state.dirty_panels[k.index()]);
+
         let needs_repaint = self.playback.is_playing()
             || self.residency.has_pending_work()
             || pub_report.stats.missing_active > 0
             || pub_report.tail_warming
-            || self.state.dirty_panels.iter().any(|&d| d)
-            || self.state.hover_dirty_3d
-            || self.annotations.is_fill_running()
-            || has_selected_track;
+            || any_visible_dirty
+            || (show_3d && (self.state.hover_dirty_3d || has_selected_track))
+            || self.annotations.is_fill_running();
 
         FrameReport {
             rendered_panels,

@@ -92,6 +92,8 @@ impl ViewerSession {
             auto_contrast_stage: parked.auto_contrast_stage,
             last_published_volume_lod: 0,
             last_target_volume_lod: None,
+            last_slice_viewports: [[0, 0]; 3],
+            last_slice_non_const_slots: 0,
             plan_cache: PlanBrickCache::default(),
             focus_estimate_cache: FocusEstimateCache::default(),
             annotations,
@@ -109,12 +111,20 @@ impl ViewerSession {
             .enumerate()
             .filter_map(|(i, c)| c.visible.then_some(i as u32))
             .collect();
+        let slice_slots = if self.state.layout.shows(crate::state::PanelKind::Volume3D) {
+            self.last_slice_non_const_slots
+        } else {
+            0
+        };
+        let usable_slots = ((atlas_slot_capacity * 9) / 10)
+            .saturating_sub(slice_slots)
+            .max(1);
         self.focus_estimate_cache.get_or_compute(
             &self.reader,
             self.state.timepoint,
             &visible_channels,
             self.state.focus_roi.display_bounds(),
-            atlas_slot_capacity,
+            usable_slots,
         )
     }
 

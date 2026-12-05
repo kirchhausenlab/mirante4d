@@ -11,7 +11,7 @@ pub(crate) fn all_dvr_body_wgsl(tier: VolumeChTier) -> String {
     let scalar_lookup = scalar_brick_lookup_wgsl("ch");
     let skip_empty = empty_brick_skip_wgsl();
     let lbl_step = label_step_check_wgsl(false);
-    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk);
+    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk, "");
     let brk_decls = tv.decls;
     let brk_reset = tv.reset;
     let read_brk = tv.read;
@@ -57,7 +57,7 @@ pub(crate) fn all_dvr_body_wgsl(tier: VolumeChTier) -> String {
                         continue;
                     }}
 {scalar_lookup}
-                    if entry.flags == 0u {{
+                    if entry.flags == 0u || entry.flags == 4u {{
                         continue;
                     }}
                     let b_max = f32(entry.min_max >> 16u) * max_val_inv;
@@ -67,10 +67,10 @@ pub(crate) fn all_dvr_body_wgsl(tier: VolumeChTier) -> String {
 
                     brick_any_active = true;
                     var packed = 0u;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         let page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
-                        packed = (1u << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
+                        packed = (entry.flags << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
                         {set_org}
                     }} else {{
                         packed = (2u << 30u) | (entry.min_max & 0xFFFFu);

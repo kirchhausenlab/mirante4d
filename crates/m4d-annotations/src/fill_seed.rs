@@ -49,7 +49,7 @@ impl BrickLru {
         x: u32,
         y: u32,
         z: u32,
-    ) -> Result<u16, AnnotationError> {
+    ) -> Result<Option<u16>, AnnotationError> {
         let key = BrickKey {
             t,
             c,
@@ -58,15 +58,22 @@ impl BrickLru {
             by: y / BRICK_CORE_DIM,
             bz: z / BRICK_CORE_DIM,
         };
-        let lx = (x % BRICK_CORE_DIM) as usize + 1;
-        let ly = (y % BRICK_CORE_DIM) as usize + 1;
-        let lz = (z % BRICK_CORE_DIM) as usize + 1;
+        let cx = x % BRICK_CORE_DIM;
+        let cy = y % BRICK_CORE_DIM;
+        let cz = z % BRICK_CORE_DIM;
+        let lx = cx as usize + 1;
+        let ly = cy as usize + 1;
+        let lz = cz as usize + 1;
         let idx = (lz * 66 + ly) * 66 + lx;
         let data = self.get_brick(reader, key)?;
+        if !data.is_core_voxel_valid(cx, cy, cz) {
+            return Ok(None);
+        }
         Ok(match data {
-            BrickData::Constant(v) => *v,
-            BrickData::U8(b) => u16::from(b[idx]),
-            BrickData::U16(b) => b[idx],
+            BrickData::Void => None,
+            BrickData::Constant(v) => Some(*v),
+            BrickData::U8 { voxels, .. } => Some(u16::from(voxels[idx])),
+            BrickData::U16 { voxels, .. } => Some(voxels[idx]),
         })
     }
 
@@ -141,18 +148,18 @@ pub(crate) fn find_iso_seed_forward_dda(
             && cell[0] < nx
             && cell[1] < ny
             && cell[2] < nz
-        {
-            let v = brick_cache.sample_u16(
+            && let Some(v) = brick_cache.sample_u16(
                 reader,
                 query.t,
                 query.source_channel,
                 cell[0] as u32,
                 cell[1] as u32,
                 cell[2] as u32,
-            )?;
-            if v >= query.lo && v <= query.hi {
-                return Ok(Some([cell[0] as u32, cell[1] as u32, cell[2] as u32]));
-            }
+            )?
+            && v >= query.lo
+            && v <= query.hi
+        {
+            return Ok(Some([cell[0] as u32, cell[1] as u32, cell[2] as u32]));
         }
         let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
             0

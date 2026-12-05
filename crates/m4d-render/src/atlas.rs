@@ -1,4 +1,5 @@
 use crate::context::{GpuContext, RenderError};
+use crate::mask_pool::MaskPool;
 use bytemuck::{Pod, Zeroable};
 use m4d_format::{BRICK_PAYLOAD_DIM, BrickKey, IntensityType};
 use std::collections::{HashMap, VecDeque};
@@ -7,6 +8,8 @@ pub const MAX_SCALAR_PAGES: usize = 8;
 pub const ENTRY_EMPTY: u32 = 0;
 pub const ENTRY_RESIDENT: u32 = 1;
 pub const ENTRY_CONSTANT: u32 = 2;
+pub const ENTRY_RESIDENT_MASKED: u32 = 3;
+pub const ENTRY_VOID: u32 = 4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq, Eq)]
@@ -172,12 +175,14 @@ pub struct ResidentSlot {
     pub local_slot: u32,
     pub min_val: u16,
     pub max_val: u16,
+    pub mask_slot: Option<u32>,
 }
 
 pub struct ScalarAtlas {
     layout: AtlasLayout,
     pages: Vec<(wgpu::Texture, wgpu::TextureView)>,
     dummy_view: wgpu::TextureView,
+    mask_pool: MaskPool,
     free_slots: Vec<(u32, u32)>,
     resident: HashMap<BrickKey, (ResidentSlot, u64)>,
     lru: VecDeque<(BrickKey, u64)>,
@@ -215,10 +220,12 @@ impl ScalarAtlas {
             })
         })?;
         let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_pool = MaskPool::new(gpu, layout.slots_per_page)?;
         Ok(Self {
             layout,
             pages: Vec::new(),
             dummy_view,
+            mask_pool,
             free_slots: Vec::new(),
             resident: HashMap::new(),
             lru: VecDeque::new(),
@@ -245,7 +252,11 @@ impl ScalarAtlas {
     }
 
     pub fn allocated_bytes(&self) -> u64 {
-        (self.pages.len() as u64) * self.layout.bytes_per_page
+        (self.pages.len() as u64) * self.layout.bytes_per_page + self.mask_pool.allocated_bytes()
+    }
+
+    pub fn mask_pool_buffer(&self) -> &wgpu::Buffer {
+        self.mask_pool.buffer()
     }
 
     pub fn get(&self, key: BrickKey) -> Option<ResidentSlot> {
@@ -303,6 +314,7 @@ impl ScalarAtlas {
         gpu: &GpuContext,
         key: BrickKey,
         raw_bytes: &[u8],
+        valid_mask: Option<&[u32]>,
         min_val: u16,
         max_val: u16,
     ) -> Result<ResidentSlot, RenderError> {
@@ -318,7 +330,30 @@ impl ScalarAtlas {
             return Ok(slot);
         }
 
-        let (page, local_slot) = self.acquire_slot(gpu)?;
+        let mask_slot = if valid_mask.is_some() {
+            let (has_cap, grew) = self.mask_pool.ensure_capacity_for_one(gpu)?;
+            if grew {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            if !has_cap {
+                self.evict_masked_brick(gpu)?;
+            }
+            Some(self.mask_pool.pop_slot().ok_or_else(|| {
+                RenderError::OutOfMemory("scalar mask pool has no free slots".to_string())
+            })?)
+        } else {
+            None
+        };
+
+        let (page, local_slot) = match self.acquire_slot(gpu) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(ms) = mask_slot {
+                    self.mask_pool.push_slot(ms);
+                }
+                return Err(err);
+            }
+        };
         let origin = self.layout.slot_origin_texels(local_slot);
         let bpp = self.layout.intensity_type.bytes_per_voxel() as u32;
         gpu.queue.write_texture(
@@ -344,11 +379,18 @@ impl ScalarAtlas {
                 depth_or_array_layers: BRICK_PAYLOAD_DIM,
             },
         );
+        let global_slot = page * self.layout.slots_per_page + local_slot;
+        if let (Some(ms), Some(words)) = (mask_slot, valid_mask) {
+            self.mask_pool.write_slot(gpu, global_slot, ms, words);
+        } else {
+            self.mask_pool.clear_header_entry(gpu, global_slot);
+        }
         let slot = ResidentSlot {
             page,
             local_slot,
             min_val,
             max_val,
+            mask_slot,
         };
         self.clock = self.clock.wrapping_add(1);
         self.resident.insert(key, (slot, self.clock));
@@ -363,11 +405,69 @@ impl ScalarAtlas {
         self.clock = 0;
         self.pinned.clear();
         self.free_slots.clear();
+        self.mask_pool.reset_free_slots();
         for page in (0..self.pages.len() as u32).rev() {
             for slot in (0..self.layout.slots_per_page).rev() {
                 self.free_slots.push((page, slot));
             }
         }
+    }
+
+    fn release_evicted_mask(&mut self, gpu: &GpuContext, evicted: ResidentSlot) {
+        if let Some(ms) = evicted.mask_slot {
+            let global_slot = evicted.page * self.layout.slots_per_page + evicted.local_slot;
+            self.mask_pool.clear_header_entry(gpu, global_slot);
+            self.mask_pool.push_slot(ms);
+        }
+    }
+
+    fn evict_masked_brick(&mut self, gpu: &GpuContext) -> Result<(), RenderError> {
+        let mut deferred = Vec::new();
+        let mut fallback: Option<(BrickKey, u64)> = None;
+        while let Some((candidate, stamp)) = self.lru.pop_front() {
+            let Some(&(slot, cur_stamp)) = self.resident.get(&candidate) else {
+                continue;
+            };
+            if cur_stamp != stamp {
+                continue;
+            }
+            if slot.mask_slot.is_none() {
+                deferred.push((candidate, stamp));
+                continue;
+            }
+            if self.pinned.contains_key(&candidate) {
+                if fallback.is_none() {
+                    fallback = Some((candidate, stamp));
+                } else {
+                    deferred.push((candidate, stamp));
+                }
+                continue;
+            }
+            if let Some((evicted, _)) = self.resident.remove(&candidate) {
+                if let Some(fb) = fallback {
+                    self.lru.push_back(fb);
+                }
+                for item in deferred {
+                    self.lru.push_back(item);
+                }
+                self.release_evicted_mask(gpu, evicted);
+                self.free_slots.push((evicted.page, evicted.local_slot));
+                return Ok(());
+            }
+        }
+        for item in deferred {
+            self.lru.push_back(item);
+        }
+        if let Some((candidate, _)) = fallback
+            && let Some((evicted, _)) = self.resident.remove(&candidate)
+        {
+            self.release_evicted_mask(gpu, evicted);
+            self.free_slots.push((evicted.page, evicted.local_slot));
+            return Ok(());
+        }
+        Err(RenderError::OutOfMemory(
+            "scalar mask pool has no evictable masked slots".to_string(),
+        ))
     }
 
     pub fn resize_budget(
@@ -449,6 +549,7 @@ impl ScalarAtlas {
                 for item in deferred {
                     self.lru.push_back(item);
                 }
+                self.release_evicted_mask(gpu, evicted);
                 return Ok((evicted.page, evicted.local_slot));
             }
         }
@@ -458,6 +559,7 @@ impl ScalarAtlas {
                 self.lru.push_back(item);
             }
             if let Some((evicted, _)) = self.resident.remove(&candidate) {
+                self.release_evicted_mask(gpu, evicted);
                 return Ok((evicted.page, evicted.local_slot));
             }
         }

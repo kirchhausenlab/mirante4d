@@ -8,8 +8,8 @@ use crate::widgets::srgb_to_color32;
 use egui::{CornerRadius, RichText, Sense, Stroke, StrokeKind, Vec2};
 use m4d_format::{PhysicalUnit, dataset_physical_extent};
 use m4d_viewer::{
-    ChannelSelection, FrameReport, LayoutMode, PlaybackDirection, PlaybackPhase, ViewerCommand,
-    ViewerSession,
+    ChannelSelection, FrameReport, LayoutMode, PanelKind, PlaybackDirection, PlaybackPhase,
+    ViewerCommand, ViewerSession,
 };
 use std::time::Instant;
 
@@ -376,31 +376,43 @@ pub fn show_readouts_bar(
                 );
                 ui.separator();
             }
-            let vol_base = match report.resident_volume_lod {
-                Some(res) => format!("3D:L{} (Res L{})", report.volume_lod, res),
-                None => format!("3D:L{}", report.volume_lod),
-            };
-            let vol_str = if report.focus_active {
-                format!("Focus {vol_base}")
-            } else {
-                vol_base
-            };
-            let lod_text = if let Some((l2, l3)) = report.seg_label_lods {
-                let seg_str = if l2 == l3 {
-                    format!("Seg:L{l2}")
-                } else {
-                    format!("Seg:L{l2}/L{l3}")
+            let layout = session.state().layout;
+            let show_3d = layout.shows(PanelKind::Volume3D);
+            let mut parts: Vec<String> = Vec::with_capacity(3);
+            if show_3d {
+                let vol_base = match report.resident_volume_lod {
+                    Some(res) => format!("3D:L{} (Res L{})", report.volume_lod, res),
+                    None => format!("3D:L{}", report.volume_lod),
                 };
-                format!(
-                    "{vol_str}  2D:L{}/L{}/L{}  {seg_str}",
-                    report.slice_lods[0], report.slice_lods[1], report.slice_lods[2]
-                )
-            } else {
-                format!(
-                    "{vol_str}  2D:L{}/L{}/L{}",
-                    report.slice_lods[0], report.slice_lods[1], report.slice_lods[2]
-                )
-            };
+                if report.focus_active {
+                    parts.push(format!("Focus {vol_base}"));
+                } else {
+                    parts.push(vol_base);
+                }
+            }
+            let vis_slices: Vec<u32> = [PanelKind::Xy, PanelKind::Xz, PanelKind::Yz]
+                .iter()
+                .filter(|&&k| layout.shows(k))
+                .map(|&k| report.slice_lods[k.index()])
+                .collect();
+            if vis_slices.len() == 3 {
+                parts.push(format!(
+                    "2D:L{}/L{}/L{}",
+                    vis_slices[0], vis_slices[1], vis_slices[2]
+                ));
+            } else if let Some(&lod) = vis_slices.first() {
+                parts.push(format!("2D:L{lod}"));
+            }
+            if let Some(seg_lods) = report.seg_label_lods {
+                match seg_lods {
+                    (Some(l2), Some(l3)) if l2 == l3 => parts.push(format!("Seg:L{l2}")),
+                    (Some(l2), Some(l3)) => parts.push(format!("Seg:L{l2}/L{l3}")),
+                    (Some(l2), None) => parts.push(format!("Seg:L{l2}")),
+                    (None, Some(l3)) => parts.push(format!("Seg:L{l3}")),
+                    (None, None) => {}
+                }
+            }
+            let lod_text = parts.join("  ");
             ui.label(RichText::new(lod_text).monospace().size(11.5).color(
                 if report.focus_active {
                     pal.indicator

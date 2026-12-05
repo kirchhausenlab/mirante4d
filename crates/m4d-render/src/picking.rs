@@ -139,9 +139,12 @@ fn read_brick_voxel(
         by: xyz[1] / BRICK_CORE_DIM,
         bz: xyz[2] / BRICK_CORE_DIM,
     };
-    let lx = (xyz[0] % BRICK_CORE_DIM) as usize + 1;
-    let ly = (xyz[1] % BRICK_CORE_DIM) as usize + 1;
-    let lz = (xyz[2] % BRICK_CORE_DIM) as usize + 1;
+    let cx = xyz[0] % BRICK_CORE_DIM;
+    let cy = xyz[1] % BRICK_CORE_DIM;
+    let cz = xyz[2] % BRICK_CORE_DIM;
+    let lx = cx as usize + 1;
+    let ly = cy as usize + 1;
+    let lz = cz as usize + 1;
     let idx = (lz * 66 + ly) * 66 + lx;
     let entry = match cache.entry(key) {
         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
@@ -150,9 +153,13 @@ fn read_brick_voxel(
             Err(_) => return None,
         },
     };
-    Some(match entry {
-        BrickData::Constant(v) => f32::from(*v),
-        BrickData::U8(buf) => f32::from(buf[idx]),
-        BrickData::U16(buf) => f32::from(buf[idx]),
-    })
+    if !entry.is_core_voxel_valid(cx, cy, cz) {
+        return None;
+    }
+    match entry {
+        BrickData::Void => None,
+        BrickData::Constant(v) => Some(f32::from(*v)),
+        BrickData::U8 { voxels, .. } => Some(f32::from(voxels[idx])),
+        BrickData::U16 { voxels, .. } => Some(f32::from(voxels[idx])),
+    }
 }

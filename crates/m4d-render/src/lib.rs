@@ -5,6 +5,7 @@ mod camera;
 mod context;
 mod label_atlas;
 mod lut;
+mod mask_pool;
 mod nv12;
 mod params;
 mod picking;
@@ -20,8 +21,8 @@ mod uniforms;
 
 pub use alpha_pack::R8AlphaPackPass;
 pub use atlas::{
-    AtlasLayout, ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, GpuPageTable, MAX_SCALAR_PAGES,
-    PageTableEntry, ScalarAtlas, brick_hash,
+    AtlasLayout, ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID,
+    GpuPageTable, MAX_SCALAR_PAGES, PageTableEntry, ScalarAtlas, brick_hash,
 };
 pub use camera::{CameraView, Projection, ScaleBarInfo, SlicePlane, compute_scale_bar};
 pub use context::{GpuContext, RenderError, align_bytes_per_row};

@@ -439,17 +439,42 @@ impl AppUi {
             match res {
                 DialogResult::OpenPackage(Some(path)) => {
                     if self.session.is_none() {
-                        if !self.check_and_flag_duplicate(&path) {
+                        let on_open_screen = matches!(
+                            self.tabs.get(self.active_tab).map(|t| &t.content),
+                            Some(TabContent::Start {
+                                open_dataset: Some(_),
+                                import_wizard,
+                                ..
+                            }) if !import_wizard.open
+                        );
+                        if on_open_screen && !self.check_and_flag_duplicate(&path) {
                             match OpenPreviewState::inspect(path) {
                                 Ok(prev) => {
-                                    if let Some(TabContent::Start { open_preview, .. }) =
+                                    if let Some(TabContent::Start {
+                                        open_dataset: Some(od),
+                                        ..
+                                    }) =
                                         self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                                     {
-                                        *open_preview = Some(prev);
+                                        od.preview = Some(Box::new(prev));
+                                        od.error = None;
                                     }
                                     self.status_error = None;
+                                    self.duplicate_notice = None;
                                 }
-                                Err(err) => self.status_error = Some(err),
+                                Err(err) => {
+                                    if let Some(TabContent::Start {
+                                        open_dataset: Some(od),
+                                        ..
+                                    }) =
+                                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                                    {
+                                        od.preview = None;
+                                        od.error = Some(err);
+                                    }
+                                    self.status_error = None;
+                                    self.duplicate_notice = None;
+                                }
                             }
                         }
                     } else {

@@ -78,16 +78,20 @@ fn integer_bounds(min_val: f32, max_val: f32) -> Option<(u16, u16)> {
 
 #[inline]
 fn test_brick_value(brick: &BrickData, lx: u32, ly: u32, lz: u32, lo: u16, hi: u16) -> bool {
+    if !brick.is_core_voxel_valid(lx, ly, lz) {
+        return false;
+    }
     match brick {
+        BrickData::Void => false,
         BrickData::Constant(v) => *v >= lo && *v <= hi,
-        BrickData::U8(b) => {
+        BrickData::U8 { voxels, .. } => {
             let idx = (((lz as usize) + 1) * 66 + ((ly as usize) + 1)) * 66 + ((lx as usize) + 1);
-            let v = u16::from(b[idx]);
+            let v = u16::from(voxels[idx]);
             v >= lo && v <= hi
         }
-        BrickData::U16(b) => {
+        BrickData::U16 { voxels, .. } => {
             let idx = (((lz as usize) + 1) * 66 + ((ly as usize) + 1)) * 66 + ((lx as usize) + 1);
-            let v = b[idx];
+            let v = voxels[idx];
             v >= lo && v <= hi
         }
     }
@@ -120,7 +124,6 @@ pub fn find_connected_region(
 
     let mut brick_cache = BrickLru::new(512);
     let seed_u16 = brick_cache.sample_u16(reader, params.t, params.source_channel, sx, sy, sz)?;
-    let seed_val = f32::from(seed_u16);
 
     let (min_val, max_val, iso_search_dist) = match params.criterion {
         FillCriterion::Relative {
@@ -129,6 +132,15 @@ pub fn find_connected_region(
             stored_max,
             invert,
         } => {
+            let Some(sv) = seed_u16 else {
+                return Ok(ConnectedRegion {
+                    reached_chunks: HashMap::new(),
+                    voxel_count: 0,
+                    canceled: false,
+                    seed_rejected: true,
+                });
+            };
+            let seed_val = f32::from(sv);
             let frac = (percent / 100.0).clamp(0.0, 1.0);
             if !invert {
                 let lo = stored_min + (seed_val - stored_min) * frac;
@@ -155,7 +167,7 @@ pub fn find_connected_region(
         });
     };
 
-    if seed_u16 < lo || seed_u16 > hi {
+    if seed_u16.is_none_or(|v| v < lo || v > hi) {
         let corrected = if let (Some(max_dist), Some((origin, dir))) =
             (iso_search_dist, params.seed_ray_voxel)
         {
@@ -258,6 +270,9 @@ pub fn find_connected_region(
             bz,
         };
         let brick = brick_cache.get_brick(reader, brick_key)?;
+        if matches!(brick, BrickData::Void) {
+            continue;
+        }
         if let BrickData::Constant(v) = brick
             && (*v < lo || *v > hi)
         {

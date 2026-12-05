@@ -1,10 +1,14 @@
+mod background_mask;
 mod goldens;
 mod pipelines;
 mod precision_and_atlas;
 mod stereo_and_clip;
 
 use m4d_format::{BrickKey, PackageReader};
-use m4d_render::{ENTRY_RESIDENT, GpuContext, PageTableEntry, VolumeRenderer};
+use m4d_render::{
+    ENTRY_CONSTANT, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID, GpuContext, PageTableEntry,
+    VolumeRenderer,
+};
 use std::sync::OnceLock;
 
 static SHARED_GPU: OnceLock<GpuContext> = OnceLock::new();
@@ -30,10 +34,39 @@ pub fn upload_l0_bricks(gpu: &GpuContext, reader: &PackageReader, renderer: &mut
                         bz,
                     };
                     let rec = reader.lookup_brick(key).unwrap();
-                    if let Some(raw) = reader.read_brick_raw_bytes(key).unwrap() {
+                    if rec.is_void() {
+                        entries.push(PageTableEntry {
+                            bx,
+                            by,
+                            bz,
+                            channel_lod: PageTableEntry::pack_channel_lod(c, 0),
+                            page_slot: 0,
+                            min_max: 0,
+                            flags: ENTRY_VOID,
+                            _pad: 0,
+                        });
+                    } else if rec.is_constant() {
+                        entries.push(PageTableEntry {
+                            bx,
+                            by,
+                            bz,
+                            channel_lod: PageTableEntry::pack_channel_lod(c, 0),
+                            page_slot: 0,
+                            min_max: PageTableEntry::pack_min_max(rec.min_val, rec.min_val),
+                            flags: ENTRY_CONSTANT,
+                            _pad: 0,
+                        });
+                    } else if let Some(raw) = reader.read_brick_raw_bytes(key).unwrap() {
                         let slot = renderer
                             .atlas_mut()
-                            .upload_brick(gpu, key, &raw, rec.min_val, rec.max_val)
+                            .upload_brick(
+                                gpu,
+                                key,
+                                &raw.scalar,
+                                raw.valid_mask.as_deref(),
+                                rec.min_val,
+                                rec.max_val,
+                            )
                             .unwrap();
                         entries.push(PageTableEntry {
                             bx,
@@ -42,7 +75,11 @@ pub fn upload_l0_bricks(gpu: &GpuContext, reader: &PackageReader, renderer: &mut
                             channel_lod: PageTableEntry::pack_channel_lod(c, 0),
                             page_slot: PageTableEntry::pack_page_slot(slot.page, slot.local_slot),
                             min_max: PageTableEntry::pack_min_max(rec.min_val, rec.max_val),
-                            flags: ENTRY_RESIDENT,
+                            flags: if raw.valid_mask.is_some() {
+                                ENTRY_RESIDENT_MASKED
+                            } else {
+                                ENTRY_RESIDENT
+                            },
                             _pad: 0,
                         });
                     }

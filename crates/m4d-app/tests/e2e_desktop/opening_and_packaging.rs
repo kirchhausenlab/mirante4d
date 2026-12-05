@@ -1,7 +1,9 @@
 use crate::common::{E2eApp, shared_fixtures};
+use m4d_app::AppConfig;
 use m4d_testkit::packages::build_4d_series_pkg;
 use m4d_testkit::sources::write_synthetic_tiff_stack;
 use m4d_viewer::{MemoryBudgets, PanelKind, ViewerCommand};
+use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -26,6 +28,19 @@ fn dataset_opening_preview_dialog_drop_cancel_guard_and_dirty_close_discard() {
         .push_back(Some(fx.multi_2lod.clone()));
     app.click_exact_text("Open a dataset");
     app.step();
+    assert!(
+        app.find_exact_text("Drop a .m4d dataset here, or click to browse")
+            .is_some()
+    );
+    app.click_exact_text("Drop a .m4d dataset here, or click to browse");
+    app.step();
+    assert!(app.find_text_containing("Multi2Lod").is_some());
+    assert!(app.find_exact_text("Clear").is_some());
+    app.click_exact_text("Clear");
+    app.step();
+    assert!(app.find_exact_text("Load dataset").is_none());
+    app.drop_file(fx.multi_2lod.clone());
+    assert!(app.find_exact_text("Load dataset").is_some());
     app.click_exact_text("Load dataset");
     app.settle(25);
     assert_eq!(
@@ -202,4 +217,208 @@ fn live_memory_budgets_and_automatic_restore() {
         .filter(|p| p[0] > 30 || p[1] > 30 || p[2] > 30)
         .count();
     assert!(lit > 300);
+}
+
+#[test]
+fn drag_and_drop_upload_on_open_and_setup_screens() {
+    let fx = shared_fixtures();
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("sources");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let tif_a = write_synthetic_tiff_stack(&src_dir, "alpha.tif", 32, 32, 4);
+    let tif_b = write_synthetic_tiff_stack(&src_dir, "beta.tif", 32, 32, 4);
+    let tif_c = write_synthetic_tiff_stack(&src_dir, "gamma.tif", 32, 32, 4);
+
+    let mut app = E2eApp::new(1280, 800);
+    app.step();
+
+    app.click_exact_text("Open a dataset");
+    app.step();
+    assert!(
+        app.find_exact_text("Drop a .m4d dataset here, or click to browse")
+            .is_some()
+    );
+
+    app.drop_file(fx.multi_2lod.clone());
+    assert!(app.find_text_containing("Multi2Lod").is_some());
+    assert!(app.find_exact_text("Load dataset").is_some());
+
+    app.drop_files(vec![fx.multi_2lod.clone(), fx.series_4d_4.clone()]);
+    assert!(
+        app.find_exact_text("Drop one .m4d dataset at a time")
+            .is_some()
+    );
+    assert!(app.find_exact_text("Load dataset").is_none());
+
+    app.drop_file(fx.multi_2lod.clone());
+    assert!(app.find_exact_text("Load dataset").is_some());
+
+    app.drop_file(src_dir.clone());
+    assert!(app.find_exact_text("Drop a .m4d dataset folder").is_some());
+    assert!(app.find_exact_text("Load dataset").is_none());
+
+    app.drop_file(fx.multi_2lod.clone());
+    assert!(app.find_text_containing("Multi2Lod").is_some());
+    assert!(app.find_exact_text("Load dataset").is_some());
+    app.click_exact_text("Back");
+    app.step();
+
+    app.click_exact_text("Set up a new dataset");
+    app.step();
+    assert!(
+        app.find_exact_text("Drop a file or folder here, or click to browse")
+            .is_some()
+    );
+
+    app.drop_files(vec![tif_a.clone(), tif_b.clone()]);
+    assert!(
+        app.find_exact_text("Drop one file or folder at a time")
+            .is_some()
+    );
+
+    app.click_exact_text("Add new channel");
+    app.step();
+    let drop_rects: Vec<_> = app
+        .last_texts
+        .iter()
+        .filter(|(t, _)| t == "Drop a file or folder here, or click to browse")
+        .map(|(_, r)| *r)
+        .collect();
+    assert_eq!(drop_rects.len(), 2);
+    let ch2_rect = if drop_rects[0].center().y < drop_rects[1].center().y {
+        drop_rects[1]
+    } else {
+        drop_rects[0]
+    };
+    app.drop_file_at(ch2_rect.center(), tif_b.clone());
+    assert!(app.find_text_containing("beta.tif").is_some());
+    assert!(
+        app.find_exact_text("Drop a file or folder here, or click to browse")
+            .is_some()
+    );
+
+    app.leave_pointer();
+    app.drop_file(tif_a.clone());
+    assert!(app.find_text_containing("alpha.tif").is_some());
+    assert!(app.find_text_containing("beta.tif").is_some());
+    assert!(
+        app.find_exact_text("Drop a file or folder here, or click to browse")
+            .is_none()
+    );
+
+    app.leave_pointer();
+    app.drop_file(tif_c.clone());
+    assert!(app.find_text_containing("alpha.tif").is_some());
+    assert!(app.find_text_containing("gamma.tif").is_some());
+    assert!(app.find_text_containing("beta.tif").is_none());
+
+    app.click_exact_text("Clear");
+    app.step();
+    assert!(app.find_text_containing("alpha.tif").is_none());
+    assert!(app.find_text_containing("gamma.tif").is_some());
+}
+
+#[test]
+fn start_page_recent_datasets_shows_at_least_six_rows_without_footer_overlap() {
+    let mut cfg = AppConfig::default();
+    let long_name = format!("{}.m4d", "very_long_dataset_name_segment_".repeat(6));
+    cfg.recent_packages
+        .push(PathBuf::from(format!("/data/experiments/{long_name}")));
+    for i in 1..8 {
+        cfg.recent_packages
+            .push(PathBuf::from(format!("/data/experiments/recent_{i}.m4d")));
+    }
+
+    let mut app = E2eApp::with_config(1280, 800, cfg);
+    app.step();
+    app.step();
+
+    let gpu_label = format!(
+        "{} ({:?})",
+        app.gpu.capabilities.adapter_name, app.gpu.capabilities.backend
+    );
+    let (footer_rect, _) = app
+        .find_unclipped_exact_text(&gpu_label)
+        .expect("GPU footer must be visible");
+
+    let (first_load_rect, first_load_clip) = app
+        .find_unclipped_exact_text("Load")
+        .expect("Load button on long-name row must remain unclipped");
+    assert!(
+        first_load_rect.right() <= first_load_clip.right() + 0.5
+            && first_load_rect.bottom() <= first_load_clip.bottom() + 0.5
+    );
+
+    let mut list_center = first_load_rect.center();
+    for i in 1..6 {
+        let label = format!("recent_{i}.m4d");
+        let (rect, clip) = app
+            .find_unclipped_exact_text(&label)
+            .unwrap_or_else(|| panic!("{label} should be visibly rendered without scrolling"));
+        assert!(
+            rect.top() >= clip.top() - 0.5
+                && rect.bottom() <= clip.bottom() + 0.5
+                && clip.bottom() <= footer_rect.top(),
+            "{label} rect={rect:?} clip={clip:?} footer={footer_rect:?}"
+        );
+        if i == 3 {
+            list_center = rect.center();
+        }
+    }
+    assert!(
+        app.find_unclipped_exact_text("recent_7.m4d").is_none(),
+        "recent_7.m4d should start below the 6-row viewport"
+    );
+
+    for _ in 0..8 {
+        app.wheel(list_center, -4.0, egui::Modifiers::NONE);
+    }
+    assert!(
+        app.find_unclipped_exact_text("recent_7.m4d").is_some(),
+        "scrolling recent list should reveal recent_7.m4d"
+    );
+
+    app.resize(800, 600);
+    app.click_accessible("Memory settings");
+    app.step();
+    app.step();
+    let (footer_rect_small, _) = app
+        .find_unclipped_exact_text(&gpu_label)
+        .expect("GPU footer must remain visible on 800x600 with settings open");
+    assert!(
+        app.find_unclipped_exact_text("Set up a new dataset")
+            .is_some()
+            && app.find_unclipped_exact_text("Open a dataset").is_some(),
+        "action cards must not be clipped on 800x600 with Memory settings open"
+    );
+    let (r_small, clip_small) = app
+        .find_unclipped_exact_text("recent_7.m4d")
+        .or_else(|| app.find_unclipped_exact_text("recent_1.m4d"))
+        .expect("recent datasets must remain visible on 800x600 with settings popup");
+    assert!(
+        r_small.bottom() <= clip_small.bottom() + 0.5
+            && clip_small.bottom() <= footer_rect_small.top() + 0.5
+    );
+
+    let mut short_cfg = AppConfig::default();
+    short_cfg
+        .recent_packages
+        .push(PathBuf::from("/data/short_a.m4d"));
+    short_cfg
+        .recent_packages
+        .push(PathBuf::from("/data/short_b.m4d"));
+    let mut short_app = E2eApp::with_config(1280, 800, short_cfg);
+    short_app.step();
+    short_app.step();
+    let (_, clip_a) = short_app
+        .find_unclipped_exact_text("short_a.m4d")
+        .expect("short_a.m4d visible");
+    let (_, clip_b) = short_app
+        .find_unclipped_exact_text("short_b.m4d")
+        .expect("short_b.m4d visible");
+    assert!(
+        clip_a.height() < 90.0 && clip_b.height() < 90.0,
+        "2-item recent list should auto-shrink tightly (got clip height {})",
+        clip_a.height()
+    );
 }

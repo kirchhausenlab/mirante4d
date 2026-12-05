@@ -1,5 +1,5 @@
-use crate::background::{BackgroundReplacementConfig, SparseBackgroundMask};
-use crate::calibration::calibrate_channels;
+use crate::background::{BackgroundMaskConfig, BrickBackgroundMask};
+use crate::calibration::{ChannelCalibration, calibrate_channels};
 use crate::error::PackagingError;
 use crate::hierarchy::{HierarchyBuildParams, build_volume_hierarchy};
 use crate::source::{SourceDataset, SourceInspection};
@@ -33,7 +33,7 @@ pub struct ChannelSourceConfig {
     pub label: String,
     pub kind: ChannelSourceKind,
     pub repeat_across_time: bool,
-    pub background: BackgroundReplacementConfig,
+    pub background: BackgroundMaskConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +73,7 @@ pub struct PackagingConfig {
     pub preferred_physical_unit: Option<PhysicalUnit>,
     pub time_step_seconds: Option<f64>,
     pub channel_labels: Vec<String>,
-    pub background: BackgroundReplacementConfig,
+    pub background: BackgroundMaskConfig,
     pub overwrite: bool,
     pub zstd_level: i32,
     pub ram_budget_bytes: u64,
@@ -98,7 +98,7 @@ impl PackagingConfig {
             preferred_physical_unit: None,
             time_step_seconds: None,
             channel_labels: Vec::new(),
-            background: BackgroundReplacementConfig::default(),
+            background: BackgroundMaskConfig::default(),
             overwrite: false,
             zstd_level: 3,
             ram_budget_bytes: (avail / 2).clamp(256 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
@@ -139,6 +139,15 @@ struct OpenedRow {
     dataset: SourceDataset,
     inspection: SourceInspection,
     cfg: ChannelSourceConfig,
+}
+
+struct IntensityEntry {
+    row_idx: usize,
+    sub_c: u32,
+    label: String,
+    source_type: String,
+    cal: ChannelCalibration,
+    remove_nonfinite: bool,
 }
 
 pub fn run_packaging(
@@ -229,20 +238,61 @@ pub fn run_packaging(
     emit_progress(
         progress,
         PackagingPhase::Calibrating,
-        0.05,
+        0.04,
+        0,
+        opened.len() as u64,
+        start_time,
+        "Building background masks",
+    );
+
+    let shared_owner_row = opened.iter().position(|r| {
+        r.cfg.kind == ChannelSourceKind::Intensity && r.cfg.background.share_with_other_channels
+    });
+    let shared_mask: Option<BrickBackgroundMask> = if let Some(owner_idx) = shared_owner_row {
+        Some(BrickBackgroundMask::build_for_volume(
+            &opened[owner_idx].dataset,
+            0,
+            0,
+            &opened[owner_idx].cfg.background,
+            cancel,
+        )?)
+    } else {
+        None
+    };
+    let shared_remove_nonfinite = shared_owner_row
+        .map(|idx| opened[idx].cfg.background.remove_nonfinite)
+        .unwrap_or(false);
+
+    let mut row_masks: Vec<Vec<BrickBackgroundMask>> = Vec::with_capacity(opened.len());
+    for row in &opened {
+        if row.cfg.kind != ChannelSourceKind::Intensity || shared_mask.is_some() {
+            row_masks.push(Vec::new());
+            continue;
+        }
+        let mut ch_masks = Vec::with_capacity(row.inspection.channels.len());
+        for sub_c in 0..row.inspection.channels.len() as u32 {
+            ch_masks.push(BrickBackgroundMask::build_for_volume(
+                &row.dataset,
+                0,
+                sub_c,
+                &row.cfg.background,
+                cancel,
+            )?);
+        }
+        row_masks.push(ch_masks);
+    }
+
+    emit_progress(
+        progress,
+        PackagingPhase::Calibrating,
+        0.08,
         0,
         opened.len() as u64,
         start_time,
         "Calibrating intensity channels",
     );
 
-    let mut intensity_entries: Vec<(
-        usize,
-        u32,
-        String,
-        String,
-        crate::calibration::ChannelCalibration,
-    )> = Vec::new();
+    let mut intensity_entries: Vec<IntensityEntry> = Vec::new();
     let mut seg_rows: Vec<(usize, String)> = Vec::new();
     let mut warnings = Vec::new();
     let mut global_ch_idx = 0usize;
@@ -256,12 +306,26 @@ pub fn run_packaging(
                     .iter()
                     .map(|c| c.source_type.clone())
                     .collect();
+                let mask_refs: Vec<Option<&BrickBackgroundMask>> =
+                    (0..row.inspection.channels.len())
+                        .map(|sub_c| {
+                            shared_mask
+                                .as_ref()
+                                .or_else(|| row_masks[row_idx].get(sub_c))
+                        })
+                        .collect();
                 let cals = calibrate_channels(
                     &row.dataset,
                     config.target_intensity,
                     &native_types,
+                    &mask_refs,
                     cancel,
                 )?;
+                let rem_nf = if shared_owner_row.is_some() {
+                    shared_remove_nonfinite
+                } else {
+                    row.cfg.background.remove_nonfinite
+                };
                 for (sub_c, ch) in row.inspection.channels.iter().enumerate() {
                     let lbl = config
                         .channel_labels
@@ -291,13 +355,14 @@ pub fn run_packaging(
                             channel: lbl.clone(),
                         });
                     }
-                    intensity_entries.push((
+                    intensity_entries.push(IntensityEntry {
                         row_idx,
-                        sub_c as u32,
-                        lbl,
-                        ch.source_type.clone(),
+                        sub_c: sub_c as u32,
+                        label: lbl,
+                        source_type: ch.source_type.clone(),
                         cal,
-                    ));
+                        remove_nonfinite: rem_nf,
+                    });
                     global_ch_idx += 1;
                 }
             }
@@ -320,12 +385,12 @@ pub fn run_packaging(
 
     let channels: Vec<ChannelInfo> = intensity_entries
         .iter()
-        .map(|(_, _, lbl, src_type, cal)| ChannelInfo {
-            label: lbl.clone(),
-            source_type: src_type.clone(),
+        .map(|entry| ChannelInfo {
+            label: entry.label.clone(),
+            source_type: entry.source_type.clone(),
             package_range: [0, config.target_intensity.max_value()],
-            source_range: [cal.source_min, cal.source_max],
-            valid_observed_range: [cal.observed_min, cal.observed_max],
+            source_range: [entry.cal.source_min, entry.cal.source_max],
+            valid_observed_range: [entry.cal.observed_min, entry.cal.observed_max],
         })
         .collect();
 
@@ -358,10 +423,7 @@ pub fn run_packaging(
     };
 
     let mut writer = PackageWriter::create(&config.destination_path, manifest)?;
-
-    let shared_bg_entry = intensity_entries
-        .iter()
-        .position(|(r_idx, _, _, _, _)| opened[*r_idx].cfg.background.share_with_other_channels);
+    let empty_mask = BrickBackgroundMask::empty(first_dims);
 
     let total_vols =
         u64::from(timepoint_count) * (intensity_entries.len() as u64) + (seg_rows.len() as u64);
@@ -371,22 +433,7 @@ pub fn run_packaging(
     let mut done_vols = 0u64;
 
     for t in 0..timepoint_count {
-        let shared_mask = if let Some(s_idx) = shared_bg_entry {
-            let (r_idx, sub_c, _, _, cal) = &intensity_entries[s_idx];
-            Some(SparseBackgroundMask::build_for_volume(
-                &opened[*r_idx].dataset,
-                t,
-                *sub_c,
-                *cal,
-                config.target_intensity,
-                &opened[*r_idx].cfg.background,
-                cancel,
-            )?)
-        } else {
-            None
-        };
-
-        for (out_c, (r_idx, sub_c, _, _, cal)) in intensity_entries.iter().enumerate() {
+        for (out_c, entry) in intensity_entries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(PackagingError::Cancelled);
             }
@@ -400,32 +447,22 @@ pub fn run_packaging(
                 start_time,
                 &format!("Building T{t}/C{out_c}"),
             );
-            let local_mask;
-            let bg_mask = if let Some(ref sm) = shared_mask {
-                sm
-            } else {
-                local_mask = SparseBackgroundMask::build_for_volume(
-                    &opened[*r_idx].dataset,
-                    t,
-                    *sub_c,
-                    *cal,
-                    config.target_intensity,
-                    &opened[*r_idx].cfg.background,
-                    cancel,
-                )?;
-                &local_mask
-            };
+            let bg_mask = shared_mask
+                .as_ref()
+                .or_else(|| row_masks[entry.row_idx].get(entry.sub_c as usize))
+                .unwrap_or(&empty_mask);
             let stats = build_volume_hierarchy(
-                &opened[*r_idx].dataset,
+                &opened[entry.row_idx].dataset,
                 &mut writer,
                 &HierarchyBuildParams {
                     levels: &levels,
                     t,
-                    src_c: *sub_c,
+                    src_c: entry.sub_c,
                     dst_c: out_c as u32,
-                    cal: *cal,
+                    cal: entry.cal,
                     target_type: config.target_intensity,
                     bg_mask,
+                    remove_nonfinite: entry.remove_nonfinite,
                     ram_budget_bytes: config.ram_budget_bytes,
                     force_mode_b: config.force_mode_b,
                     zstd_level: config.zstd_level,

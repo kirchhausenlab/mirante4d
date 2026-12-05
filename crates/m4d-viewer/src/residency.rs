@@ -31,6 +31,7 @@ pub struct PublishedPresentation {
     pub focus_sig: u64,
     pub volume_lod: u32,
     pub slice_lods: [u32; 3],
+    pub slice_visible: [bool; 3],
     pub keys: HashSet<BrickKey>,
     pub entries: Vec<PageTableEntry>,
 }
@@ -69,6 +70,7 @@ pub struct ResidencyManager {
     last_atlas_state: (u64, usize, bool),
     pub(crate) last_pin_key: Option<(u64, u64, u64, bool)>,
     last_allow_target_upload: bool,
+    last_coarse_pinned: bool,
     cached_gpu_horizon_count: usize,
     cached_fittable_tail: usize,
     pub(crate) last_settled: Option<(u64, u64, u64, ResidencyPublishReport)>,
@@ -84,6 +86,7 @@ impl ResidencyManager {
             last_atlas_state: (0, 0, true),
             last_pin_key: None,
             last_allow_target_upload: true,
+            last_coarse_pinned: false,
             cached_gpu_horizon_count: 0,
             cached_fittable_tail: 0,
             last_settled: None,
@@ -150,9 +153,6 @@ impl ResidencyManager {
         fittable_tail: usize,
         is_playing: bool,
     ) {
-        if !current.coarse_bricks.is_empty() {
-            self.cache.submit_keys(&current.coarse_bricks);
-        }
         for (vis, bricks) in current
             .slice_visible
             .iter()
@@ -161,6 +161,9 @@ impl ResidencyManager {
             if *vis {
                 self.cache.submit_keys(bricks);
             }
+        }
+        if !is_playing && !current.coarse_bricks.is_empty() {
+            self.cache.submit_keys(&current.coarse_bricks);
         }
         if current.show_3d {
             self.cache.submit_keys(&current.volume_bricks);
@@ -276,7 +279,7 @@ impl ResidencyManager {
         }
 
         if pin_dirty {
-            self.last_allow_target_upload = self.update_gpu_pins(
+            let (allow, coarse_pinned) = self.update_gpu_pins(
                 gpu,
                 renderer,
                 &PinUpdateContext {
@@ -290,13 +293,18 @@ impl ResidencyManager {
                 },
                 &mut stats,
             );
+            self.last_allow_target_upload = allow;
+            self.last_coarse_pinned = coarse_pinned;
             self.last_pin_key = Some((plan_sig, horizon_sig, self.published_epoch, is_playing));
         }
         let allow_target_upload = self.last_allow_target_upload;
 
         let upload_start = Instant::now();
         let mut budget_ok = true;
+        let mut target_gpu_ready = self.is_plan_target_gpu_ready(renderer, current);
         if !is_playing
+            && !target_gpu_ready
+            && (!allow_target_upload || self.last_coarse_pinned)
             && !current.coarse_bricks.is_empty()
             && !self.is_slice_gpu_ready(renderer, &current.coarse_bricks)
         {
@@ -309,7 +317,6 @@ impl ResidencyManager {
                 &mut stats,
             );
         }
-        let mut target_gpu_ready = self.is_plan_target_gpu_ready(renderer, current);
         if allow_target_upload && budget_ok && !target_gpu_ready {
             budget_ok = self.upload_plan(
                 gpu,
@@ -351,6 +358,8 @@ impl ResidencyManager {
                 && p.focus_sig == current.focus_sig
                 && p.volume_lod == current.volume_lod
                 && p.slice_lods == current.slice_lods
+                && p.slice_visible == current.slice_visible
+                && current_targets.iter().all(|k| p.keys.contains(k))
         });
         let cur_res_tail_lod = if !is_playing {
             self.compute_resident_tail_lod(renderer, current)
@@ -400,6 +409,8 @@ impl ResidencyManager {
                 && p.focus_sig == current.focus_sig
                 && p.volume_lod == current.volume_lod
                 && p.slice_lods == current.slice_lods
+                && p.slice_visible == current.slice_visible
+                && current_targets.iter().all(|k| p.keys.contains(k))
         });
         if report.stats.missing_active == 0
             && !report.tail_warming

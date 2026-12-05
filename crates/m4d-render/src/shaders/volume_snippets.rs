@@ -167,10 +167,14 @@ pub(crate) fn iso_surface_shade_wgsl(t_var: &str, prev_code_var: &str) -> String
                         var t_hi = {t_var};
                         for (var iter: u32 = 0u; iter < 4u; iter = iter + 1u) {{
                             let tm = 0.5 * (t_lo + t_hi);
-                            let vm = sample_channel_at_rel(ro + rd * tm, ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let sm = iso_side(vm, ch);
-                            if sm == 0 || ({prev_code_var} != 0u && prev_side * sm < 0) {{
-                                t_hi = tm;
+                            let vm_res = sample_channel_at_rel(ro + rd * tm, ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            if vm_res.y > 0.5 {{
+                                let sm = iso_side(vm_res.x, ch);
+                                if sm == 0 || ({prev_code_var} != 0u && prev_side * sm < 0) {{
+                                    t_hi = tm;
+                                }} else {{
+                                    t_lo = tm;
+                                }}
                             }} else {{
                                 t_lo = tm;
                             }}
@@ -182,12 +186,17 @@ pub(crate) fn iso_surface_shade_wgsl(t_var: &str, prev_code_var: &str) -> String
                             n = select(cn, -cn, dot(cn, -rd) < 0.0);
                         }} else {{
                             let h_step = vec3<f32>(0.5) / u.inv_level_spacing.xyz;
-                            let gx = sample_channel_at_rel(p_hit + vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv)
-                                   - sample_channel_at_rel(p_hit - vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gy = sample_channel_at_rel(p_hit + vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv)
-                                   - sample_channel_at_rel(p_hit - vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gz = sample_channel_at_rel(p_hit + vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv)
-                                   - sample_channel_at_rel(p_hit - vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let vc_res = sample_channel_at_rel(p_hit, ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let vc = vc_res.x;
+                            let gxp = sample_channel_at_rel(p_hit + vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gxm = sample_channel_at_rel(p_hit - vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gyp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gym = sample_channel_at_rel(p_hit - vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gzp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gzm = sample_channel_at_rel(p_hit - vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gx = select(vc, gxp.x, gxp.y > 0.5) - select(vc, gxm.x, gxm.y > 0.5);
+                            let gy = select(vc, gyp.x, gyp.y > 0.5) - select(vc, gym.x, gym.y > 0.5);
+                            let gz = select(vc, gzp.x, gzp.y > 0.5) - select(vc, gzm.x, gzm.y > 0.5);
                             let grad = vec3<f32>(gx, gy, gz) * u.inv_level_spacing.xyz;
                             let glen = length(grad);
                             if glen > 1e-6 {{
@@ -243,9 +252,15 @@ pub(crate) fn scalar_brick_lookup_wgsl(ch_var: &str) -> String {
                         let de = lookup_scalar_direct(bx, by, bz, {ch_var}.channel_index);
                         let dfl = de.flags_page_slot >> 30u;
                         if dfl != 0u {{
-                            entry.flags = dfl;
-                            entry.page_slot = de.flags_page_slot & 0x3FFFFFFFu;
-                            entry.min_max = de.min_max;
+                            if dfl == 2u && (de.flags_page_slot & 1u) != 0u {{
+                                entry.flags = 4u;
+                                entry.page_slot = 0u;
+                                entry.min_max = 0u;
+                            }} else {{
+                                entry.flags = dfl;
+                                entry.page_slot = de.flags_page_slot & 0x3FFFFFFFu;
+                                entry.min_max = de.min_max;
+                            }}
                             found_lod = target_lod;
                         }}
                     }}
@@ -288,11 +303,11 @@ pub(crate) fn empty_brick_skip_wgsl() -> &'static str {
 "#
 }
 
-pub(crate) fn sample_packed_brick_wgsl(sample_brk: &str) -> String {
+pub(crate) fn sample_packed_brick_wgsl(sample_brk: &str, on_void_stmt: &str) -> String {
     format!(
         r#"
                 var raw_norm = f32(packed & 0xFFFFu) * max_val_inv;
-                if fl == 1u {{
+                if fl == 1u || fl == 3u {{
                     var sample_local_v = local_v;
                     let flod = (packed >> 26u) & 15u;
                     if flod != target_lod {{
@@ -307,6 +322,17 @@ pub(crate) fn sample_packed_brick_wgsl(sample_brk: &str) -> String {
                         );
                     }}
                     let page = (packed >> 23u) & 7u;
+                    if fl == 3u {{
+                        let mslot = packed & 0x007FFFFFu;
+                        let mb = mask_base_for_slot(page, mslot, u.page_slots.xyz);
+                        if mb != 0u {{
+                            let mlv = vec3<u32>(clamp(vec3<i32>(floor(sample_local_v)), vec3<i32>(0), vec3<i32>(63)));
+                            if !is_mask_valid(mb, mlv.x, mlv.y, mlv.z) {{
+                                {on_void_stmt}
+                                continue;
+                            }}
+                        }}
+                    }}
                     {sample_brk}
                 }}
 "#

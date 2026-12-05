@@ -1,9 +1,12 @@
-use crate::codec::{decode_brick_bytes, encode_brick_u8, encode_brick_u16};
+use crate::codec::{
+    EncodedBrickKind, EncodedBrickPayload, decode_boundary_brick_bytes, decode_brick_bytes,
+    encode_brick_u8, encode_brick_u16,
+};
 use crate::error::FormatError;
 use crate::geometry::BrickKey;
 use crate::index::{
-    BrickRecord, IndexReader, SectionBuildData, read_histograms_file, write_histograms_file,
-    write_index_file,
+    BRICK_LEN_MASK, BrickRecord, IndexReader, SectionBuildData, read_histograms_file,
+    write_histograms_file, write_index_file,
 };
 use crate::manifest::{BRICK_CORE_DIM, BRICK_HALO, IntensityType, Manifest};
 use crate::os::{read_exact_at, write_file_atomic};
@@ -18,9 +21,41 @@ const DEFAULT_TARGET_SHARD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrickData {
+    Void,
     Constant(u16),
-    U8(Vec<u8>),
-    U16(Vec<u16>),
+    U8 {
+        voxels: Vec<u8>,
+        valid_mask: Option<Vec<u32>>,
+    },
+    U16 {
+        voxels: Vec<u16>,
+        valid_mask: Option<Vec<u32>>,
+    },
+}
+
+impl BrickData {
+    #[inline]
+    pub fn is_core_voxel_valid(&self, lx: u32, ly: u32, lz: u32) -> bool {
+        match self {
+            Self::Void => false,
+            Self::Constant(_) => true,
+            Self::U8 { valid_mask, .. } | Self::U16 { valid_mask, .. } => match valid_mask {
+                None => true,
+                Some(mask) => {
+                    let bit = ((lz.min(63) as usize) << 12)
+                        | ((ly.min(63) as usize) << 6)
+                        | (lx.min(63) as usize);
+                    (mask[bit >> 5] & (1u32 << (bit & 31))) != 0
+                }
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBrickRaw {
+    pub scalar: Vec<u8>,
+    pub valid_mask: Option<Vec<u32>>,
 }
 
 struct FdCache {
@@ -118,7 +153,11 @@ impl PackageReader {
                             by,
                             bz,
                         };
-                        if self.index.lookup(key).is_ok_and(|rec| !rec.is_constant()) {
+                        if self
+                            .index
+                            .lookup(key)
+                            .is_ok_and(BrickRecord::needs_atlas_slot)
+                        {
                             total = total.saturating_add(1);
                         }
                     }
@@ -128,39 +167,60 @@ impl PackageReader {
         total
     }
 
-    pub fn read_brick_raw_bytes(&self, key: BrickKey) -> Result<Option<Vec<u8>>, FormatError> {
+    pub fn read_brick_raw_bytes(
+        &self,
+        key: BrickKey,
+    ) -> Result<Option<DecodedBrickRaw>, FormatError> {
         let record = self.index.lookup(key)?;
-        if record.is_constant() {
+        if record.is_void() || record.is_constant() {
             return Ok(None);
         }
         let file = self.shard_file(record.shard_id)?;
-        let mut encoded = vec![0u8; record.compressed_len as usize];
+        let mut encoded = vec![0u8; record.payload_len() as usize];
         read_exact_at(&file, &mut encoded, record.offset)
             .map_err(|e| FormatError::io(self.shard_path(record.shard_id), e))?;
-        let decoded = decode_brick_bytes(&encoded, self.manifest.intensity_type)?;
-        Ok(Some(decoded))
+        if record.is_masked_boundary() {
+            let (scalar, mask) =
+                decode_boundary_brick_bytes(&encoded, self.manifest.intensity_type)?;
+            Ok(Some(DecodedBrickRaw {
+                scalar,
+                valid_mask: Some(mask),
+            }))
+        } else {
+            let scalar = decode_brick_bytes(&encoded, self.manifest.intensity_type)?;
+            Ok(Some(DecodedBrickRaw {
+                scalar,
+                valid_mask: None,
+            }))
+        }
     }
 
     pub fn read_brick(&self, key: BrickKey) -> Result<BrickData, FormatError> {
         let record = self.index.lookup(key)?;
+        if record.is_void() {
+            return Ok(BrickData::Void);
+        }
         if record.is_constant() {
             return Ok(BrickData::Constant(record.min_val));
         }
         let file = self.shard_file(record.shard_id)?;
-        let mut encoded = vec![0u8; record.compressed_len as usize];
+        let mut encoded = vec![0u8; record.payload_len() as usize];
         read_exact_at(&file, &mut encoded, record.offset)
             .map_err(|e| FormatError::io(self.shard_path(record.shard_id), e))?;
-        let decoded = decode_brick_bytes(&encoded, self.manifest.intensity_type)?;
-        match self.manifest.intensity_type {
-            IntensityType::U8 => Ok(BrickData::U8(decoded)),
-            IntensityType::U16 => {
-                let mut out = Vec::with_capacity(decoded.len() / 2);
-                for &pair in decoded.as_chunks::<2>().0 {
-                    out.push(u16::from_le_bytes(pair));
-                }
-                Ok(BrickData::U16(out))
-            }
-        }
+        let (decoded, valid_mask) = if record.is_masked_boundary() {
+            let (s, m) = decode_boundary_brick_bytes(&encoded, self.manifest.intensity_type)?;
+            (s, Some(m))
+        } else {
+            (
+                decode_brick_bytes(&encoded, self.manifest.intensity_type)?,
+                None,
+            )
+        };
+        Ok(decode_to_brick_data(
+            self.manifest.intensity_type,
+            decoded,
+            valid_mask,
+        ))
     }
 
     fn shard_path(&self, shard_id: u32) -> PathBuf {
@@ -188,6 +248,29 @@ impl PackageReader {
         cache.order.push_back(shard_id);
         cache.files.insert(shard_id, Arc::clone(&opened));
         Ok(opened)
+    }
+}
+
+fn decode_to_brick_data(
+    intensity_type: IntensityType,
+    decoded: Vec<u8>,
+    valid_mask: Option<Vec<u32>>,
+) -> BrickData {
+    match intensity_type {
+        IntensityType::U8 => BrickData::U8 {
+            voxels: decoded,
+            valid_mask,
+        },
+        IntensityType::U16 => {
+            let mut out = Vec::with_capacity(decoded.len() / 2);
+            for &pair in decoded.as_chunks::<2>().0 {
+                out.push(u16::from_le_bytes(pair));
+            }
+            BrickData::U16 {
+                voxels: out,
+                valid_mask,
+            }
+        }
     }
 }
 
@@ -260,46 +343,38 @@ impl PackageWriter {
         Ok(())
     }
 
-    pub fn write_precompressed_brick(
+    pub fn write_encoded_brick(
         &mut self,
         key: BrickKey,
-        encoded: Option<&[u8]>,
-        min_val: u16,
-        max_val: u16,
+        payload: &EncodedBrickPayload,
     ) -> Result<(), FormatError> {
         let grid = self.manifest.levels[key.lod as usize].brick_grid_xyz();
         let idx = key.linear_index(grid) as usize;
-        let record = match encoded {
-            None => BrickRecord::constant(min_val),
-            Some(bytes) => {
-                if self.current_shard_writer.is_some()
-                    && self.current_shard_offset > 0
-                    && self.current_shard_offset + bytes.len() as u64 > self.target_shard_bytes
-                {
-                    self.start_new_shard()?;
-                }
-                if self.current_shard_writer.is_none() {
-                    let shard_path = self
-                        .temp_dir
-                        .join("shards")
-                        .join(format!("s{:06}.bin", self.current_shard_id));
-                    let file =
-                        File::create(&shard_path).map_err(|e| FormatError::io(&shard_path, e))?;
-                    self.current_shard_writer = Some(BufWriter::with_capacity(256 * 1024, file));
-                    self.current_shard_offset = 0;
-                }
-                let offset = self.current_shard_offset;
-                let writer = self.current_shard_writer.as_mut().expect("shard writer");
-                writer
-                    .write_all(bytes)
-                    .map_err(|e| FormatError::io(&self.temp_dir, e))?;
-                self.current_shard_offset += bytes.len() as u64;
-                BrickRecord {
-                    shard_id: self.current_shard_id,
-                    offset,
-                    compressed_len: bytes.len() as u32,
-                    min_val,
-                    max_val,
+        let record = match payload.kind {
+            EncodedBrickKind::Void => BrickRecord::void(),
+            EncodedBrickKind::Constant => BrickRecord::constant(payload.min_val),
+            EncodedBrickKind::AllValid | EncodedBrickKind::Boundary => {
+                let bytes = payload.bytes.as_deref().ok_or_else(|| {
+                    FormatError::Codec("missing bytes for non-constant brick".to_string())
+                })?;
+                assert!(bytes.len() <= BRICK_LEN_MASK as usize);
+                let (shard_id, offset) = self.append_shard_bytes(bytes)?;
+                if payload.kind == EncodedBrickKind::Boundary {
+                    BrickRecord::with_boundary_len(
+                        shard_id,
+                        offset,
+                        bytes.len() as u32,
+                        payload.min_val,
+                        payload.max_val,
+                    )
+                } else {
+                    BrickRecord {
+                        shard_id,
+                        offset,
+                        compressed_len: bytes.len() as u32,
+                        min_val: payload.min_val,
+                        max_val: payload.max_val,
+                    }
                 }
             }
         };
@@ -311,24 +386,39 @@ impl PackageWriter {
         Ok(())
     }
 
+    fn append_shard_bytes(&mut self, bytes: &[u8]) -> Result<(u32, u64), FormatError> {
+        if self.current_shard_writer.is_some()
+            && self.current_shard_offset > 0
+            && self.current_shard_offset + bytes.len() as u64 > self.target_shard_bytes
+        {
+            self.start_new_shard()?;
+        }
+        if self.current_shard_writer.is_none() {
+            let shard_path = self
+                .temp_dir
+                .join("shards")
+                .join(format!("s{:06}.bin", self.current_shard_id));
+            let file = File::create(&shard_path).map_err(|e| FormatError::io(&shard_path, e))?;
+            self.current_shard_writer = Some(BufWriter::with_capacity(256 * 1024, file));
+            self.current_shard_offset = 0;
+        }
+        let offset = self.current_shard_offset;
+        let writer = self.current_shard_writer.as_mut().expect("shard writer");
+        writer
+            .write_all(bytes)
+            .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+        self.current_shard_offset += bytes.len() as u64;
+        Ok((self.current_shard_id, offset))
+    }
+
     pub fn write_brick_u8(&mut self, key: BrickKey, voxels: &[u8]) -> Result<(), FormatError> {
         let encoded = encode_brick_u8(voxels, self.zstd_level)?;
-        self.write_precompressed_brick(
-            key,
-            encoded.bytes.as_deref(),
-            encoded.min_val,
-            encoded.max_val,
-        )
+        self.write_encoded_brick(key, &encoded)
     }
 
     pub fn write_brick_u16(&mut self, key: BrickKey, voxels: &[u16]) -> Result<(), FormatError> {
         let encoded = encode_brick_u16(voxels, self.zstd_level)?;
-        self.write_precompressed_brick(
-            key,
-            encoded.bytes.as_deref(),
-            encoded.min_val,
-            encoded.max_val,
-        )
+        self.write_encoded_brick(key, &encoded)
     }
 
     pub fn temp_dir(&self) -> &Path {
@@ -352,6 +442,9 @@ impl PackageWriter {
             .get(&(key.t, key.c, key.lod))
             .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
         let record = recs[idx];
+        if record.is_void() {
+            return Ok(BrickData::Void);
+        }
         if record.is_constant() {
             return Ok(BrickData::Constant(record.min_val));
         }
@@ -360,20 +453,23 @@ impl PackageWriter {
             .join("shards")
             .join(format!("s{:06}.bin", record.shard_id));
         let file = File::open(&shard_path).map_err(|e| FormatError::io(&shard_path, e))?;
-        let mut encoded = vec![0u8; record.compressed_len as usize];
+        let mut encoded = vec![0u8; record.payload_len() as usize];
         read_exact_at(&file, &mut encoded, record.offset)
             .map_err(|e| FormatError::io(&shard_path, e))?;
-        let decoded = decode_brick_bytes(&encoded, self.manifest.intensity_type)?;
-        match self.manifest.intensity_type {
-            IntensityType::U8 => Ok(BrickData::U8(decoded)),
-            IntensityType::U16 => {
-                let mut out = Vec::with_capacity(decoded.len() / 2);
-                for &pair in decoded.as_chunks::<2>().0 {
-                    out.push(u16::from_le_bytes(pair));
-                }
-                Ok(BrickData::U16(out))
-            }
-        }
+        let (decoded, valid_mask) = if record.is_masked_boundary() {
+            let (s, m) = decode_boundary_brick_bytes(&encoded, self.manifest.intensity_type)?;
+            (s, Some(m))
+        } else {
+            (
+                decode_brick_bytes(&encoded, self.manifest.intensity_type)?,
+                None,
+            )
+        };
+        Ok(decode_to_brick_data(
+            self.manifest.intensity_type,
+            decoded,
+            valid_mask,
+        ))
     }
 
     pub fn finish(

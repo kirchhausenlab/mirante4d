@@ -1,4 +1,6 @@
-use crate::atlas::{ENTRY_EMPTY, ENTRY_RESIDENT, GpuPageTable};
+use crate::atlas::{
+    ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID, GpuPageTable,
+};
 use crate::context::GpuContext;
 use bytemuck::{Pod, Zeroable};
 
@@ -118,8 +120,15 @@ impl DirectBrickDir {
                 let ry = by - oy;
                 let rz = bz - oz;
                 let idx = c * stride + (rz * gy + ry) * gx + rx;
+                let packed_flags = match e.flags {
+                    ENTRY_RESIDENT => (1u32 << 30) | (e.page_slot & 0x3FFF_FFFF),
+                    ENTRY_CONSTANT => 2u32 << 30,
+                    ENTRY_VOID => (2u32 << 30) | 1u32,
+                    ENTRY_RESIDENT_MASKED => (3u32 << 30) | (e.page_slot & 0x3FFF_FFFF),
+                    _ => 0u32,
+                };
                 table[idx] = DirectDirEntry {
-                    flags_page_slot: (e.flags << 30) | (e.page_slot & 0x3FFF_FFFF),
+                    flags_page_slot: packed_flags,
                     min_max: e.min_max,
                 };
             }

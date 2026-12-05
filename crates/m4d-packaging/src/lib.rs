@@ -1,4 +1,5 @@
 mod background;
+mod background_flood;
 mod calibration;
 mod error;
 mod hierarchy;
@@ -8,7 +9,8 @@ mod source;
 mod tiff_source;
 
 pub use background::{
-    BackgroundReplacementConfig, ResolvedSeed, SparseBackgroundMask, resolve_background_seeds,
+    BackgroundMaskConfig, BrickBackgroundMask, DetectedPaddingCandidate, MaskBrickKind,
+    ResolvedSeed, detect_border_padding, resolve_background_seeds,
 };
 pub use calibration::ChannelCalibration;
 pub use error::PackagingError;

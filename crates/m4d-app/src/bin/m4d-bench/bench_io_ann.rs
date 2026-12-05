@@ -110,7 +110,7 @@ pub fn bench_brick_io(gpu: &GpuContext, pkg: &Path, filter: Option<&str>) -> Vec
                         bz,
                     };
                     let rec = reader.lookup_brick(k).unwrap();
-                    if !rec.is_constant() {
+                    if rec.needs_atlas_slot() {
                         keys.push((k, rec.min_val, rec.max_val));
                     }
                 }
@@ -122,8 +122,9 @@ pub fn bench_brick_io(gpu: &GpuContext, pkg: &Path, filter: Option<&str>) -> Vec
     let total_mib = (keys.len() as f64) * bytes_per_brick / (1024.0 * 1024.0);
     let mut decoded_bricks = Vec::with_capacity(keys.len());
     for &(k, lo, hi) in &keys {
-        let bytes = reader.read_brick_raw_bytes(k).unwrap().unwrap();
-        decoded_bricks.push((k, bytes, lo, hi));
+        if let Some(raw) = reader.read_brick_raw_bytes(k).unwrap() {
+            decoded_bricks.push((k, raw.scalar, raw.valid_mask, lo, hi));
+        }
     }
 
     let mut out = Vec::new();
@@ -132,7 +133,7 @@ pub fn bench_brick_io(gpu: &GpuContext, pkg: &Path, filter: Option<&str>) -> Vec
         for _ in 0..5 {
             let t0 = Instant::now();
             for &(k, _, _) in &keys {
-                let _ = reader.read_brick_raw_bytes(k).unwrap().unwrap();
+                let _ = reader.read_brick_raw_bytes(k).unwrap();
             }
             pass_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -159,8 +160,10 @@ pub fn bench_brick_io(gpu: &GpuContext, pkg: &Path, filter: Option<&str>) -> Vec
         {
             let mut warmup_atlas =
                 ScalarAtlas::new(gpu, manifest.intensity_type, 256 * 1024 * 1024).unwrap();
-            for (k, bytes, lo, hi) in &decoded_bricks {
-                warmup_atlas.upload_brick(gpu, *k, bytes, *lo, *hi).unwrap();
+            for (k, bytes, mask, lo, hi) in &decoded_bricks {
+                warmup_atlas
+                    .upload_brick(gpu, *k, bytes, mask.as_deref(), *lo, *hi)
+                    .unwrap();
             }
             gpu.wait_idle();
         }
@@ -169,8 +172,10 @@ pub fn bench_brick_io(gpu: &GpuContext, pkg: &Path, filter: Option<&str>) -> Vec
             let mut atlas =
                 ScalarAtlas::new(gpu, manifest.intensity_type, 256 * 1024 * 1024).unwrap();
             let t0 = Instant::now();
-            for (k, bytes, lo, hi) in &decoded_bricks {
-                atlas.upload_brick(gpu, *k, bytes, *lo, *hi).unwrap();
+            for (k, bytes, mask, lo, hi) in &decoded_bricks {
+                atlas
+                    .upload_brick(gpu, *k, bytes, mask.as_deref(), *lo, *hi)
+                    .unwrap();
             }
             gpu.wait_idle();
             up_ms.push(t0.elapsed().as_secs_f64() * 1000.0);

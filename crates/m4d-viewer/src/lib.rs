@@ -5,6 +5,7 @@ mod brick_cache;
 mod camera_state;
 mod commands;
 mod compile;
+mod compile_lod;
 mod focus;
 mod playback;
 mod residency;
@@ -21,9 +22,12 @@ pub use annotations_edit::FillSeedRequest;
 pub use camera_state::{OrbitCameraState, SliceGroupState, orientation_from_angles};
 pub use commands::{CommandEffects, ViewerCommand, apply_command};
 pub use compile::{
-    FrameBrickPlan, FramePlanOptions, PanelViewports, PlanBrickCache, SliceLodOptions,
-    VolumeLodOptions, choose_coarse_base_lod, choose_slice_lod, choose_volume_lod,
-    collect_slice_bricks, compile_frame_plan, compile_frame_plan_cached,
+    FrameBrickPlan, FramePlanOptions, PanelViewports, PlanBrickCache, collect_slice_bricks,
+    compile_frame_plan, compile_frame_plan_cached,
+};
+pub use compile_lod::{
+    SliceLodOptions, VolumeLodOptions, choose_coarse_base_lod, choose_slice_lod, choose_volume_lod,
+    compute_ideal_2d_lod,
 };
 pub use focus::{
     FocusRoiEstimate, default_focus_half_extent_norm, estimate_focus_roi,

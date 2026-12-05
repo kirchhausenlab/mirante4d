@@ -763,7 +763,14 @@ fn direct_brick_dir_nonzero_origin_and_focus_box_wireframe_match_oracle() {
     let raw = reader.read_brick_raw_bytes(key).unwrap().unwrap();
     let slot = sub_renderer
         .atlas_mut()
-        .upload_brick(gpu, key, &raw, rec.min_val, rec.max_val)
+        .upload_brick(
+            gpu,
+            key,
+            &raw.scalar,
+            raw.valid_mask.as_deref(),
+            rec.min_val,
+            rec.max_val,
+        )
         .unwrap();
     sub_renderer.update_page_table(
         gpu,

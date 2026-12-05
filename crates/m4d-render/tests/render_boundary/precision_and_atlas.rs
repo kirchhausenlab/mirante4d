@@ -46,7 +46,9 @@ fn budget_scaled_atlas_upload_and_high_coordinate_page_table_lookup() {
         by: 40000,
         bz: 30000,
     };
-    let s0 = atlas.upload_brick(gpu, k0, &brick_bytes, 0, 1234).unwrap();
+    let s0 = atlas
+        .upload_brick(gpu, k0, &brick_bytes, None, 0, 1234)
+        .unwrap();
     assert_eq!(atlas.allocated_pages(), 1);
     assert_eq!(atlas.resident_count(), 1);
     assert_eq!(s0.page, 0);

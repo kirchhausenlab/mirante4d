@@ -1,7 +1,8 @@
-use crate::compile::{
-    FrameBrickPlan, PlanBrickCache, SliceLodOptions, VolumeLodOptions, choose_coarse_base_lod,
-    choose_resident_tail_floor_with_counts, choose_slice_lod, choose_volume_lod_for_views,
-    collect_slice_bricks,
+use crate::compile::{FrameBrickPlan, PlanBrickCache};
+use crate::compile_lod::{
+    SharedSliceOptions, choose_coarse_base_lod_for_budget, choose_resident_tail_floor_with_counts,
+    choose_shared_slice_lod, choose_volume_lod_for_views_with_budget, compute_extra_3d_per_lod,
+    leftover_3d_slot_budget,
 };
 use crate::focus::focus_bounds_signature;
 use crate::playback::{PlaybackPhase, PlaybackPreference};
@@ -10,6 +11,7 @@ use crate::session::ViewerSession;
 use crate::state::ViewerState;
 use m4d_format::{BrickKey, PackageReader};
 use m4d_render::{CameraView, GpuContext, SlicePlane, VolumeRenderer};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +32,7 @@ pub struct StereoResidencyReport {
     pub volume_lod: u32,
     pub resident_volume_lod: Option<u32>,
     pub slice_lod: Option<u32>,
-    pub seg_label_lods: Option<(u32, u32)>,
+    pub seg_label_lods: Option<(Option<u32>, Option<u32>)>,
     pub displayed_timepoint: u32,
     pub playback_phase: PlaybackPhase,
     pub page_table_rebuilt: bool,
@@ -65,61 +67,61 @@ pub fn compile_stereo_frame_plan_cached(
     let focus_sig = focus_bounds_signature(manifest, focus_bounds);
     brick_cache.ensure(reader, opts.timepoint, &visible_channels, focus_bounds);
 
-    let (coarse_lod, coarse_bricks) = if !visible_channels.is_empty() && manifest.levels.len() > 1 {
-        let clod = choose_coarse_base_lod(manifest, visible_channels.len());
-        let bricks =
-            brick_cache.full_level_bricks(manifest, opts.timepoint, clod, &visible_channels);
-        (Some(clod), bricks)
-    } else {
-        (None, Arc::new(Vec::new()))
-    };
-
     let mut slice_visible = [false; 3];
     let mut slice_lods = [0u32; 3];
     let mut slice_bricks: [Vec<BrickKey>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut shared_slice_lod: Option<u32> = None;
+    let mut slice_non_const_keys = HashSet::new();
 
     if let Some(plane) = opts.slice_plane
         && plane.viewport[0] > 0
         && plane.viewport[1] > 0
     {
         slice_visible[0] = true;
-        let lod = choose_slice_lod(
+        let sel = choose_shared_slice_lod(
             reader,
-            plane,
+            &[*plane],
             &visible_channels,
-            SliceLodOptions {
+            &SharedSliceOptions {
                 timepoint: opts.timepoint,
                 atlas_slot_capacity: opts.atlas_slot_capacity,
                 show_3d: true,
                 is_playing: opts.is_playing,
+                quality_preference: opts.quality_preference,
                 horizon_frames: opts.horizon_frames,
+                non_const_per_lod: brick_cache.non_const_counts(),
+                focus_bounds,
             },
         );
-        slice_lods[0] = lod;
-        if !visible_channels.is_empty() {
-            collect_slice_bricks(
-                manifest,
-                plane,
-                opts.timepoint,
-                lod,
-                &visible_channels,
-                &mut slice_bricks[0],
-            );
-        }
+        shared_slice_lod = Some(sel.lod);
+        slice_lods[0] = sel.lod;
+        slice_bricks[0] = sel.per_plane_bricks.into_iter().next().unwrap_or_default();
+        slice_non_const_keys = sel.unique_non_const_keys;
     }
+    let slice_non_const_slots = slice_non_const_keys.len();
 
-    let volume_lod = choose_volume_lod_for_views(
+    let extra_3d = compute_extra_3d_per_lod(
         manifest,
         brick_cache.non_const_counts(),
+        shared_slice_lod,
+        &slice_non_const_keys,
+        focus_bounds,
+    );
+    let min_3d_extra = extra_3d.last().copied().unwrap_or(0);
+    let usable_for_3d = leftover_3d_slot_budget(
+        opts.atlas_slot_capacity,
+        slice_non_const_slots,
+        min_3d_extra,
+        opts.is_playing,
+        opts.quality_preference,
+        opts.horizon_frames,
+    );
+    let volume_lod = choose_volume_lod_for_views_with_budget(
+        manifest,
+        &extra_3d,
         &opts.eye_views,
-        VolumeLodOptions {
-            atlas_slot_capacity: opts.atlas_slot_capacity,
-            timepoint: opts.timepoint,
-            is_playing: opts.is_playing,
-            quality_preference: opts.quality_preference,
-            horizon_frames: opts.horizon_frames,
-            previous_lod: opts.previous_volume_lod,
-        },
+        usable_for_3d,
+        opts.previous_volume_lod,
         focus_bounds,
     );
 
@@ -135,12 +137,11 @@ pub fn compile_stereo_frame_plan_cached(
         Arc::new(Vec::new())
     };
 
+    let leftover_for_tail = opts
+        .atlas_slot_capacity
+        .saturating_sub(slice_non_const_slots);
     let tail_floor = if !visible_channels.is_empty() {
-        choose_resident_tail_floor_with_counts(
-            brick_cache.non_const_counts(),
-            opts.atlas_slot_capacity,
-            opts.is_playing,
-        )
+        choose_resident_tail_floor_with_counts(&extra_3d, leftover_for_tail, opts.is_playing)
     } else {
         None
     };
@@ -160,6 +161,29 @@ pub fn compile_stereo_frame_plan_cached(
         }
     }
 
+    let (coarse_lod, coarse_bricks) = if opts.is_playing
+        || visible_channels.is_empty()
+        || manifest.levels.len() <= 1
+    {
+        (None, Arc::new(Vec::new()))
+    } else {
+        let clod = choose_coarse_base_lod_for_budget(
+            manifest,
+            visible_channels.len(),
+            opts.atlas_slot_capacity,
+        );
+        if clod > volume_lod
+            || shared_slice_lod.is_some_and(|slod| slod < clod)
+            || focus_bounds.is_some()
+        {
+            let bricks =
+                brick_cache.full_level_bricks(manifest, opts.timepoint, clod, &visible_channels);
+            (Some(clod), bricks)
+        } else {
+            (None, Arc::new(Vec::new()))
+        }
+    };
+
     FrameBrickPlan {
         timepoint: opts.timepoint,
         visible_channels,
@@ -169,6 +193,7 @@ pub fn compile_stereo_frame_plan_cached(
         slice_visible,
         slice_lods,
         slice_bricks,
+        slice_non_const_slots,
         show_3d: true,
         volume_lod,
         volume_bricks,
@@ -307,17 +332,15 @@ impl ViewerSession {
             self.state.mark_all_dirty();
             needs_redraw = true;
         }
-        let desired_seg_2d = if vr_slice_plane.is_some() {
-            pub_report.published_slice_lods[0]
-        } else {
-            pub_report.published_volume_lod
-        };
+        let desired_seg_2d =
+            current_plan.slice_visible[0].then_some(pub_report.published_slice_lods[0]);
+        let desired_seg_3d = Some(pub_report.published_volume_lod);
         if self.annotations.sync_labels_to_gpu(
             gpu,
             renderer,
             displayed_t,
             desired_seg_2d,
-            pub_report.published_volume_lod,
+            desired_seg_3d,
         ) {
             self.state.mark_all_dirty();
             needs_redraw = true;
@@ -344,7 +367,7 @@ impl ViewerSession {
             residency: pub_report.stats,
             volume_lod: pub_report.published_volume_lod,
             resident_volume_lod: pub_report.resident_volume_lod,
-            slice_lod: vr_slice_plane.map(|_| pub_report.published_slice_lods[0]),
+            slice_lod: current_plan.slice_visible[0].then_some(pub_report.published_slice_lods[0]),
             seg_label_lods: self.annotations.active_label_lods(),
             displayed_timepoint: displayed_t,
             playback_phase: self.playback.phase(),

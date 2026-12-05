@@ -47,6 +47,15 @@ pub struct ModalState {
     pub confirm: Option<ConfirmAction>,
 }
 
+impl ModalState {
+    pub fn has_blocking_modal(&self) -> bool {
+        self.copy_seg.is_some()
+            || self.export_tiff.is_some()
+            || self.import_from_seg.is_some()
+            || self.confirm.is_some()
+    }
+}
+
 pub enum ModalOutput {
     ExportTiffPickFile {
         first_t: u32,

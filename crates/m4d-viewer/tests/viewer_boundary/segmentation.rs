@@ -125,7 +125,7 @@ fn resident_tail_avoids_reloads_and_sparse_labels_never_bleed_into_empty_chunks(
         now,
         Duration::from_millis(50),
     );
-    assert_eq!(rep_lbl.seg_label_lods, Some((0, 0)));
+    assert_eq!(rep_lbl.seg_label_lods, Some((Some(0), Some(0))));
 
     let xy_px = t_xy.read_rgba8(gpu).unwrap();
     let plane_xy = session.state().slices.to_slice_plane(PanelKind::Xy, vps.xy);
@@ -280,15 +280,15 @@ fn multi_lod_segmentation_gpu_sync_and_hidden_intensity_3d_label_picking() {
     session.annotations_mut().select_seg_channel(seg_ch.id);
     session.mark_all_dirty();
 
-    let t_xy = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
-    let t_xz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
-    let t_yz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_xy = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
     let t_3d = OffscreenTarget::new(gpu, 64, 64, true).unwrap();
     let targets = [&t_xy, &t_xz, &t_yz, &t_3d];
     let vps = PanelViewports {
-        xy: [64, 64],
-        xz: [64, 64],
-        yz: [64, 64],
+        xy: [128, 128],
+        xz: [128, 128],
+        yz: [128, 128],
         vol3d: [64, 64],
     };
     session.dispatch(ViewerCommand::Zoom3D { factor: 2.5 });
@@ -303,9 +303,10 @@ fn multi_lod_segmentation_gpu_sync_and_hidden_intensity_3d_label_picking() {
     assert_eq!(rep.slice_lods[0], 0);
     assert_eq!(rep.volume_lod, 1);
 
-    let c = (32 * 64 + 32) * 4;
+    let c_xy = (64 * 128 + 64) * 4;
     let px_xy = t_xy.read_rgba8(gpu).unwrap();
-    assert!(px_xy[c].max(px_xy[c + 1]).max(px_xy[c + 2]) > 80);
+    assert!(px_xy[c_xy].max(px_xy[c_xy + 1]).max(px_xy[c_xy + 2]) > 80);
+    let c = (32 * 64 + 32) * 4;
     let px_3d = t_3d.read_rgba8(gpu).unwrap();
     assert!(px_3d[c].max(px_3d[c + 1]).max(px_3d[c + 2]) > 80);
 

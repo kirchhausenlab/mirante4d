@@ -11,8 +11,12 @@ struct DecodeRequest {
 }
 
 pub(crate) enum CachedPayload {
+    Void,
     Constant(u16),
-    RawBytes(Arc<[u8]>),
+    RawBytes {
+        scalar: Arc<[u8]>,
+        valid_mask: Option<Arc<[u32]>>,
+    },
 }
 
 struct DecodeResult {
@@ -68,6 +72,21 @@ impl BrickCache {
                     let Ok(rec) = rdr.lookup_brick(req.key) else {
                         continue;
                     };
+                    if rec.is_void() {
+                        if tx
+                            .send(DecodeResult {
+                                key: req.key,
+                                payload: CachedPayload::Void,
+                                min_val: 0,
+                                max_val: 0,
+                                byte_size: 16,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     if rec.is_constant() {
                         let v = rec.min_val;
                         if tx
@@ -84,12 +103,16 @@ impl BrickCache {
                         }
                         continue;
                     }
-                    if let Ok(Some(bytes)) = rdr.read_brick_raw_bytes(req.key) {
-                        let byte_size = bytes.len();
+                    if let Ok(Some(raw)) = rdr.read_brick_raw_bytes(req.key) {
+                        let mask_bytes = raw.valid_mask.as_ref().map_or(0, |m| m.len() * 4);
+                        let byte_size = raw.scalar.len() + mask_bytes;
                         if tx
                             .send(DecodeResult {
                                 key: req.key,
-                                payload: CachedPayload::RawBytes(bytes.into()),
+                                payload: CachedPayload::RawBytes {
+                                    scalar: raw.scalar.into(),
+                                    valid_mask: raw.valid_mask.map(Into::into),
+                                },
                                 min_val: rec.min_val,
                                 max_val: rec.max_val,
                                 byte_size,
@@ -153,12 +176,16 @@ impl BrickCache {
             if self.cache.contains_key(&key) || self.in_flight.contains(&key) {
                 continue;
             }
-            if let Ok(rec) = self.reader.lookup_brick(key)
-                && rec.is_constant()
-            {
-                let v = rec.min_val;
-                self.insert_cached(key, CachedPayload::Constant(v), v, v, 16);
-                continue;
+            if let Ok(rec) = self.reader.lookup_brick(key) {
+                if rec.is_void() {
+                    self.insert_cached(key, CachedPayload::Void, 0, 0, 16);
+                    continue;
+                }
+                if rec.is_constant() {
+                    let v = rec.min_val;
+                    self.insert_cached(key, CachedPayload::Constant(v), v, v, 16);
+                    continue;
+                }
             }
             if self.in_flight.len() < 1024 {
                 self.in_flight.insert(key);
@@ -192,11 +219,11 @@ impl BrickCache {
 
     pub(crate) fn is_non_constant_key(&self, key: BrickKey) -> bool {
         if let Some(c) = self.cache.get(&key) {
-            return matches!(c.payload, CachedPayload::RawBytes(_));
+            return matches!(c.payload, CachedPayload::RawBytes { .. });
         }
         self.reader
             .lookup_brick(key)
-            .is_ok_and(|rec| !rec.is_constant())
+            .is_ok_and(|rec| rec.needs_atlas_slot())
     }
 
     pub(crate) fn evict_ram_to_budget(&mut self, pinned: &HashSet<BrickKey>) {
@@ -251,27 +278,37 @@ impl BrickCache {
             let Some(cached) = self.cache.get(&key) else {
                 continue;
             };
-            return Some(match &cached.payload {
-                CachedPayload::Constant(v) => f32::from(*v),
-                CachedPayload::RawBytes(bytes) => {
-                    let lx = (lvx % BRICK_CORE_DIM) as usize + 1;
-                    let ly = (lvy % BRICK_CORE_DIM) as usize + 1;
-                    let lz = (lvz % BRICK_CORE_DIM) as usize + 1;
+            match &cached.payload {
+                CachedPayload::Void => return None,
+                CachedPayload::Constant(v) => return Some(f32::from(*v)),
+                CachedPayload::RawBytes { scalar, valid_mask } => {
+                    let cx = (lvx % BRICK_CORE_DIM) as usize;
+                    let cy = (lvy % BRICK_CORE_DIM) as usize;
+                    let cz = (lvz % BRICK_CORE_DIM) as usize;
+                    if let Some(mask) = valid_mask {
+                        let bit = (cz * 64 + cy) * 64 + cx;
+                        if (mask[bit >> 5] & (1u32 << (bit & 31))) == 0 {
+                            return None;
+                        }
+                    }
+                    let lx = cx + 1;
+                    let ly = cy + 1;
+                    let lz = cz + 1;
                     let idx = (lz * 66 + ly) * 66 + lx;
-                    if is_u16 {
+                    return Some(if is_u16 {
                         let off = idx * 2;
-                        if off + 1 < bytes.len() {
-                            f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+                        if off + 1 < scalar.len() {
+                            f32::from(u16::from_le_bytes([scalar[off], scalar[off + 1]]))
                         } else {
                             0.0
                         }
-                    } else if idx < bytes.len() {
-                        f32::from(bytes[idx])
+                    } else if idx < scalar.len() {
+                        f32::from(scalar[idx])
                     } else {
                         0.0
-                    }
+                    });
                 }
-            });
+            }
         }
         None
     }

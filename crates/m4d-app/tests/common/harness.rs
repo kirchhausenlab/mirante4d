@@ -31,6 +31,7 @@ pub struct E2eApp {
     pub height: u32,
     pub clock: Instant,
     pub last_texts: Vec<(String, Rect)>,
+    pub last_clipped_texts: Vec<(String, Rect, Rect)>,
     pub last_accessible: Vec<(String, Rect)>,
     last_pointer: Option<Pos2>,
 }
@@ -63,6 +64,7 @@ impl E2eApp {
             height,
             clock: Instant::now(),
             last_texts: Vec::new(),
+            last_clipped_texts: Vec::new(),
             last_accessible: Vec::new(),
             last_pointer: None,
         }
@@ -117,8 +119,14 @@ impl E2eApp {
         });
 
         self.last_texts.clear();
+        self.last_clipped_texts.clear();
         for cs in &full_output.shapes {
+            let before = self.last_texts.len();
             collect_texts(&cs.shape, &mut self.last_texts);
+            for (text, rect) in &self.last_texts[before..] {
+                self.last_clipped_texts
+                    .push((text.clone(), *rect, cs.clip_rect));
+            }
         }
         self.last_accessible.clear();
         if let Some(ref update) = full_output.platform_output.accesskit_update {
@@ -197,6 +205,17 @@ impl E2eApp {
 
     pub fn panel_center(&self, kind: PanelKind) -> Pos2 {
         self.panel_rect(kind).center()
+    }
+
+    pub fn find_unclipped_exact_text(&self, exact: &str) -> Option<(Rect, Rect)> {
+        self.last_clipped_texts
+            .iter()
+            .find(|(t, rect, clip)| {
+                t == exact
+                    && rect.intersect(*clip).height() >= rect.height() * 0.8
+                    && rect.intersect(*clip).width() >= rect.width() * 0.8
+            })
+            .map(|(_, rect, clip)| (*rect, *clip))
     }
 
     pub fn find_exact_text(&self, exact: &str) -> Option<Rect> {
@@ -479,9 +498,29 @@ impl E2eApp {
     }
 
     pub fn drop_file(&mut self, path: PathBuf) {
+        self.drop_files(vec![path]);
+    }
+
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>) {
+        let dropped: Vec<Arc<dyn egui::DroppedFile + Send + Sync>> = paths
+            .into_iter()
+            .map(|p| Arc::new(DroppedPath(p)) as Arc<dyn egui::DroppedFile + Send + Sync>)
+            .collect();
+        let next = self.clock + Duration::from_millis(16);
+        self.step_at(next, Vec::new(), Modifiers::NONE, dropped);
+        self.step();
+    }
+
+    pub fn drop_file_at(&mut self, pos: Pos2, path: PathBuf) {
+        self.last_pointer = Some(pos);
         let df: Arc<dyn egui::DroppedFile + Send + Sync> = Arc::new(DroppedPath(path));
         let next = self.clock + Duration::from_millis(16);
-        self.step_at(next, Vec::new(), Modifiers::NONE, vec![df]);
+        self.step_at(
+            next,
+            vec![Event::PointerMoved(pos)],
+            Modifiers::NONE,
+            vec![df],
+        );
         self.step();
     }
 

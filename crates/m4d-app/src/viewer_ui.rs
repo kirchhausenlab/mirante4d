@@ -21,7 +21,12 @@ pub fn show_viewports(
     now: Instant,
 ) -> ViewportResult {
     let mut result = ViewportResult {
-        viewports: PanelViewports::default(),
+        viewports: PanelViewports {
+            xy: [0, 0],
+            xz: [0, 0],
+            yz: [0, 0],
+            vol3d: [0, 0],
+        },
         panel_rects: [None; 4],
     };
     let mut any_hovered = false;

@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, ThemeMode};
+use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
 use crate::resource_ui::{
     ResourceViewData, show_resource_popover_button, show_resource_usage_block,
@@ -7,7 +8,7 @@ use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
 use crate::widgets::show_memory_controls;
 use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use m4d_format::{Manifest, PackageReader, PhysicalUnit};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct OpenPreviewState {
     pub path: PathBuf,
@@ -24,8 +25,16 @@ impl OpenPreviewState {
     }
 }
 
+#[derive(Default)]
+pub struct OpenDatasetState {
+    pub preview: Option<Box<OpenPreviewState>>,
+    pub error: Option<String>,
+}
+
 pub enum StartAction {
-    OpenDialog,
+    OpenDatasetScreen,
+    BrowsePackage,
+    ClearSelectedPackage,
     PreviewPath(PathBuf),
     LoadPreviewed(PathBuf),
     CancelPreview,
@@ -36,7 +45,7 @@ pub enum StartAction {
 pub fn show_start_screen(
     ui: &mut egui::Ui,
     config: &mut AppConfig,
-    preview: Option<&OpenPreviewState>,
+    open_dataset: Option<&OpenDatasetState>,
     settings_open: &mut bool,
     gpu_name: &str,
     status_error: Option<&str>,
@@ -55,37 +64,25 @@ pub fn show_start_screen(
             if icon_button(ui, theme_icon, 28.0, false, true, theme_tip).clicked() {
                 action = Some(StartAction::ToggleTheme);
             }
-            if icon_button(
+            let settings_popup_id = ui.make_persistent_id("start-memory-settings");
+            let settings_is_open = egui::Popup::is_id_open(ui.ctx(), settings_popup_id);
+            let settings_resp = icon_button(
                 ui,
                 Icon::Settings,
                 28.0,
-                *settings_open,
+                settings_is_open,
                 true,
                 "Memory settings",
-            )
-            .clicked()
-            {
-                *settings_open = !*settings_open;
-            }
-            resource_open = show_resource_popover_button(ui, "start-resources", resources, 28.0);
-        });
-    });
-
-    if *settings_open {
-        resource_open = true;
-        let max_w = ui.available_width().min(420.0);
-        ui.horizontal(|ui| {
-            let pad = (ui.available_width() - max_w).max(0.0);
-            if pad > 0.0 {
-                ui.add_space(pad);
-            }
-            egui::Frame::new()
-                .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width((max_w - 26.0).max(200.0));
+            );
+            let mut settings_shown = false;
+            egui::Popup::from_toggle_button_response(&settings_resp)
+                .id(settings_popup_id)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    settings_shown = true;
+                    let popup_w =
+                        360.0_f32.min((ui.ctx().content_rect().width() - 32.0).max(220.0));
+                    ui.set_width(popup_w);
                     section_heading(ui, "Memory");
                     ui.add_space(4.0);
                     if show_memory_controls(
@@ -99,26 +96,51 @@ pub fn show_start_screen(
                     ui.add_space(6.0);
                     show_resource_usage_block(ui, resources);
                 });
+            *settings_open = settings_shown;
+            if settings_shown {
+                resource_open = true;
+            }
+            if show_resource_popover_button(ui, "start-resources", resources, 28.0) {
+                resource_open = true;
+            }
         });
-        ui.add_space(8.0);
-    }
+    });
 
-    if let Some(prev) = preview {
-        if let Some(act) = show_open_preview(ui, prev, status_error, &pal) {
-            action = Some(act);
-        }
-        return (action, resource_open);
-    }
+    let avail = ui.available_rect_before_wrap();
+    let footer_h = 20.0;
+    let footer_gap = 6.0;
+    let footer_top = (avail.bottom() - footer_h).clamp(avail.top(), avail.bottom());
+    let stage_bottom = (footer_top - footer_gap).max(avail.top());
 
-    let stage_w = ui.available_width().min(640.0);
-    let side_pad = ((ui.available_width() - stage_w) * 0.5).max(0.0);
+    if let Some(open_state) = open_dataset {
+        let stage_w = avail.width().min(720.0);
+        let stage_left = avail.left() + ((avail.width() - stage_w) * 0.5).max(0.0);
+        let stage_rect = Rect::from_min_max(
+            Pos2::new(
+                stage_left,
+                avail.top() + 8.0_f32.min((stage_bottom - avail.top()).max(0.0)),
+            ),
+            Pos2::new(stage_left + stage_w, stage_bottom),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
+            ui.set_clip_rect(stage_rect.intersect(ui.clip_rect()));
+            ui.set_width(stage_w);
+            if let Some(act) = show_open_dataset_screen(ui, open_state, status_error, &pal) {
+                action = Some(act);
+            }
+        });
+    } else {
+        let stage_avail_h = (stage_bottom - avail.top()).max(0.0);
+        let top_pad = 24.0_f32.min(stage_avail_h * 0.06);
+        let stage_w = avail.width().min(640.0);
+        let stage_left = avail.left() + ((avail.width() - stage_w) * 0.5).max(0.0);
+        let stage_rect = Rect::from_min_max(
+            Pos2::new(stage_left, (avail.top() + top_pad).min(stage_bottom)),
+            Pos2::new(stage_left + stage_w, stage_bottom),
+        );
 
-    ui.add_space(28.0);
-    ui.horizontal(|ui| {
-        if side_pad > 0.0 {
-            ui.add_space(side_pad);
-        }
-        ui.vertical(|ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
+            ui.set_clip_rect(stage_rect.intersect(ui.clip_rect()));
             ui.set_width(stage_w);
 
             ui.vertical_centered(|ui| {
@@ -161,7 +183,7 @@ pub fn show_start_screen(
                     });
             }
 
-            ui.add_space(26.0);
+            ui.add_space(24.0);
             let card_gap = 12.0;
             let card_w = ((stage_w - card_gap) * 0.5).max(160.0);
             ui.horizontal(|ui| {
@@ -186,63 +208,127 @@ pub fn show_start_screen(
                 )
                 .clicked()
                 {
-                    action = Some(StartAction::OpenDialog);
+                    action = Some(StartAction::OpenDatasetScreen);
                 }
             });
 
             if !config.recent_packages.is_empty() {
-                ui.add_space(26.0);
-                section_heading(ui, "Recent datasets");
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(pal.surface)
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for path in &config.recent_packages {
-                                    let name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| path.display().to_string());
-                                    ui.horizontal(|ui| {
-                                        if ui.button(&name).clicked() {
-                                            action = Some(StartAction::PreviewPath(path.clone()));
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Load").clicked() {
-                                                    action = Some(StartAction::LoadPreviewed(
-                                                        path.clone(),
-                                                    ));
-                                                }
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(path.display().to_string())
-                                                            .size(11.5)
-                                                            .color(pal.text_muted),
-                                                    )
-                                                    .truncate(),
+                let row_h = (ui.text_style_height(&egui::TextStyle::Button)
+                    + ui.spacing().button_padding.y * 2.0
+                    + 3.0)
+                    .max(ui.spacing().interact_size.y)
+                    .max(25.0);
+                let spacing_y = ui.spacing().item_spacing.y;
+                let visible_rows = config.recent_packages.len().min(6) as f32;
+                let desired_rows_h =
+                    row_h * visible_rows + spacing_y * (visible_rows - 1.0).max(0.0) + 2.0;
+                let heading_chrome = 24.0 + 22.0 + 6.0 + 14.0;
+                let avail_list_h = (ui.available_height() - heading_chrome).max(0.0);
+                if avail_list_h >= row_h {
+                    ui.add_space(24.0);
+                    section_heading(ui, "Recent datasets");
+                    ui.add_space(6.0);
+                    let list_h = desired_rows_h.min(avail_list_h);
+                    egui::Frame::new()
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("recent-datasets-scroll")
+                                .max_height(list_h)
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, path) in config.recent_packages.iter().enumerate() {
+                                        ui.push_id(idx, |ui| {
+                                            let full_path = path.display().to_string();
+                                            let name = path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| full_path.clone());
+                                            ui.horizontal(|ui| {
+                                                ui.set_min_height(row_h);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.small_button("Load").clicked() {
+                                                            action =
+                                                                Some(StartAction::LoadPreviewed(
+                                                                    path.clone(),
+                                                                ));
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(&name)
+                                                                            .truncate(),
+                                                                    )
+                                                                    .on_hover_text(&full_path)
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        StartAction::PreviewPath(
+                                                                            path.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(
+                                                                                    &full_path,
+                                                                                )
+                                                                                .size(11.5)
+                                                                                .color(
+                                                                                    pal.text_muted,
+                                                                                ),
+                                                                            )
+                                                                            .truncate(),
+                                                                        )
+                                                                        .on_hover_text(&full_path);
+                                                                    },
+                                                                );
+                                                            },
+                                                        );
+                                                    },
                                                 );
-                                            },
-                                        );
-                                    });
-                                }
-                            });
-                    });
+                                            });
+                                        });
+                                    }
+                                });
+                        });
+                }
             }
         });
-    });
+    }
 
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.label(RichText::new(gpu_name).size(11.0).color(pal.text_muted));
-    });
+    let footer_rect = Rect::from_min_max(Pos2::new(avail.left(), footer_top), avail.max);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(footer_rect)
+            .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
+        |ui| {
+            ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
+            ui.add(
+                egui::Label::new(RichText::new(gpu_name).size(11.0).color(pal.text_muted))
+                    .truncate(),
+            )
+            .on_hover_text(gpu_name);
+        },
+    );
     (action, resource_open)
 }
 
@@ -298,135 +384,164 @@ fn action_card(
     resp
 }
 
-fn show_open_preview(
+fn show_open_dataset_screen(
     ui: &mut egui::Ui,
-    prev: &OpenPreviewState,
+    open_state: &OpenDatasetState,
     status_error: Option<&str>,
     pal: &UiPalette,
 ) -> Option<StartAction> {
     let mut action = None;
-    let m = &prev.manifest;
-    let stage_w = ui.available_width().min(720.0);
-    let side_pad = ((ui.available_width() - stage_w) * 0.5).max(0.0);
+    let stage_w = ui.available_width();
 
-    ui.horizontal(|ui| {
-        if side_pad > 0.0 {
-            ui.add_space(side_pad);
-        }
-        ui.vertical(|ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("open-dataset-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             ui.set_width(stage_w);
             ui.horizontal(|ui| {
-                ui.label(semibold_text("Open dataset", 18.0).color(pal.text_primary));
+                ui.label(semibold_text("Open a dataset", 18.0).color(pal.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Back").clicked() {
                         action = Some(StartAction::CancelPreview);
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            if let Some(err) = status_error {
-                ui.colored_label(pal.error, err);
-                ui.add_space(6.0);
+            let drop = path_drop_zone(
+                ui,
+                "open-dataset-drop-zone",
+                pal,
+                open_state.preview.as_ref().map(|p| p.path.as_path()),
+                "Drop a .m4d dataset here, or click to browse",
+                true,
+                !ui.is_enabled(),
+            );
+            if drop.browse_clicked {
+                action = Some(StartAction::BrowsePackage);
+            } else if drop.clear_clicked {
+                action = Some(StartAction::ClearSelectedPackage);
             }
 
-            egui::Frame::new()
-                .fill(pal.surface)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::Grid::new("preview-meta")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Dataset name").color(pal.text_secondary));
-                            ui.label(semibold_text(&m.dataset_name, 13.5).color(pal.text_primary));
-                            ui.end_row();
+            if let Some(err) = open_state.error.as_deref().or(status_error) {
+                ui.add_space(8.0);
+                ui.colored_label(pal.error, err);
+            }
 
-                            if !m.dataset_description.trim().is_empty() {
-                                ui.label(RichText::new("Description").color(pal.text_secondary));
-                                ui.label(&m.dataset_description);
+            if let Some(prev) = &open_state.preview {
+                let m = &prev.manifest;
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("preview-meta")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .max_col_width((ui.available_width() - 140.0).max(160.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Dataset name").color(pal.text_secondary));
+                                ui.add(
+                                    egui::Label::new(
+                                        semibold_text(&m.dataset_name, 13.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .wrap(),
+                                );
                                 ui.end_row();
-                            }
 
-                            ui.label(RichText::new("Path").color(pal.text_secondary));
-                            ui.label(
-                                RichText::new(prev.path.display().to_string())
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
-                            ui.end_row();
+                                if !m.dataset_description.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new("Description").color(pal.text_secondary),
+                                    );
+                                    ui.add(egui::Label::new(&m.dataset_description).wrap());
+                                    ui.end_row();
+                                }
 
-                            ui.label(RichText::new("Dimensions XYZ").color(pal.text_secondary));
-                            ui.label(format!(
-                                "{} × {} × {}",
-                                m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2]
-                            ));
-                            ui.end_row();
+                                let path_str = prev.path.display().to_string();
+                                ui.label(RichText::new("Path").color(pal.text_secondary));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&path_str).size(12.0).color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(&path_str);
+                                ui.end_row();
 
-                            ui.label(RichText::new("Timepoints").color(pal.text_secondary));
-                            ui.label(m.timepoint_count.to_string());
-                            ui.end_row();
+                                ui.label(RichText::new("Dimensions XYZ").color(pal.text_secondary));
+                                ui.label(format!(
+                                    "{} × {} × {}",
+                                    m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2]
+                                ));
+                                ui.end_row();
 
-                            ui.label(RichText::new("Voxel spacing XYZ").color(pal.text_secondary));
-                            ui.label(format_spacing(
-                                m.voxel_spacing_micrometers,
-                                m.preferred_physical_unit,
-                            ));
-                            ui.end_row();
-                        });
+                                ui.label(RichText::new("Timepoints").color(pal.text_secondary));
+                                ui.label(m.timepoint_count.to_string());
+                                ui.end_row();
 
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    section_heading(ui, "Channels");
-                    ui.add_space(4.0);
-                    for ch in &m.channels {
-                        ui.horizontal(|ui| {
-                            ui.label(&ch.label);
-                            ui.label(
-                                RichText::new(format!("Intensity ({})", ch.source_type))
-                                    .size(11.5)
-                                    .color(pal.text_muted),
-                            );
-                        });
+                                ui.label(
+                                    RichText::new("Voxel spacing XYZ").color(pal.text_secondary),
+                                );
+                                ui.label(format_spacing(
+                                    m.voxel_spacing_micrometers,
+                                    m.preferred_physical_unit,
+                                ));
+                                ui.end_row();
+                            });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        section_heading(ui, "Channels");
+                        ui.add_space(4.0);
+                        for ch in &m.channels {
+                            ui.horizontal(|ui| {
+                                ui.label(&ch.label);
+                                ui.label(
+                                    RichText::new(format!("Intensity ({})", ch.source_type))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        }
+                        for seg in &m.packaged_segmentations {
+                            ui.horizontal(|ui| {
+                                ui.label(&seg.label);
+                                ui.label(
+                                    RichText::new("Segmentation")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        }
+                    });
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [160.0, 34.0],
+                            egui::Button::new(semibold_text("Load dataset", 13.0))
+                                .fill(pal.highlight)
+                                .stroke(Stroke::new(1.0, pal.indicator)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(StartAction::LoadPreviewed(prev.path.clone()));
                     }
-                    for seg in &m.packaged_segmentations {
-                        ui.horizontal(|ui| {
-                            ui.label(&seg.label);
-                            ui.label(
-                                RichText::new("Segmentation")
-                                    .size(11.5)
-                                    .color(pal.text_muted),
-                            );
-                        });
+                    if ui
+                        .add_sized([140.0, 34.0], egui::Button::new("Choose another"))
+                        .clicked()
+                    {
+                        action = Some(StartAction::BrowsePackage);
                     }
                 });
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_sized(
-                        [160.0, 34.0],
-                        egui::Button::new(semibold_text("Load dataset", 13.0))
-                            .fill(pal.highlight)
-                            .stroke(Stroke::new(1.0, pal.indicator)),
-                    )
-                    .clicked()
-                {
-                    action = Some(StartAction::LoadPreviewed(prev.path.clone()));
-                }
-                if ui
-                    .add_sized([140.0, 34.0], egui::Button::new("Choose another"))
-                    .clicked()
-                {
-                    action = Some(StartAction::OpenDialog);
-                }
-            });
+            }
         });
-    });
     action
 }
 
@@ -443,17 +558,4 @@ pub fn format_spacing(spacing_um: Option<[f64; 3]>, unit: Option<PhysicalUnit>) 
         sp[2] * factor,
         u.symbol()
     )
-}
-
-pub fn detect_dropped_package(ctx: &egui::Context) -> Option<PathBuf> {
-    ctx.input(|i| {
-        i.raw.dropped_files.iter().find_map(|f| {
-            let p = f.path();
-            is_m4d_dir(p).then(|| p.to_path_buf())
-        })
-    })
-}
-
-fn is_m4d_dir(p: &Path) -> bool {
-    p.is_dir() && p.join("manifest.json").exists()
 }

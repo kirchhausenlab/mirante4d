@@ -63,6 +63,7 @@ impl RendererPipelines {
                 count: None,
             });
         }
+        atlas_entries.push(storage_ro_entry(5 + MAX_SCALAR_PAGES as u32, frag_comp));
         let atlas_bgl = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

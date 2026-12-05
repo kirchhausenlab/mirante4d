@@ -394,7 +394,7 @@ impl AppUi {
         self.pending_tiff_export = None;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.content = TabContent::Start {
-                open_preview: None,
+                open_dataset: None,
                 import_wizard: Box::default(),
                 settings_open: false,
             };
@@ -571,7 +571,7 @@ impl AppUi {
         let prev = std::mem::replace(
             &mut tab.content,
             TabContent::Start {
-                open_preview: None,
+                open_dataset: None,
                 import_wizard: Box::default(),
                 settings_open: false,
             },

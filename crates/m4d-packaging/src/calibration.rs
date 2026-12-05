@@ -1,3 +1,4 @@
+use crate::background::BrickBackgroundMask;
 use crate::error::PackagingError;
 use crate::source::SourceDataset;
 use m4d_format::IntensityType;
@@ -45,18 +46,21 @@ pub fn calibrate_channels(
     source: &SourceDataset,
     target_type: IntensityType,
     native_types: &[String],
+    masks: &[Option<&BrickBackgroundMask>],
     cancel: &AtomicBool,
 ) -> Result<Vec<ChannelCalibration>, PackagingError> {
     let dims = source.dimensions_xyz();
     let nt = source.timepoint_count();
     let nc = source.channel_count();
-    let nz = dims[2];
+    let [nx, ny, nz] = dims;
 
     let mut out = Vec::with_capacity(nc as usize);
     for c in 0..nc {
         if cancel.load(Ordering::Relaxed) {
             return Err(PackagingError::Cancelled);
         }
+        let mask = masks.get(c as usize).copied().flatten();
+        let mask_active = mask.is_some_and(|m| !m.is_empty());
         let jobs: Vec<(u32, u32)> = (0..nt).flat_map(|t| (0..nz).map(move |z| (t, z))).collect();
 
         let reduced = jobs
@@ -67,17 +71,42 @@ pub fn calibrate_channels(
                     if cancel.load(Ordering::Relaxed) {
                         return Err(PackagingError::Cancelled);
                     }
+                    if let Some(m) = mask
+                        && m.slab_all_masked(0, ny, z, z + 1)
+                    {
+                        return Ok((lo, hi, any));
+                    }
                     let plane = source.read_plane_f32(t, c, z)?;
-                    for &v in &plane {
-                        if v.is_finite() {
-                            let fv = f64::from(v);
-                            if fv < lo {
-                                lo = fv;
+                    if !mask_active {
+                        for &v in &plane {
+                            if v.is_finite() {
+                                let fv = f64::from(v);
+                                if fv < lo {
+                                    lo = fv;
+                                }
+                                if fv > hi {
+                                    hi = fv;
+                                }
+                                any = true;
                             }
-                            if fv > hi {
-                                hi = fv;
+                        }
+                    } else {
+                        let m = mask.unwrap();
+                        for y in 0..ny {
+                            let row = &plane[(y * nx) as usize..((y + 1) * nx) as usize];
+                            for (x, &v) in row.iter().enumerate() {
+                                if !v.is_finite() || m.is_masked(x as u32, y, z) {
+                                    continue;
+                                }
+                                let fv = f64::from(v);
+                                if fv < lo {
+                                    lo = fv;
+                                }
+                                if fv > hi {
+                                    hi = fv;
+                                }
+                                any = true;
                             }
-                            any = true;
                         }
                     }
                     Ok((lo, hi, any))

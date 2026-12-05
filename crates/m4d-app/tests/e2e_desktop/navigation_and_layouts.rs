@@ -387,6 +387,56 @@ fn clipping_modes_3d_sections_and_screenshot_export() {
         "enabling SetShowSlicePlanes3D must visually render 3D section planes inside Volume3D"
     );
 
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::Orbit3D {
+            dx_px: 55.0,
+            dy_px: 40.0,
+            viewport: [400, 400],
+        });
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetLayout(LayoutMode::Xy3D));
+    app.settle(5);
+    let (_, _, xy3d_sec_px) = app.read_panel_rgba8(PanelKind::Volume3D);
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetLayout(LayoutMode::Xz3D));
+    app.settle(5);
+    let (_, _, xz3d_sec_px) = app.read_panel_rgba8(PanelKind::Volume3D);
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetLayout(LayoutMode::Yz3D));
+    app.settle(5);
+    let (_, _, yz3d_sec_px) = app.read_panel_rgba8(PanelKind::Volume3D);
+    assert!(
+        pixel_diffs(&xy3d_sec_px, &xz3d_sec_px) > 200,
+        "XY+3D and XZ+3D with Sections enabled must overlay only their active 2D slice"
+    );
+    assert!(
+        pixel_diffs(&xy3d_sec_px, &yz3d_sec_px) > 200,
+        "XY+3D and YZ+3D with Sections enabled must overlay only their active 2D slice"
+    );
+    assert!(
+        pixel_diffs(&xz3d_sec_px, &yz3d_sec_px) > 200,
+        "XZ+3D and YZ+3D with Sections enabled must overlay only their active 2D slice"
+    );
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetLayout(LayoutMode::Volume3D));
+    app.settle(5);
+    assert!(app.app.panel_rect(PanelKind::Xy).is_none());
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetLayout(LayoutMode::FourPanelRight));
+    app.settle(5);
+
     let png_out = dir.path().join("shot.png");
     app.dialogs
         .queue

@@ -12,7 +12,10 @@ pub(crate) fn general_body_wgsl() -> String {
     let scalar_lookup = scalar_brick_lookup_wgsl("ch");
     let skip_empty = empty_brick_skip_wgsl();
     let lbl_step = label_step_check_wgsl(true);
-    let sample_packed = sample_packed_brick_wgsl(tv.sample_brk);
+    let sample_packed = sample_packed_brick_wgsl(
+        tv.sample_brk,
+        "if ch.mode == 2u { iso_state = set_iso_code(iso_state, c, 0u); }",
+    );
     let iso_shade = iso_surface_shade_wgsl("sample_t", "prev_code");
     let brk_decls = tv.decls;
     let brk_reset = tv.reset;
@@ -77,7 +80,10 @@ pub(crate) fn general_body_wgsl() -> String {
                         continue;
                     }}
 {scalar_lookup}
-                    if entry.flags == 0u {{
+                    if entry.flags == 0u || entry.flags == 4u {{
+                        if ch.mode == 2u {{
+                            iso_state = set_iso_code(iso_state, c, 0u);
+                        }}
                         continue;
                     }}
                     let b_max = f32(entry.min_max >> 16u) * max_val_inv;
@@ -96,11 +102,11 @@ pub(crate) fn general_body_wgsl() -> String {
                         }}
                     }} else {{
                         let iso_code = (iso_state >> (c * 2u)) & 3u;
-                        if b_max < ch.iso_low && (iso_code == 0u || iso_code == 1u) {{
+                        if entry.flags != 3u && b_max < ch.iso_low && (iso_code == 0u || iso_code == 1u) {{
                             iso_state = set_iso_code(iso_state, c, 1u);
                             continue;
                         }}
-                        if b_min > ch.iso_high && (iso_code == 0u || iso_code == 3u) {{
+                        if entry.flags != 3u && b_min > ch.iso_high && (iso_code == 0u || iso_code == 3u) {{
                             iso_state = set_iso_code(iso_state, c, 3u);
                             continue;
                         }}
@@ -108,10 +114,10 @@ pub(crate) fn general_body_wgsl() -> String {
 
                     brick_any_active = true;
                     var packed = 0u;
-                    if entry.flags == 1u {{
+                    if entry.flags == 1u || entry.flags == 3u {{
                         let page = (entry.page_slot >> 24u) & 7u;
                         let slot = entry.page_slot & 0x007FFFFFu;
-                        packed = (1u << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
+                        packed = (entry.flags << 30u) | ((found_lod & 15u) << 26u) | (page << 23u) | slot;
                         {set_org}
                     }} else {{
                         packed = (2u << 30u) | (entry.min_max & 0xFFFFu);

@@ -76,7 +76,7 @@ impl AnnotationBridge {
         Ok(())
     }
 
-    pub fn active_label_lods(&self) -> Option<(u32, u32)> {
+    pub fn active_label_lods(&self) -> Option<(Option<u32>, Option<u32>)> {
         if self.cached_ch_visible && self.active_seg_channel.is_some() {
             self.synced_label_lods
         } else {
@@ -89,8 +89,8 @@ impl AnnotationBridge {
         gpu: &GpuContext,
         renderer: &mut VolumeRenderer,
         t: u32,
-        desired_2d_lod: u32,
-        desired_3d_lod: u32,
+        desired_2d_lod: Option<u32>,
+        desired_3d_lod: Option<u32>,
     ) -> bool {
         let (Some(seg), Some(ch_id)) = (self.seg.as_mut(), self.active_seg_channel) else {
             self.cached_ch_visible = false;
@@ -134,7 +134,10 @@ impl AnnotationBridge {
         }
 
         let max_lod = self.manifest.levels.len().saturating_sub(1) as u32;
-        let desired_pair = (desired_2d_lod.min(max_lod), desired_3d_lod.min(max_lod));
+        let desired_pair = (
+            desired_2d_lod.map(|l| l.min(max_lod)),
+            desired_3d_lod.map(|l| l.min(max_lod)),
+        );
         let has_stroke_pending = self
             .active_stroke
             .as_ref()
@@ -185,19 +188,21 @@ impl AnnotationBridge {
         }
 
         let (lod_2d, lod_3d) = self.synced_label_lods.unwrap_or(desired_pair);
-        renderer
-            .label_atlas_mut()
-            .set_display_lods(Some(lod_2d), Some(lod_3d));
+        renderer.label_atlas_mut().set_display_lods(lod_2d, lod_3d);
 
-        let active_lods: &[u32] = if lod_2d == lod_3d {
-            &[lod_2d]
-        } else {
-            &[lod_2d, lod_3d]
-        };
+        let mut active_lods = Vec::with_capacity(2);
+        if let Some(l2) = lod_2d {
+            active_lods.push(l2);
+        }
+        if let Some(l3) = lod_3d
+            && !active_lods.contains(&l3)
+        {
+            active_lods.push(l3);
+        }
 
         if self.full_sync_needed {
             renderer.label_atlas_mut().clear(gpu);
-            for &lod in active_lods {
+            for &lod in &active_lods {
                 if let Ok(keys) = seg.list_occupied_chunks_at_lod(ch_id, t, lod) {
                     for key in keys {
                         if let Ok(vox) = seg.read_chunk(key) {
@@ -340,29 +345,48 @@ fn resolve_uniform_label_lods(
     counts: &[usize],
     max_lod: u32,
     atlas_cap: usize,
-    desired_2d: u32,
-    desired_3d: u32,
-) -> (u32, u32) {
-    let mut l2 = desired_2d.min(max_lod);
-    let mut l3 = desired_3d.min(max_lod);
-    loop {
-        let needed = if l2 == l3 {
-            counts.get(l2 as usize).copied().unwrap_or(0)
-        } else {
-            counts.get(l2 as usize).copied().unwrap_or(0)
-                + counts.get(l3 as usize).copied().unwrap_or(0)
-        };
-        if needed <= atlas_cap {
-            return (l2, l3);
+    desired_2d: Option<u32>,
+    desired_3d: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    match (desired_2d, desired_3d) {
+        (None, None) => (None, None),
+        (Some(d2), None) => {
+            let mut l2 = d2.min(max_lod);
+            while l2 < max_lod && counts.get(l2 as usize).copied().unwrap_or(0) > atlas_cap {
+                l2 += 1;
+            }
+            (Some(l2), None)
         }
-        if l2 < l3 && l2 < max_lod {
-            l2 += 1;
-        } else if l3 < max_lod {
-            l3 += 1;
-        } else if l2 < max_lod {
-            l2 += 1;
-        } else {
-            return (l2, l3);
+        (None, Some(d3)) => {
+            let mut l3 = d3.min(max_lod);
+            while l3 < max_lod && counts.get(l3 as usize).copied().unwrap_or(0) > atlas_cap {
+                l3 += 1;
+            }
+            (None, Some(l3))
+        }
+        (Some(d2), Some(d3)) => {
+            let mut l2 = d2.min(max_lod);
+            let mut l3 = d3.min(max_lod);
+            loop {
+                let c2 = counts.get(l2 as usize).copied().unwrap_or(0);
+                let needed = if l2 == l3 {
+                    c2
+                } else {
+                    c2 + counts.get(l3 as usize).copied().unwrap_or(0)
+                };
+                if needed <= atlas_cap {
+                    return (Some(l2), Some(l3));
+                }
+                if l3 < max_lod {
+                    l3 += 1;
+                } else if l2 < l3 && c2 <= atlas_cap {
+                    return (Some(l2), Some(l2));
+                } else if l2 < max_lod {
+                    l2 += 1;
+                } else {
+                    return (Some(l2), Some(l3));
+                }
+            }
         }
     }
 }

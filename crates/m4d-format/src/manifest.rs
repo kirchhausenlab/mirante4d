@@ -8,6 +8,10 @@ pub const BRICK_HALO: u32 = 1;
 pub const BRICK_PAYLOAD_DIM: u32 = BRICK_CORE_DIM + 2 * BRICK_HALO;
 pub const BRICK_PAYLOAD_VOXELS: usize =
     (BRICK_PAYLOAD_DIM as usize) * (BRICK_PAYLOAD_DIM as usize) * (BRICK_PAYLOAD_DIM as usize);
+pub const BRICK_CORE_VOXELS: usize =
+    (BRICK_CORE_DIM as usize) * (BRICK_CORE_DIM as usize) * (BRICK_CORE_DIM as usize);
+pub const BRICK_MASK_WORDS: usize = BRICK_CORE_VOXELS / 32;
+pub const BRICK_MASK_BYTES: usize = BRICK_MASK_WORDS * 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

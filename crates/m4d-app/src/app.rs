@@ -2,12 +2,12 @@ use crate::app_shell::{PanelTargetSlot, draw_hairline, draw_sidebar_tabs};
 use crate::channel_ui::show_channel_panel;
 use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
+use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
 use crate::icons::{Icon, icon_button};
 use crate::modals::{ModalState, show_modals};
 use crate::render_ui::{show_render_tab, show_settings_tab};
 use crate::resource_ui::ResourceViewData;
 use crate::seg_ui::show_seg_panel;
-use crate::start_ui::detect_dropped_package;
 use crate::tabs::{
     DuplicateNotice, TabBarAction, TabConfirmModal, TabContent, TabEntry, show_duplicate_notice,
     show_tab_bar, show_tab_confirm_modal,
@@ -378,10 +378,27 @@ impl AppUi {
             return;
         }
 
-        if !self.vr.is_active()
-            && let Some(dropped) = detect_dropped_package(&ctx)
-        {
-            self.request_open_in_new_tab(gpu, &dropped);
+        let viewer_drop_allowed = !self.vr.is_active()
+            && self.tab_confirm.is_none()
+            && !self.modals.has_blocking_modal()
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|s| s.annotations().recoverable_sessions().is_empty());
+        if viewer_drop_allowed {
+            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                paint_viewer_drop_overlay(&ctx, &pal);
+            }
+            match read_single_drop(&ctx) {
+                SingleDrop::None => {}
+                SingleDrop::Multiple => {
+                    self.status_error = Some("Drop one .m4d dataset at a time".to_string());
+                }
+                SingleDrop::Path(dropped) if is_m4d_dir(&dropped) => {
+                    self.request_open_in_new_tab(gpu, &dropped);
+                }
+                SingleDrop::Path(_) => {}
+            }
         }
 
         if self.vr.is_active() {
@@ -435,6 +452,7 @@ impl AppUi {
             .unwrap_or(1024);
         let mut resource_ui_visible = self.sidebar_tab == SidebarTab::Settings;
 
+        let layout_before = self.session.as_ref().map(|s| s.state().layout);
         if let Some(session) = self.session.as_mut() {
             if !session.annotations().recoverable_sessions().is_empty() {
                 egui::Window::new("Recover Unsaved Session")
@@ -617,7 +635,10 @@ impl AppUi {
         ];
         let mut any_resized = false;
         for (i, slot) in self.panels.iter_mut().enumerate() {
-            if slot.ensure_size(gpu, egui_renderer.as_deref_mut(), sizes[i]) {
+            if sizes[i][0] > 0
+                && sizes[i][1] > 0
+                && slot.ensure_size(gpu, egui_renderer.as_deref_mut(), sizes[i])
+            {
                 any_resized = true;
             }
         }
@@ -627,7 +648,8 @@ impl AppUi {
             .as_ref()
             .map(|s| s.effective_3d_motion_scale(now))
             .unwrap_or(1.0);
-        let use_interactive_3d = motion_scale < 0.999;
+        let use_interactive_3d =
+            motion_scale < 0.999 && self.viewports.vol3d[0] > 0 && self.viewports.vol3d[1] > 0;
         if use_interactive_3d {
             let iw = ((self.viewports.vol3d[0] as f32 * motion_scale).round() as u32).max(1);
             let ih = ((self.viewports.vol3d[1] as f32 * motion_scale).round() as u32).max(1);
@@ -674,8 +696,12 @@ impl AppUi {
             if let Some(rem) = session.motion_settle_remaining(now) {
                 ctx.request_repaint_after(rem);
             }
-            self.needs_repaint =
-                report.needs_repaint || any_resized || switched_res || continuous_keys;
+            let layout_changed = Some(session.state().layout) != layout_before;
+            self.needs_repaint = report.needs_repaint
+                || any_resized
+                || switched_res
+                || continuous_keys
+                || layout_changed;
             self.last_report = report;
         }
     }
