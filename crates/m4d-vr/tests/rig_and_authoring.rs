@@ -227,7 +227,7 @@ fn vr_rig_grab_twist_cancel_offscreen_menu_laser_keyboard_and_slice_gestures() {
     );
 
     let mut slice = VrSliceRig::new(gpu).unwrap();
-    slice.begin_place_gesture();
+    slice.begin_place_gesture(&rig);
     assert!(slice.update_from_hand(&right_hand, true) && slice.is_placing());
     let mut confirm_hand = right_hand;
     confirm_hand.buttons = BTN_TRIGGER;

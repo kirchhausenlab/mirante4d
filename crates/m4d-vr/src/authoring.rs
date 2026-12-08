@@ -35,9 +35,11 @@ pub struct VrAuthoringOutcome {
 pub struct VrAuthoringState {
     prev_right_trigger: bool,
     seg_stroke_active: bool,
+    seg_stroke_timepoint: Option<u32>,
     seg_cancel_latched: bool,
     active_track_drag: Option<(u32, u32)>,
     track_cancel_latched: bool,
+    active_placement_seq: u32,
 }
 
 impl VrAuthoringState {
@@ -45,16 +47,26 @@ impl VrAuthoringState {
         self.seg_stroke_active || self.active_track_drag.is_some()
     }
 
+    pub fn reset_input_state(&mut self) {
+        self.prev_right_trigger = false;
+        self.seg_cancel_latched = false;
+        self.track_cancel_latched = false;
+    }
+
     pub fn cancel_active(&mut self, session: &mut ViewerSession) -> bool {
         let mut changed = false;
         if self.seg_stroke_active {
             let _ = session.annotations_mut().finish_seg_stroke(true);
             self.seg_stroke_active = false;
+            self.seg_stroke_timepoint = None;
             changed = true;
         }
         if self.active_track_drag.take().is_some() {
             session.annotations_mut().drag_track_override = None;
             changed = true;
+        }
+        if changed {
+            session.mark_all_dirty();
         }
         changed
     }
@@ -76,18 +88,34 @@ impl VrAuthoringState {
             self.track_cancel_latched = false;
         }
 
+        let current_t = session.state().timepoint;
+        let cur_placement = input.rig.placement_seq();
         let tip_room = grip_contact_point(right);
-        let tip_ds = input.rig.room_to_dataset(tip_room);
-        let inside = right.connected && input.rig.distance_to_dataset_m(tip_room) <= 1e-4;
+        let tip_finite = tip_room.is_finite();
+        let tip_ds = if tip_finite {
+            input.rig.room_to_dataset(tip_room)
+        } else {
+            DVec3::ZERO
+        };
+        let tip_valid = tip_finite && tip_ds.is_finite();
+        let inside =
+            right.connected && tip_valid && input.rig.distance_to_dataset_m(tip_room) <= 1e-4;
         let voxel_f64 = world_to_voxel_f64(session.manifest(), tip_ds);
         let voxel_u32 = voxel_f64_to_u32(session.manifest().dimensions_xyz, voxel_f64);
 
         let mut mutated = false;
 
         if self.seg_stroke_active {
-            if left_grip || !input.allow_authoring || !right.connected {
+            let invalid_context = left_grip
+                || !input.allow_authoring
+                || !right.connected
+                || !tip_valid
+                || self.seg_stroke_timepoint != Some(current_t)
+                || self.active_placement_seq != cur_placement;
+            if invalid_context {
                 let _ = session.annotations_mut().finish_seg_stroke(true);
                 self.seg_stroke_active = false;
+                self.seg_stroke_timepoint = None;
                 self.seg_cancel_latched = right_trigger;
                 session.mark_all_dirty();
                 mutated = true;
@@ -101,6 +129,7 @@ impl VrAuthoringState {
                     mutated = true;
                 }
                 self.seg_stroke_active = false;
+                self.seg_stroke_timepoint = None;
             } else if session
                 .annotations_mut()
                 .move_seg_stroke(voxel_f64)
@@ -112,7 +141,13 @@ impl VrAuthoringState {
         }
 
         if let Some((tid, drag_t)) = self.active_track_drag {
-            if left_grip || !input.allow_authoring || !right.connected {
+            let invalid_context = left_grip
+                || !input.allow_authoring
+                || !right.connected
+                || !tip_valid
+                || drag_t != current_t
+                || self.active_placement_seq != cur_placement;
+            if invalid_context {
                 session.annotations_mut().drag_track_override = None;
                 self.active_track_drag = None;
                 self.track_cancel_latched = right_trigger;
@@ -134,12 +169,11 @@ impl VrAuthoringState {
             }
         }
 
-        let current_t = session.state().timepoint;
         let synchronized = is_shown_frame_synchronized(
             input.shown_timepoint,
             input.shown_placement_seq,
             current_t,
-            input.rig.placement_seq(),
+            cur_placement,
         );
 
         let hover = if input.allow_authoring && inside {
@@ -198,6 +232,8 @@ impl VrAuthoringState {
                     && session.annotations().active_seg_stroke_panel().is_some()
                 {
                     self.seg_stroke_active = true;
+                    self.seg_stroke_timepoint = Some(t);
+                    self.active_placement_seq = input.rig.placement_seq();
                     session.mark_all_dirty();
                     return true;
                 }
@@ -294,6 +330,7 @@ impl VrAuthoringState {
                 ann.active_track_id = Some(tid);
                 ann.drag_track_override = Some((tid, t, tip_ds));
                 self.active_track_drag = Some((tid, t));
+                self.active_placement_seq = rig.placement_seq();
                 session.mark_all_dirty();
                 true
             }

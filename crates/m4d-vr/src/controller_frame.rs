@@ -86,6 +86,7 @@ pub(crate) fn render_and_send_stereo(
         None
     };
 
+    let prev_t = session.state().timepoint;
     let res_report = session.step_stereo_residency(
         gpu,
         renderer,
@@ -97,6 +98,10 @@ pub(crate) fn render_and_send_stereo(
             upload_budget: Duration::from_millis(3),
         },
     );
+    if session.state().timepoint != prev_t {
+        act.authoring.cancel_active(session);
+        act.menu.mark_dirty();
+    }
     act.last_volume_lod = res_report.volume_lod;
 
     let Some(frame_seq) = act.backend.acquire_stereo_seq(now) else {
@@ -175,6 +180,7 @@ pub(crate) fn render_and_send_stereo(
     ) {
         Ok(enc) => enc,
         Err(err) => {
+            act.reset_interaction_state(session, now);
             act.backend.release_stereo_seq(frame_seq);
             act.backend.request_idr();
             act.stereo.force_idr();

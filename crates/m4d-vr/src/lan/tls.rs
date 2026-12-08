@@ -2,8 +2,11 @@ use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const CERT_VALIDITY_DAYS: i64 = 365;
+const CERT_RENEW_MARGIN_DAYS: i64 = 7;
 
 pub fn collect_lan_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
@@ -51,29 +54,46 @@ fn ip_signature(ips: &[IpAddr]) -> String {
     parts.join(",")
 }
 
+fn current_epoch_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(20_000)
+}
+
 pub fn load_or_create_tls_config(ips: &[IpAddr]) -> Result<Arc<ServerConfig>, String> {
+    let dir = tls_cache_dir();
+    load_or_create_tls_config_in(dir.as_deref(), ips, current_epoch_days())
+}
+
+pub fn load_or_create_tls_config_in(
+    cache_dir: Option<&Path>,
+    ips: &[IpAddr],
+    now_days: i64,
+) -> Result<Arc<ServerConfig>, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let sig = ip_signature(ips);
 
-    if let Some(dir) = tls_cache_dir()
-        && let (Ok(saved_sig), Ok(cert_der), Ok(key_der)) = (
+    if let Some(dir) = cache_dir
+        && let (Ok(saved_sig), Ok(exp_txt), Ok(cert_der), Ok(key_der)) = (
             std::fs::read_to_string(dir.join("ips.txt")),
+            std::fs::read_to_string(dir.join("expires_day.txt")),
             std::fs::read(dir.join("cert.der")),
             std::fs::read(dir.join("key.der")),
         )
         && saved_sig.trim() == sig
+        && let Ok(expires_day) = exp_txt.trim().parse::<i64>()
+        && now_days + CERT_RENEW_MARGIN_DAYS < expires_day
+        && expires_day <= now_days + CERT_VALIDITY_DAYS + 1
         && let Ok(cfg) = build_server_config(cert_der, key_der)
     {
         return Ok(cfg);
     }
 
+    let expires_day = now_days + CERT_VALIDITY_DAYS;
     let mut params = CertificateParams::default();
-    let now_days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(20_000);
     let (y0, m0, d0) = civil_from_days(now_days - 1);
-    let (y1, m1, d1) = civil_from_days(now_days + 365);
+    let (y1, m1, d1) = civil_from_days(expires_day);
     params.not_before = rcgen::date_time_ymd(y0, m0, d0);
     params.not_after = rcgen::date_time_ymd(y1, m1, d1);
     params
@@ -93,13 +113,14 @@ pub fn load_or_create_tls_config(ips: &[IpAddr]) -> Result<Arc<ServerConfig>, St
     let cert_der = cert.der().to_vec();
     let key_der = key_pair.serialize_der();
 
-    if let Some(dir) = tls_cache_dir()
-        && std::fs::create_dir_all(&dir).is_ok()
+    if let Some(dir) = cache_dir
+        && std::fs::create_dir_all(dir).is_ok()
     {
-        set_dir_owner_only(&dir);
+        set_dir_owner_only(dir);
         let _ = std::fs::write(dir.join("cert.der"), &cert_der);
         let _ = write_owner_only(&dir.join("key.der"), &key_der);
         let _ = std::fs::write(dir.join("ips.txt"), &sig);
+        let _ = std::fs::write(dir.join("expires_day.txt"), expires_day.to_string());
     }
 
     build_server_config(cert_der, key_der)

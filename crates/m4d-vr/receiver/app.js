@@ -115,6 +115,10 @@ async function connectWs() {
     if (xrSession) {
       const s = xrSession;
       xrSession = null;
+      xrRefSpace = null;
+      xrHidden = false;
+      s.onend = null;
+      s.onvisibilitychange = null;
       s.end().catch(() => {});
     }
     setStatus("Disconnected.");
@@ -237,18 +241,6 @@ async function startXrSession(mode) {
         sendWs(encodeSessionEvent(generation, 5));
       }
     };
-    session.onvisibilitychange = () => {
-      if (xrSession !== session) return;
-      if (session.visibilityState === "hidden") {
-        if (!xrHidden) {
-          xrHidden = true;
-          sendWs(encodeSessionEvent(generation, 3));
-        }
-      } else if (xrHidden) {
-        xrHidden = false;
-        sendWs(encodeSessionEvent(generation, 4));
-      }
-    };
     const gl = canvas.getContext("webgl2", { xrCompatible: true, alpha: true, antialias: false });
     if (!gl) throw new Error("WebGL2 unavailable");
     await gl.makeXRCompatible();
@@ -270,6 +262,22 @@ async function startXrSession(mode) {
     ensurePaired(session);
     xrRefSpace.onreset = () => { refResetSeq += 1; };
     sendWs(encodeSessionEvent(generation, isArMode ? 2 : 1));
+    session.onvisibilitychange = () => {
+      if (xrSession !== session) return;
+      if (session.visibilityState !== "visible") {
+        if (!xrHidden) {
+          xrHidden = true;
+          sendWs(encodeSessionEvent(generation, 3));
+        }
+      } else if (xrHidden) {
+        xrHidden = false;
+        sendWs(encodeSessionEvent(generation, 4));
+      }
+    };
+    if (session.visibilityState && session.visibilityState !== "visible") {
+      xrHidden = true;
+      sendWs(encodeSessionEvent(generation, 3));
+    }
     session.requestAnimationFrame(onXrFrame);
   } catch (err) {
     if (createdRenderer) {
@@ -304,6 +312,10 @@ function onXrFrame(timeMs, frame) {
   if (xrSession !== session) return;
   session.requestAnimationFrame(onXrFrame);
   decoder.checkWatchdog();
+  if (xrHidden) {
+    flushAckIfDirty();
+    return;
+  }
   const pose = xrRefSpace ? frame.getViewerPose(xrRefSpace) : null;
   if (!pose || pose.views.length < 2) {
     flushAckIfDirty();

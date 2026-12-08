@@ -190,6 +190,7 @@ impl AppUi {
         if self.session.is_none() || self.renderer.is_none() {
             return Err("Open a dataset before entering VR".to_string());
         }
+        self.vr.stop(self.session.as_mut());
         let port = 8443u16;
         let res = self.vr.start_lan(gpu, port, self.vr_wakeup.clone());
         if res.is_err() {
@@ -201,7 +202,7 @@ impl AppUi {
 
     pub fn exit_vr(&mut self) {
         if self.vr.is_active() {
-            self.vr.stop();
+            self.vr.stop(self.session.as_mut());
             if let Some(session) = self.session.as_mut() {
                 session.mark_all_dirty();
             }
@@ -215,7 +216,7 @@ impl AppUi {
         }
         let (Some(session), Some(renderer)) = (self.session.as_mut(), self.renderer.as_mut())
         else {
-            self.vr.stop();
+            self.vr.stop(self.session.as_mut());
             return true;
         };
         let config = &mut self.config;

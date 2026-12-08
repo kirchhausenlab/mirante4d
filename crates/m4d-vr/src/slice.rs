@@ -72,7 +72,9 @@ impl VrSliceRig {
 
     pub fn set_mode(&mut self, mode: VrSliceMode, rig: &DatasetRig) {
         self.mode = mode;
-        if mode != VrSliceMode::Off && !self.initialized {
+        if mode == VrSliceMode::Off {
+            self.stop_place_gesture();
+        } else if !self.initialized {
             self.reset_to_dataset_center(rig);
         }
     }
@@ -81,7 +83,10 @@ impl VrSliceRig {
         self.placing_active
     }
 
-    pub fn begin_place_gesture(&mut self) {
+    pub fn begin_place_gesture(&mut self, rig: &DatasetRig) {
+        if !self.initialized {
+            self.reset_to_dataset_center(rig);
+        }
         self.placing_active = true;
         self.place_wait_release = true;
         if self.mode == VrSliceMode::Off {
@@ -109,9 +114,14 @@ impl VrSliceRig {
         }
         let grip = right_hand.button(BTN_GRIP);
         let trigger = right_hand.button(BTN_TRIGGER);
+        let contact = grip_contact_point(right_hand);
+        let rot = hand_rotation(right_hand);
+        if !contact.is_finite() || !rot.is_finite() {
+            return false;
+        }
         if self.placing_active {
-            self.origin_room = grip_contact_point(right_hand);
-            self.rotation = hand_rotation(right_hand);
+            self.origin_room = contact;
+            self.rotation = rot;
             self.initialized = true;
             if self.place_wait_release {
                 if !trigger && !grip {
@@ -123,8 +133,8 @@ impl VrSliceRig {
             return true;
         }
         if self.mode != VrSliceMode::Off && grip {
-            self.origin_room = grip_contact_point(right_hand);
-            self.rotation = hand_rotation(right_hand);
+            self.origin_room = contact;
+            self.rotation = rot;
             self.initialized = true;
             return true;
         }

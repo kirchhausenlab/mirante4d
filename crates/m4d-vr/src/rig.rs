@@ -19,22 +19,34 @@ pub fn project_head_forward_ndc(head_rot: DQuat, eye: &EyePoseFrustum, overscan:
         f64::from(eye.rot[2]),
         f64::from(eye.rot[3]),
     );
-    let eye_rot = if eye_rot.length_squared() > 1e-12 {
+    let eye_rot = if eye_rot.is_finite() && eye_rot.length_squared() > 1e-12 {
         eye_rot.normalize()
     } else {
         DQuat::IDENTITY
     };
+    let head_rot = if head_rot.is_finite() && head_rot.length_squared() > 1e-12 {
+        head_rot.normalize()
+    } else {
+        DQuat::IDENTITY
+    };
     let local_fwd = eye_rot.inverse() * (head_rot * DVec3::NEG_Z);
-    if local_fwd.z >= -1e-4 {
+    if !local_fwd.is_finite() || local_fwd.z >= -1e-4 {
         return [0.0, 0.0];
     }
     let tx = local_fwd.x / (-local_fwd.z);
     let ty = local_fwd.y / (-local_fwd.z);
-    let os = overscan.max(1.0);
+    let os = if overscan.is_finite() {
+        overscan.max(1.0)
+    } else {
+        1.0
+    };
     let tl = f64::from(eye.tan_left) * os;
     let tr = f64::from(eye.tan_right) * os;
     let tb = f64::from(eye.tan_bottom) * os;
     let tt = f64::from(eye.tan_top) * os;
+    if !(tl.is_finite() && tr.is_finite() && tb.is_finite() && tt.is_finite()) {
+        return [0.0, 0.0];
+    }
     let nx = ((2.0 * tx - (tr + tl)) / (tr - tl).max(1e-6)).clamp(-0.5, 0.5);
     let ny = ((2.0 * ty - (tt + tb)) / (tt - tb).max(1e-6)).clamp(-0.5, 0.5);
     [nx as f32, ny as f32]
@@ -46,17 +58,7 @@ pub fn grip_contact_point(hand: &ControllerSample) -> DVec3 {
         f64::from(hand.grip_pos[1]),
         f64::from(hand.grip_pos[2]),
     );
-    let rot = DQuat::from_xyzw(
-        f64::from(hand.grip_rot[0]),
-        f64::from(hand.grip_rot[1]),
-        f64::from(hand.grip_rot[2]),
-        f64::from(hand.grip_rot[3]),
-    );
-    let rot = if rot.length_squared() > 1e-12 {
-        rot.normalize()
-    } else {
-        DQuat::IDENTITY
-    };
+    let rot = hand_rotation(hand);
     pos + rot * GRIP_CONTACT_OFFSET_M
 }
 
@@ -67,7 +69,7 @@ pub fn hand_rotation(hand: &ControllerSample) -> DQuat {
         f64::from(hand.grip_rot[2]),
         f64::from(hand.grip_rot[3]),
     );
-    if q.length_squared() > 1e-12 {
+    if q.is_finite() && q.length_squared() > 1e-12 {
         q.normalize()
     } else {
         DQuat::IDENTITY
@@ -137,6 +139,11 @@ impl DatasetRig {
         self.grab.is_some()
     }
 
+    pub fn reset_interaction(&mut self) {
+        self.grab = None;
+        self.cancel_latched = false;
+    }
+
     pub fn um_per_meter(&self) -> f64 {
         1.0 / self.pose.meters_per_um.max(1e-12)
     }
@@ -150,6 +157,18 @@ impl DatasetRig {
     }
 
     pub fn fit_in_front_of_head(&mut self, head_pos: DVec3, head_rot: DQuat) {
+        if !head_pos.is_finite() || !head_rot.is_finite() {
+            if !self.initialized {
+                self.initialized = true;
+            }
+            self.grab = None;
+            return;
+        }
+        let head_rot = if head_rot.length_squared() > 1e-12 {
+            head_rot.normalize()
+        } else {
+            DQuat::IDENTITY
+        };
         let fwd = head_rot * DVec3::NEG_Z;
         let horiz = DVec3::new(fwd.x, 0.0, fwd.z);
         let horiz_fwd = if horiz.length_squared() > 1e-8 {
@@ -241,23 +260,42 @@ impl DatasetRig {
             f64::from(eye.rot[2]),
             f64::from(eye.rot[3]),
         );
-        let eye_rot_room = if eye_rot_room.length_squared() > 1e-12 {
+        let eye_rot_room = if eye_rot_room.is_finite() && eye_rot_room.length_squared() > 1e-12 {
             eye_rot_room.normalize()
         } else {
             DQuat::IDENTITY
         };
+        let eye_room = if eye_room.is_finite() {
+            eye_room
+        } else {
+            DVec3::new(0.0, 1.5, 0.0)
+        };
         let um_per_m = self.um_per_meter();
         let near = (0.04 * um_per_m).max(1e-9);
         let far = (40.0 * um_per_m).max(near * 100.0);
-        let os = overscan.max(1.0);
+        let os = if overscan.is_finite() {
+            overscan.max(1.0)
+        } else {
+            1.0
+        };
+        let tl = f64::from(eye.tan_left);
+        let tr = f64::from(eye.tan_right);
+        let tb = f64::from(eye.tan_bottom);
+        let tt = f64::from(eye.tan_top);
+        let (tan_left, tan_right, tan_bottom, tan_top) =
+            if tl.is_finite() && tr.is_finite() && tb.is_finite() && tt.is_finite() {
+                (tl * os, tr * os, tb * os, tt * os)
+            } else {
+                (-os, os, -os, os)
+            };
         CameraView {
             eye_world: self.room_to_dataset(eye_room),
             orientation: self.room_rot_to_dataset(eye_rot_room),
             projection: Projection::Frustum {
-                tan_left: f64::from(eye.tan_left) * os,
-                tan_right: f64::from(eye.tan_right) * os,
-                tan_bottom: f64::from(eye.tan_bottom) * os,
-                tan_top: f64::from(eye.tan_top) * os,
+                tan_left,
+                tan_right,
+                tan_bottom,
+                tan_top,
             },
             viewport,
             near,
@@ -274,27 +312,38 @@ impl DatasetRig {
         allow_grab: bool,
     ) -> bool {
         if !self.initialized || reference_reset_seq != self.last_ref_reset_seq {
-            self.last_ref_reset_seq = reference_reset_seq;
-            self.fit_in_front_of_head(head_pos, head_rot);
-            return true;
+            if head_pos.is_finite() && head_rot.is_finite() {
+                self.last_ref_reset_seq = reference_reset_seq;
+                self.fit_in_front_of_head(head_pos, head_rot);
+                return true;
+            }
+            if !self.initialized {
+                self.last_ref_reset_seq = reference_reset_seq;
+                self.fit_in_front_of_head(DVec3::new(0.0, 1.5, 0.0), DQuat::IDENTITY);
+                return true;
+            }
+            return false;
         }
 
         let left = &hands[0];
         let right = &hands[1];
-        let both_triggers = allow_grab
-            && left.connected
+        let both_triggers_down = left.connected
             && right.connected
             && left.button(BTN_TRIGGER)
             && right.button(BTN_TRIGGER);
         let left_grip = left.connected && left.button(BTN_GRIP);
 
-        if !both_triggers {
+        if !both_triggers_down {
             self.grab = None;
             self.cancel_latched = false;
             return false;
         }
 
         if self.cancel_latched {
+            return false;
+        }
+
+        if self.grab.is_none() && !allow_grab {
             return false;
         }
 
@@ -311,9 +360,12 @@ impl DatasetRig {
 
         let p_l = grip_contact_point(left);
         let p_r = grip_contact_point(right);
+        if !p_l.is_finite() || !p_r.is_finite() {
+            return false;
+        }
         let vec_lr = p_r - p_l;
         let span = vec_lr.length();
-        if span < MIN_GRAB_SPAN_M {
+        if !span.is_finite() || span < MIN_GRAB_SPAN_M {
             return false;
         }
         let axis = vec_lr / span;
@@ -325,6 +377,9 @@ impl DatasetRig {
 
         if self.grab.is_none() {
             let anchor_mid_ds = self.room_to_dataset(mid_room);
+            if !anchor_mid_ds.is_finite() {
+                return false;
+            }
             self.grab = Some(ActiveGrab {
                 pre_grab: self.pose,
                 anchor_mid_ds,
@@ -339,33 +394,42 @@ impl DatasetRig {
             return false;
         }
 
-        let active = self.grab.as_mut().unwrap();
-        let step_swing = DQuat::from_rotation_arc(active.prev_axis_room, axis);
-        let transported_prev_ref = (step_swing * active.prev_twist_ref).normalize_or_zero();
-        let cos_a = transported_prev_ref.dot(right_up).clamp(-1.0, 1.0);
-        let sin_a = transported_prev_ref.cross(right_up).dot(axis);
-        let delta_twist = sin_a.atan2(cos_a);
-        active.accumulated_twist_rad += delta_twist;
-        active.prev_axis_room = axis;
-        active.prev_twist_ref = right_up;
-
+        let ds_center = self.dataset_center_um();
         let max_dim = self
             .extent_um
             .x
             .max(self.extent_um.y)
             .max(self.extent_um.z)
             .max(1e-6);
+        let active = self.grab.as_mut().unwrap();
+        let step_swing = DQuat::from_rotation_arc(active.prev_axis_room, axis);
+        let transported_prev_ref = (step_swing * active.prev_twist_ref).normalize_or_zero();
+        let cos_a = transported_prev_ref.dot(right_up).clamp(-1.0, 1.0);
+        let sin_a = transported_prev_ref.cross(right_up).dot(axis);
+        let delta_twist = sin_a.atan2(cos_a);
+        if !delta_twist.is_finite() {
+            return false;
+        }
+        let next_twist = active.accumulated_twist_rad + delta_twist;
+
         let min_mpu = 0.05 / max_dim;
         let max_mpu = 25.0 / max_dim;
         let new_mpu =
             (active.start_meters_per_um * (span / active.start_span_m)).clamp(min_mpu, max_mpu);
 
         let total_swing = DQuat::from_rotation_arc(active.start_axis_room, axis);
-        let total_twist = DQuat::from_axis_angle(axis, active.accumulated_twist_rad);
+        let total_twist = DQuat::from_axis_angle(axis, next_twist);
         let new_rot = (total_twist * total_swing * active.start_rotation).normalize();
 
-        let anchor_offset_ds = active.anchor_mid_ds - self.dataset_center_um();
+        let anchor_offset_ds = active.anchor_mid_ds - ds_center;
         let new_center = mid_room - new_rot * (anchor_offset_ds * new_mpu);
+        if !new_center.is_finite() || !new_rot.is_finite() || !new_mpu.is_finite() {
+            return false;
+        }
+
+        active.accumulated_twist_rad = next_twist;
+        active.prev_axis_room = axis;
+        active.prev_twist_ref = right_up;
 
         self.pose = RigPose {
             center_room: new_center,

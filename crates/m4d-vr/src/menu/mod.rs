@@ -100,7 +100,9 @@ pub struct VrMenuSurface {
     visible: bool,
     dirty: bool,
     prev_trigger_down: bool,
+    wait_trigger_release: bool,
     last_pointer: Option<Pos2>,
+    pending_reset_events: Vec<Event>,
     last_hash: u64,
 }
 
@@ -155,7 +157,9 @@ impl VrMenuSurface {
             visible: true,
             dirty: true,
             prev_trigger_down: false,
+            wait_trigger_release: false,
             last_pointer: None,
+            pending_reset_events: Vec::new(),
             last_hash: 0,
         })
     }
@@ -176,16 +180,32 @@ impl VrMenuSurface {
         self.visible
     }
 
+    pub fn reset_input_state(&mut self) {
+        let had_pointer = self.last_pointer.take().is_some();
+        let had_trigger = self.prev_trigger_down;
+        self.prev_trigger_down = false;
+        self.wait_trigger_release = true;
+        if had_pointer || had_trigger {
+            self.pending_reset_events.push(Event::PointerGone);
+        }
+        if had_trigger {
+            self.pending_reset_events.push(Event::WindowFocused(false));
+            self.pending_reset_events.push(Event::WindowFocused(true));
+        }
+        self.keyboard.close();
+        self.dirty = true;
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible != visible {
             self.visible = visible;
-            self.dirty = true;
+            self.reset_input_state();
         }
     }
 
     pub fn toggle_visible(&mut self) {
         self.visible = !self.visible;
-        self.dirty = true;
+        self.reset_input_state();
     }
 
     pub fn mark_dirty(&mut self) {
@@ -201,22 +221,31 @@ impl VrMenuSurface {
         [self.width, self.height]
     }
 
-    pub fn step_and_render<F>(
+    fn run_ui_step<F>(
         &mut self,
         gpu: &GpuContext,
         laser_hit: Option<LaserHit>,
         right_hand: &ControllerSample,
         mut draw_ui: F,
-    ) -> Result<Option<Vec<u8>>, RenderError>
+    ) -> Option<(egui::FullOutput, Vec<egui::TextureId>)>
     where
         F: FnMut(&mut egui::Ui),
     {
-        let mut events = self.keyboard.take_events(&self.ctx);
-        let trigger_down = right_hand.connected && right_hand.button(BTN_TRIGGER);
+        let reset_events = std::mem::take(&mut self.pending_reset_events);
+        let flushing_reset = !reset_events.is_empty();
+        let mut events = reset_events;
+        events.extend(self.keyboard.take_events(&self.ctx));
+        let raw_trigger_down = right_hand.connected && right_hand.button(BTN_TRIGGER);
+        if !raw_trigger_down {
+            self.wait_trigger_release = false;
+        }
+        let trigger_down = raw_trigger_down && !self.wait_trigger_release;
         let logical_w = (self.width as f32) / self.pixels_per_point;
         let logical_h = (self.height as f32) / self.pixels_per_point;
 
-        if let Some(hit) = laser_hit {
+        if flushing_reset {
+            self.dirty = true;
+        } else if let Some(hit) = laser_hit {
             let pos = Pos2::new(hit.uv[0] * logical_w, hit.uv[1] * logical_h);
             if self.last_pointer != Some(pos) {
                 events.push(Event::PointerMoved(pos));
@@ -266,7 +295,7 @@ impl VrMenuSurface {
             self.dirty = true;
         }
         if !self.dirty {
-            return Ok(None);
+            return None;
         }
 
         let raw_input = RawInput {
@@ -290,9 +319,6 @@ impl VrMenuSurface {
             s.animation_time = 0.0;
         });
 
-        let tris = self
-            .ctx
-            .tessellate(full_output.shapes, self.pixels_per_point);
         for (id, deltas) in full_output.textures_delta.set.drain() {
             for delta in &deltas {
                 self.renderer
@@ -300,6 +326,44 @@ impl VrMenuSurface {
             }
         }
         let free_ids: Vec<_> = full_output.textures_delta.free.drain().collect();
+        Some((full_output, free_ids))
+    }
+
+    pub fn step_input_only<F>(
+        &mut self,
+        gpu: &GpuContext,
+        laser_hit: Option<LaserHit>,
+        right_hand: &ControllerSample,
+        draw_ui: F,
+    ) where
+        F: FnMut(&mut egui::Ui),
+    {
+        if let Some((_, free_ids)) = self.run_ui_step(gpu, laser_hit, right_hand, draw_ui) {
+            for id in &free_ids {
+                self.renderer.free_texture(id);
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn step_and_render<F>(
+        &mut self,
+        gpu: &GpuContext,
+        laser_hit: Option<LaserHit>,
+        right_hand: &ControllerSample,
+        draw_ui: F,
+    ) -> Result<Option<Vec<u8>>, RenderError>
+    where
+        F: FnMut(&mut egui::Ui),
+    {
+        let Some((full_output, free_ids)) = self.run_ui_step(gpu, laser_hit, right_hand, draw_ui)
+        else {
+            return Ok(None);
+        };
+
+        let tris = self
+            .ctx
+            .tessellate(full_output.shapes, self.pixels_per_point);
 
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.width, self.height],

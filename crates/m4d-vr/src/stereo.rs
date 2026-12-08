@@ -70,6 +70,7 @@ pub struct StereoPipeline {
     alpha_ring: Option<AlphaStagingRing>,
     rgba_ring: Option<RgbaStagingRing>,
     hw_encoder: Option<Box<dyn VideoEncoder>>,
+    hw_failed_codecs: [bool; 2],
     lossless: LosslessEncoder,
     active_backend: EncoderBackendKind,
     active_codec: VideoCodec,
@@ -106,6 +107,7 @@ impl StereoPipeline {
             alpha_ring: None,
             rgba_ring: None,
             hw_encoder: None,
+            hw_failed_codecs: [false; 2],
             lossless,
             active_backend: EncoderBackendKind::LosslessZstd,
             active_codec: VideoCodec::LosslessZstd,
@@ -125,14 +127,43 @@ impl StereoPipeline {
         {
             self.client_supports_h264 = supports_h264;
             self.client_supports_hevc = supports_hevc;
+            self.hw_failed_codecs = [false; 2];
             self.encoder_dirty = true;
         }
     }
 
     pub fn set_preferences(&mut self, prefs: VrPreferences) {
         if self.prefs != prefs {
+            let encoder_cfg_changed = self.prefs.compression != prefs.compression
+                || self.prefs.bitrate_mbps != prefs.bitrate_mbps
+                || self.prefs.eye_size != prefs.eye_size;
+            if self.prefs.compression != prefs.compression
+                || self.prefs.bitrate_mbps != prefs.bitrate_mbps
+            {
+                self.hw_failed_codecs = [false; 2];
+            }
             self.prefs = prefs;
-            self.encoder_dirty = true;
+            if encoder_cfg_changed {
+                self.encoder_dirty = true;
+            }
+        }
+    }
+
+    fn codec_fail_slot(codec: VideoCodec) -> Option<usize> {
+        match codec {
+            VideoCodec::H264 => Some(0),
+            VideoCodec::Hevc => Some(1),
+            VideoCodec::LosslessZstd => None,
+        }
+    }
+
+    pub fn is_hw_codec_failed(&self, codec: VideoCodec) -> bool {
+        Self::codec_fail_slot(codec).is_some_and(|i| self.hw_failed_codecs[i])
+    }
+
+    fn mark_hw_codec_failed(&mut self, codec: VideoCodec) {
+        if let Some(i) = Self::codec_fail_slot(codec) {
+            self.hw_failed_codecs[i] = true;
         }
     }
 
@@ -179,45 +210,49 @@ impl StereoPipeline {
 
     fn rebuild_encoder(&mut self, eye_size: [u32; 2]) {
         self.active_eye_size = eye_size;
-        let desired_codec = match self.prefs.compression {
-            VrCompression::LosslessZstd => VideoCodec::LosslessZstd,
+        let candidates: Vec<VideoCodec> = match self.prefs.compression {
+            VrCompression::LosslessZstd => Vec::new(),
             VrCompression::H264 => {
                 if self.client_supports_h264 {
-                    VideoCodec::H264
+                    vec![VideoCodec::H264]
                 } else {
-                    VideoCodec::LosslessZstd
+                    Vec::new()
                 }
             }
             VrCompression::Hevc => {
+                let mut v = Vec::new();
                 if self.client_supports_hevc {
-                    VideoCodec::Hevc
-                } else if self.client_supports_h264 {
-                    VideoCodec::H264
-                } else {
-                    VideoCodec::LosslessZstd
+                    v.push(VideoCodec::Hevc);
                 }
+                if self.client_supports_h264 {
+                    v.push(VideoCodec::H264);
+                }
+                v
             }
             VrCompression::AutoHardware => {
+                let mut v = Vec::new();
                 if self.client_supports_h264 {
-                    VideoCodec::H264
-                } else if self.client_supports_hevc {
-                    VideoCodec::Hevc
-                } else {
-                    VideoCodec::LosslessZstd
+                    v.push(VideoCodec::H264);
                 }
+                if self.client_supports_hevc {
+                    v.push(VideoCodec::Hevc);
+                }
+                v
             }
         };
 
-        let cfg = EncoderConfig {
-            width: eye_size[0] * 2,
-            height: eye_size[1],
-            fps: 72,
-            bitrate_bps: self.prefs.bitrate_mbps.clamp(8, 120) * 1_000_000,
-            codec: desired_codec,
-            zstd_level: 1,
-        };
-
-        if desired_codec != VideoCodec::LosslessZstd {
+        for desired_codec in candidates {
+            if self.is_hw_codec_failed(desired_codec) {
+                continue;
+            }
+            let cfg = EncoderConfig {
+                width: eye_size[0] * 2,
+                height: eye_size[1],
+                fps: 72,
+                bitrate_bps: self.prefs.bitrate_mbps.clamp(8, 120) * 1_000_000,
+                codec: desired_codec,
+                zstd_level: 1,
+            };
             if let Some(ref mut enc) = self.hw_encoder
                 && enc.codec() == desired_codec
                 && enc.reconfigure(cfg).is_ok()
@@ -226,6 +261,7 @@ impl StereoPipeline {
                 self.active_codec = enc.codec();
                 return;
             }
+            self.hw_encoder = None;
             match create_hardware_encoder(cfg) {
                 Ok(enc) => {
                     self.active_backend = enc.backend();
@@ -235,11 +271,11 @@ impl StereoPipeline {
                 }
                 Err(_) => {
                     self.hw_encoder = None;
+                    self.mark_hw_codec_failed(desired_codec);
                 }
             }
-        } else {
-            self.hw_encoder = None;
         }
+        self.hw_encoder = None;
         self.active_backend = EncoderBackendKind::LosslessZstd;
         self.active_codec = VideoCodec::LosslessZstd;
     }
@@ -436,7 +472,9 @@ impl StereoPipeline {
                         });
                     }
                     Err(_) => {
+                        let failed_codec = hw.codec();
                         self.hw_encoder = None;
+                        self.mark_hw_codec_failed(failed_codec);
                         self.active_backend = EncoderBackendKind::LosslessZstd;
                         self.active_codec = VideoCodec::LosslessZstd;
                     }

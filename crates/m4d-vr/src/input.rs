@@ -35,6 +35,10 @@ pub struct VrInputRouter {
 }
 
 impl VrInputRouter {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn step(&mut self, args: &mut InputStepArgs<'_>) -> bool {
         let dt = self
             .last_tick_at

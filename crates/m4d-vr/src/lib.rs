@@ -78,7 +78,27 @@ pub(crate) struct ActiveVr {
     pub(crate) fps_window_frames: u32,
     pub(crate) fps: f32,
     pub(crate) passthrough_active: bool,
+    pub(crate) pending_passthrough_switch: Option<bool>,
     pub(crate) paired_generation: u32,
+}
+
+impl ActiveVr {
+    pub(crate) fn reset_interaction_state(&mut self, session: &mut ViewerSession, now: Instant) {
+        self.authoring.cancel_active(session);
+        self.authoring.reset_input_state();
+        if let Some(ref mut rig) = self.rig {
+            rig.reset_interaction();
+        }
+        self.slice.stop_place_gesture();
+        self.input.reset();
+        self.menu.reset_input_state();
+        self.prev_left_menu_btn = false;
+        self.latest_pose = None;
+        self.pending_passthrough_switch = None;
+        self.fps = 0.0;
+        self.fps_window_frames = 0;
+        self.fps_window_start = now;
+    }
 }
 
 pub struct VrController {
@@ -128,7 +148,9 @@ impl VrController {
                 } else {
                     CTRL_SWITCH_VR
                 };
-                act.backend.send_control(cmd);
+                if act.backend.send_control(cmd) {
+                    act.pending_passthrough_switch = Some(prefs.passthrough);
+                }
             }
         }
     }
@@ -149,7 +171,7 @@ impl VrController {
         bind_addr: SocketAddr,
         wakeup: Option<WakeupCallback>,
     ) -> Result<PairingInfo, String> {
-        self.stop();
+        self.stop(None);
         let backend = LanVrBackend::bind(bind_addr, wakeup)?;
         let pairing = backend
             .pairing_info()
@@ -175,6 +197,7 @@ impl VrController {
             fps_window_frames: 0,
             fps: 0.0,
             passthrough_active: false,
+            pending_passthrough_switch: None,
             paired_generation: 0,
         });
         Ok(pairing)
@@ -185,7 +208,7 @@ impl VrController {
         gpu: &GpuContext,
         backend: Box<dyn VrBackend>,
     ) -> Result<(), String> {
-        self.stop();
+        self.stop(None);
         let stereo = StereoPipeline::new(gpu, self.prefs).map_err(|e| e.to_string())?;
         let menu = VrMenuSurface::new(gpu).map_err(|e| e.to_string())?;
         let slice = VrSliceRig::new(gpu).map_err(|e| e.to_string())?;
@@ -206,13 +229,17 @@ impl VrController {
             fps_window_frames: 0,
             fps: 0.0,
             passthrough_active: false,
+            pending_passthrough_switch: None,
             paired_generation: 0,
         });
         Ok(())
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self, session: Option<&mut ViewerSession>) {
         if let Some(mut act) = self.active.take() {
+            if let Some(sess) = session {
+                act.authoring.cancel_active(sess);
+            }
             act.backend.send_control(CTRL_DISCONNECT);
         }
     }
@@ -263,11 +290,10 @@ impl VrController {
         for ev in events {
             match ev {
                 VrBackendEvent::Paired { generation, caps } => {
-                    act.authoring.cancel_active(session);
+                    act.reset_interaction_state(session, now);
+                    act.backend.reset_in_flight();
                     act.paired_generation = generation;
-                    act.latest_pose = None;
                     act.passthrough_active = false;
-                    act.prev_left_menu_btn = false;
                     act.stereo
                         .set_client_caps(caps.supports_h264, caps.supports_hevc);
                     act.state = VrSessionState::Connecting;
@@ -283,16 +309,26 @@ impl VrController {
                     {
                         continue;
                     }
-                    act.authoring.cancel_active(session);
+                    act.reset_interaction_state(session, now);
+                    act.backend.reset_in_flight();
                     act.paired_generation = 0;
                     act.state = VrSessionState::Pairing;
-                    act.latest_pose = None;
                     act.passthrough_active = false;
-                    act.prev_left_menu_btn = false;
                     status_changed = true;
                 }
                 VrBackendEvent::Pose(pose) => {
                     if act.paired_generation != 0 && pose.generation != act.paired_generation {
+                        continue;
+                    }
+                    if matches!(
+                        act.state,
+                        VrSessionState::Fault(_) | VrSessionState::Suspended
+                    ) {
+                        continue;
+                    }
+                    if !pose.head_pos.iter().all(|v| v.is_finite())
+                        || !pose.head_rot.iter().all(|v| v.is_finite())
+                    {
                         continue;
                     }
                     if act.state != VrSessionState::Active {
@@ -300,6 +336,17 @@ impl VrController {
                         status_changed = true;
                     }
                     act.passthrough_active = pose.mode_ar;
+                    if act.pending_passthrough_switch == Some(pose.mode_ar) {
+                        act.pending_passthrough_switch = None;
+                    }
+                    if act.pending_passthrough_switch.is_none()
+                        && self.prefs.passthrough != pose.mode_ar
+                    {
+                        self.prefs.passthrough = pose.mode_ar;
+                        act.stereo.set_preferences(self.prefs);
+                        act.menu.mark_dirty();
+                        status_changed = true;
+                    }
                     act.latest_pose = Some(*pose);
                 }
                 VrBackendEvent::SessionEvent { generation, kind } => {
@@ -308,41 +355,54 @@ impl VrController {
                     }
                     match kind {
                         1 => {
-                            act.authoring.cancel_active(session);
+                            act.reset_interaction_state(session, now);
                             act.state = VrSessionState::Active;
                             act.passthrough_active = false;
+                            if self.prefs.passthrough {
+                                self.prefs.passthrough = false;
+                                act.stereo.set_preferences(self.prefs);
+                            }
                             act.backend.reset_in_flight();
                             act.menu.force_reupload();
                             act.stereo.force_idr();
                             status_changed = true;
                         }
                         2 => {
-                            act.authoring.cancel_active(session);
+                            act.reset_interaction_state(session, now);
                             act.state = VrSessionState::Active;
                             act.passthrough_active = true;
+                            if !self.prefs.passthrough {
+                                self.prefs.passthrough = true;
+                                act.stereo.set_preferences(self.prefs);
+                            }
                             act.backend.reset_in_flight();
                             act.menu.force_reupload();
                             act.stereo.force_idr();
                             status_changed = true;
                         }
                         3 => {
-                            act.authoring.cancel_active(session);
-                            act.state = VrSessionState::Suspended;
-                            act.latest_pose = None;
+                            act.reset_interaction_state(session, now);
+                            if !matches!(act.state, VrSessionState::Fault(_)) {
+                                act.state = VrSessionState::Suspended;
+                            }
                             act.backend.reset_in_flight();
                             status_changed = true;
                         }
                         4 => {
-                            act.state = VrSessionState::Active;
-                            act.backend.reset_in_flight();
-                            act.menu.force_reupload();
-                            act.stereo.force_idr();
-                            status_changed = true;
+                            if matches!(act.state, VrSessionState::Suspended) {
+                                act.state = VrSessionState::Active;
+                                act.fps = 0.0;
+                                act.fps_window_frames = 0;
+                                act.fps_window_start = now;
+                                act.backend.reset_in_flight();
+                                act.menu.force_reupload();
+                                act.stereo.force_idr();
+                                status_changed = true;
+                            }
                         }
                         5 => {
-                            act.authoring.cancel_active(session);
+                            act.reset_interaction_state(session, now);
                             act.state = VrSessionState::Connecting;
-                            act.latest_pose = None;
                             act.backend.reset_in_flight();
                             status_changed = true;
                         }
@@ -355,7 +415,10 @@ impl VrController {
             }
         }
 
-        if matches!(act.state, VrSessionState::Suspended) {
+        if matches!(
+            act.state,
+            VrSessionState::Suspended | VrSessionState::Fault(_)
+        ) {
             return VrTickOutcome {
                 status_changed,
                 return_to_desktop_requested: false,
@@ -415,6 +478,7 @@ impl VrController {
         };
 
         let pointing_at_menu = laser_hit.is_some();
+        let prev_placement_seq = rig.placement_seq();
         let _rig_moved = rig.update(
             head_pos,
             head_rot,
@@ -422,7 +486,9 @@ impl VrController {
             pose.reference_reset_seq,
             !pointing_at_menu,
         );
-        let motion_active = rig.is_grabbing();
+        let grabbing = rig.is_grabbing();
+        let menu_laser_hit = if grabbing { None } else { laser_hit };
+        let menu_pointing = menu_laser_hit.is_some();
 
         let mut actions = VrMenuActions {
             prefs: self.prefs,
@@ -431,44 +497,60 @@ impl VrController {
             reset_placement: false,
             return_to_desktop: false,
         };
-        if act.menu.is_visible()
-            && act.backend.can_send_menu(now)
-            && let Ok(Some(zstd_rgba8)) =
+        if act.menu.is_visible() {
+            if act.backend.can_send_menu(now) {
+                if let Ok(Some(zstd_rgba8)) =
+                    act.menu
+                        .step_and_render(gpu, menu_laser_hit, &pose.hands[1], |ui| {
+                            draw_menu(ui, session, &mut actions);
+                        })
+                    && let Some(menu_seq) = act.backend.acquire_menu_seq(now)
+                {
+                    let sz = act.menu.size();
+                    if !act.backend.send_menu_texture(
+                        menu_seq,
+                        sz[0] as u16,
+                        sz[1] as u16,
+                        zstd_rgba8,
+                    ) {
+                        act.backend.release_menu_seq(menu_seq);
+                        act.menu.force_reupload();
+                    }
+                }
+            } else {
                 act.menu
-                    .step_and_render(gpu, laser_hit, &pose.hands[1], |ui| {
+                    .step_input_only(gpu, menu_laser_hit, &pose.hands[1], |ui| {
                         draw_menu(ui, session, &mut actions);
-                    })
-            && let Some(menu_seq) = act.backend.acquire_menu_seq(now)
-        {
-            let sz = act.menu.size();
-            if !act
-                .backend
-                .send_menu_texture(menu_seq, sz[0] as u16, sz[1] as u16, zstd_rgba8)
-            {
-                act.backend.release_menu_seq(menu_seq);
-                act.menu.force_reupload();
+                    });
             }
         }
 
         if actions.reset_placement {
             rig.fit_in_front_of_head(head_pos, head_rot);
         }
+        if rig.placement_seq() != prev_placement_seq {
+            act.authoring.cancel_active(session);
+        }
         if actions.slice_mode != act.slice.mode() {
             act.slice.set_mode(actions.slice_mode, rig);
+            act.menu.mark_dirty();
         }
         if actions.place_slice {
-            act.slice.begin_place_gesture();
+            act.slice.begin_place_gesture(rig);
+            act.menu.mark_dirty();
         }
+        let was_placing = act.slice.is_placing();
         let slice_moved = act.slice.update_from_hand(
             &pose.hands[1],
-            !pointing_at_menu && !rig.is_grabbing() && !act.authoring.is_editing(),
+            !menu_pointing && !grabbing && !act.authoring.is_editing(),
         );
+        let slice_active = was_placing || act.slice.is_placing() || slice_moved;
         let authoring_outcome = act.authoring.step(
             session,
             &VrAuthoringStepInput {
                 rig,
                 hands: &pose.hands,
-                allow_authoring: !pointing_at_menu && !rig.is_grabbing() && !act.slice.is_placing(),
+                allow_authoring: !menu_pointing && !grabbing && !slice_active,
                 shown_timepoint: act.backend.shown_timepoint(),
                 shown_placement_seq: act.backend.shown_placement_seq(),
                 volume_lod: act.last_volume_lod,
@@ -478,30 +560,36 @@ impl VrController {
             session,
             slice: &mut act.slice,
             right_hand: &pose.hands[1],
-            allow_shortcuts: !pointing_at_menu
-                && !rig.is_grabbing()
+            allow_shortcuts: !menu_pointing
+                && !grabbing
+                && !slice_active
                 && !authoring_outcome.is_active_stroke,
             now,
         });
         if authoring_outcome.mutated || shortcuts_changed {
             act.menu.mark_dirty();
         }
-        let motion_active = motion_active || slice_moved;
+        let motion_active = grabbing || slice_moved;
         if actions.prefs != self.prefs {
             let new_prefs = actions.prefs;
             let prev_pass = self.prefs.passthrough;
             self.prefs = new_prefs;
             act.stereo.set_preferences(new_prefs);
+            act.menu.mark_dirty();
             if new_prefs.passthrough != prev_pass {
-                act.backend.send_control(if new_prefs.passthrough {
+                let cmd = if new_prefs.passthrough {
                     CTRL_SWITCH_AR
                 } else {
                     CTRL_SWITCH_VR
-                });
+                };
+                if act.backend.send_control(cmd) {
+                    act.pending_passthrough_switch = Some(new_prefs.passthrough);
+                }
             }
             status_changed = true;
         }
         if actions.return_to_desktop {
+            act.authoring.cancel_active(session);
             return VrTickOutcome {
                 status_changed: true,
                 return_to_desktop_requested: true,
