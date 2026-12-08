@@ -318,3 +318,81 @@ fn multi_lod_segmentation_gpu_sync_and_hidden_intensity_3d_label_picking() {
     );
     session.close_clean();
 }
+
+#[test]
+fn recovered_session_marks_channels_dirty_and_preserves_recoverable_on_error() {
+    let dir = tempdir().unwrap();
+    let pkg = build_4d_2lod_multibrick_pkg(dir.path());
+    let pkg_id = m4d_format::PackageReader::open(&pkg)
+        .unwrap()
+        .manifest()
+        .package_identifier;
+    struct Cleanup(Uuid);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for rec in m4d_annotations::AnnotationSessionDir::find_recoverable(None, self.0) {
+                let _ = m4d_annotations::AnnotationSessionDir::discard(&rec);
+            }
+        }
+    }
+    let _guard = Cleanup(pkg_id);
+    let budgets = MemoryBudgets::auto_detect();
+
+    {
+        let mut crashed = ViewerSession::open(&pkg, budgets).unwrap();
+        let ro_ch = crashed
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .create_channel_with_mode("PackagedRO", true)
+            .unwrap();
+        let seg_ch = crashed
+            .annotations_mut()
+            .create_seg_channel("RecoveredSeg")
+            .unwrap();
+        assert_ne!(ro_ch.id, seg_ch.id);
+        crashed.annotations_mut().select_seg_channel(seg_ch.id);
+        let tracks = crashed.annotations_mut().tracks_mut().unwrap();
+        let tr_ch = tracks.create_channel("RecoveredTracks").unwrap();
+        let tr = tracks.create_track(tr_ch.id, Some("T1"), None).unwrap();
+        tracks.set_point(tr.id, 0, [5.0, 6.0, 7.0]).unwrap();
+    }
+
+    let mut reopened = ViewerSession::open(&pkg, budgets).unwrap();
+    assert_eq!(reopened.annotations().recoverable_sessions().len(), 1);
+    assert!(reopened.annotations().recoverable_sessions()[0].has_segmentation);
+    assert!(reopened.annotations().recoverable_sessions()[0].has_tracks);
+
+    let rec_clone = reopened.annotations().recoverable_sessions()[0].clone();
+    let held_lock = m4d_annotations::AnnotationSessionDir::recover(&rec_clone).unwrap();
+    assert!(reopened.annotations_mut().recover_session(0).is_err());
+    assert_eq!(reopened.annotations().recoverable_sessions().len(), 1);
+    drop(held_lock);
+
+    let tracks_db = rec_clone.dir.join("tracks.sqlite");
+    let orig_tracks_bytes = std::fs::read(&tracks_db).unwrap();
+    std::fs::write(&tracks_db, b"corrupt sqlite payload").unwrap();
+    assert!(reopened.annotations_mut().recover_session(0).is_err());
+    assert_eq!(reopened.annotations().recoverable_sessions().len(), 1);
+    assert!(rec_clone.dir.exists());
+    std::fs::write(&tracks_db, orig_tracks_bytes).unwrap();
+
+    reopened.annotations_mut().recover_session(0).unwrap();
+    assert!(reopened.annotations().recoverable_sessions().is_empty());
+    assert!(reopened.annotations().has_unsaved_changes());
+    let seg_store = reopened.annotations().seg().unwrap();
+    assert!(seg_store.any_dirty());
+    let seg_channels = seg_store.list_channels().unwrap();
+    let ro = seg_channels.iter().find(|c| c.read_only).unwrap();
+    let rw = seg_channels.iter().find(|c| !c.read_only).unwrap();
+    assert!(!seg_store.is_channel_dirty(ro.id));
+    assert!(seg_store.is_channel_dirty(rw.id));
+    assert!(reopened.annotations().tracks().unwrap().any_dirty());
+
+    let parked = reopened.park();
+    assert!(parked.has_unsaved_changes());
+    let mut resumed = ViewerSession::resume(parked, budgets)
+        .unwrap_or_else(|(_, e)| panic!("resume recovered session failed: {e}"));
+    assert!(resumed.annotations().has_unsaved_changes());
+    resumed.close_clean();
+}

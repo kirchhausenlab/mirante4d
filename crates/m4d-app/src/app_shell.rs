@@ -1,13 +1,15 @@
 use crate::app::{AppUi, SidebarTab};
 use crate::dialogs::{DialogChannel, DialogResult};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, read_single_drop};
+use crate::icons::{Icon, icon_button};
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
 use crate::start_ui::{OpenDatasetState, OpenPreviewState, StartAction, show_start_screen};
 use crate::tabs::TabContent;
 use crate::theme::UiPalette;
-use egui::{Pos2, Rect, Sense, Stroke, TextureId, Vec2};
+use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, TextureId, Vec2};
 use m4d_render::{GpuContext, OffscreenTarget};
+use m4d_viewer::ViewerSession;
 
 pub(crate) struct PanelTargetSlot {
     pub target: OffscreenTarget,
@@ -473,4 +475,81 @@ pub(crate) fn draw_hairline(ui: &mut egui::Ui, color: egui::Color32) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, color);
+}
+
+pub(crate) fn draw_recovery_modal(
+    ctx: &egui::Context,
+    session: &mut ViewerSession,
+    status_error: &mut Option<String>,
+) {
+    if session.annotations().recoverable_sessions().is_empty() {
+        return;
+    }
+    egui::Window::new("Recover Unsaved Session")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let n = session.annotations().recoverable_sessions().len();
+            ui.label(format!("{n} unsaved annotation session(s) found"));
+            ui.horizontal(|ui| {
+                if ui.button("Recover Latest").clicked() {
+                    match session.annotations_mut().recover_session(0) {
+                        Ok(()) => {
+                            *status_error = None;
+                            session.mark_all_dirty();
+                        }
+                        Err(err) => {
+                            *status_error = Some(format!("Failed to recover session: {err}"));
+                        }
+                    }
+                }
+                if ui.button("Discard").clicked() {
+                    match session
+                        .annotations_mut()
+                        .discard_recoverable_and_start_fresh()
+                    {
+                        Ok(()) => {
+                            *status_error = None;
+                            session.mark_all_dirty();
+                        }
+                        Err(err) => {
+                            *status_error = Some(format!("Failed to discard session: {err}"));
+                        }
+                    }
+                }
+            });
+        });
+}
+
+pub(crate) fn draw_status_error_toast(
+    ctx: &egui::Context,
+    pal: &UiPalette,
+    status_error: &mut Option<String>,
+) {
+    let Some(err_msg) = status_error.clone() else {
+        return;
+    };
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::unique("viewer-status-error"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.0, pal.error))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(pal.error, &err_msg);
+                        if icon_button(ui, Icon::Close, 20.0, false, true, "Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+        });
+    if dismiss {
+        *status_error = None;
+    }
 }

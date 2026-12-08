@@ -1,7 +1,10 @@
 use crate::error::AnnotationError;
-use m4d_format::os::{local_disk_scratch_root, open_exclusive_lock, write_file_atomic};
+use m4d_format::os::{
+    local_disk_scratch_root, open_exclusive_lock, open_existing_exclusive_lock, write_file_atomic,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -25,7 +28,7 @@ pub struct RecoverableSession {
 pub struct AnnotationSessionDir {
     dir: PathBuf,
     metadata: SessionMetadata,
-    _lock: File,
+    lock: Option<File>,
     clean_exit: bool,
 }
 
@@ -43,7 +46,16 @@ impl AnnotationSessionDir {
         fs::create_dir_all(&dir).map_err(|e| AnnotationError::io(&dir, e))?;
 
         let lock_path = dir.join("session.lock");
-        let lock = open_exclusive_lock(&lock_path).map_err(|_| AnnotationError::SessionLocked)?;
+        let lock = match open_exclusive_lock(&lock_path) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return Err(AnnotationError::SessionLocked);
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(AnnotationError::io(&lock_path, err));
+            }
+        };
 
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -55,35 +67,67 @@ impl AnnotationSessionDir {
             dataset_name: dataset_name.to_string(),
             created_unix_secs,
         };
-        let meta_bytes = serde_json::to_vec_pretty(&metadata)
-            .map_err(|e| AnnotationError::InvalidInput(e.to_string()))?;
-        write_file_atomic(&dir.join("session.json"), &meta_bytes, true)
-            .map_err(|e| AnnotationError::io(dir.join("session.json"), e))?;
+        let meta_path = dir.join("session.json");
+        let meta_bytes = match serde_json::to_vec_pretty(&metadata) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = remove_locked_session_dir(&dir, lock);
+                return Err(AnnotationError::InvalidInput(err.to_string()));
+            }
+        };
+        if let Err(err) = write_file_atomic(&meta_path, &meta_bytes, true) {
+            let _ = remove_locked_session_dir(&dir, lock);
+            return Err(AnnotationError::io(&meta_path, err));
+        }
 
         Ok(Self {
             dir,
             metadata,
-            _lock: lock,
+            lock: Some(lock),
             clean_exit: false,
         })
     }
 
     pub fn recover(session: &RecoverableSession) -> Result<Self, AnnotationError> {
         let lock_path = session.dir.join("session.lock");
-        let lock = open_exclusive_lock(&lock_path).map_err(|_| AnnotationError::SessionLocked)?;
+        let lock = open_existing_exclusive_lock(&lock_path)
+            .map_err(|err| map_lock_error(&lock_path, err))?;
+        let meta_path = session.dir.join("session.json");
+        let bytes = fs::read(&meta_path).map_err(|e| AnnotationError::io(&meta_path, e))?;
+        let metadata: SessionMetadata = serde_json::from_slice(&bytes)
+            .map_err(|e| AnnotationError::InvalidInput(e.to_string()))?;
+        if metadata.session_id != session.metadata.session_id
+            || metadata.package_id != session.metadata.package_id
+        {
+            return Err(AnnotationError::InvalidInput(
+                "session metadata mismatch".into(),
+            ));
+        }
         Ok(Self {
             dir: session.dir.clone(),
-            metadata: session.metadata.clone(),
-            _lock: lock,
+            metadata,
+            lock: Some(lock),
             clean_exit: false,
         })
     }
 
     pub fn discard(session: &RecoverableSession) -> Result<(), AnnotationError> {
         let lock_path = session.dir.join("session.lock");
-        let _lock = open_exclusive_lock(&lock_path).map_err(|_| AnnotationError::SessionLocked)?;
-        drop(_lock);
-        fs::remove_dir_all(&session.dir).map_err(|e| AnnotationError::io(&session.dir, e))
+        let lock = match open_existing_exclusive_lock(&lock_path) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !session.dir.exists() {
+                    return Ok(());
+                }
+                if ignore_not_found(fs::remove_dir(&session.dir)).is_ok() {
+                    return Ok(());
+                }
+                return Err(AnnotationError::io(&lock_path, err));
+            }
+            Err(err) => return Err(map_lock_error(&lock_path, err)),
+        };
+        remove_locked_session_dir(&session.dir, lock)
+            .map_err(|e| AnnotationError::io(&session.dir, e))
     }
 
     pub fn find_recoverable(
@@ -100,12 +144,14 @@ impl AnnotationSessionDir {
             if !dir.is_dir() {
                 continue;
             }
+            let meta_path = dir.join("session.json");
+            if !meta_path.exists() {
+                continue;
+            }
             let lock_path = dir.join("session.lock");
-            let Ok(lock) = open_exclusive_lock(&lock_path) else {
+            let Ok(lock) = open_existing_exclusive_lock(&lock_path) else {
                 continue;
             };
-            drop(lock);
-            let meta_path = dir.join("session.json");
             let Ok(bytes) = fs::read(&meta_path) else {
                 continue;
             };
@@ -117,17 +163,30 @@ impl AnnotationSessionDir {
             }
             let seg_path = dir.join("segmentation.sqlite");
             let tr_path = dir.join("tracks.sqlite");
-            let has_segmentation = sqlite_has_user_channels(&seg_path);
-            let has_tracks = sqlite_has_user_channels(&tr_path);
-            if has_segmentation || has_tracks {
-                found.push(RecoverableSession {
-                    dir,
-                    metadata,
-                    has_segmentation,
-                    has_tracks,
-                });
-            } else {
-                let _ = fs::remove_dir_all(&dir);
+            let seg_probe = sqlite_probe_table(
+                &seg_path,
+                "channels",
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE read_only = 0)",
+            );
+            let track_probe = sqlite_probe_table(
+                &tr_path,
+                "track_channels",
+                "SELECT EXISTS(SELECT 1 FROM track_channels)",
+            );
+            match (seg_probe, track_probe) {
+                (SqliteProbe::HasData, _) | (_, SqliteProbe::HasData) => {
+                    drop(lock);
+                    found.push(RecoverableSession {
+                        dir,
+                        metadata,
+                        has_segmentation: seg_probe == SqliteProbe::HasData,
+                        has_tracks: track_probe == SqliteProbe::HasData,
+                    });
+                }
+                (SqliteProbe::Empty, SqliteProbe::Empty) => {
+                    let _ = remove_locked_session_dir(&dir, lock);
+                }
+                _ => {}
             }
         }
         found.sort_by_key(|s| std::cmp::Reverse(s.metadata.created_unix_secs));
@@ -157,28 +216,104 @@ impl AnnotationSessionDir {
 
 impl Drop for AnnotationSessionDir {
     fn drop(&mut self) {
-        if self.clean_exit {
-            let _ = fs::remove_dir_all(&self.dir);
+        if self.clean_exit
+            && let Some(lock) = self.lock.take()
+        {
+            let _ = remove_locked_session_dir(&self.dir, lock);
         }
     }
 }
 
-fn sqlite_has_user_channels(path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqliteProbe {
+    HasData,
+    Empty,
+    Error,
+}
+
+fn map_lock_error(lock_path: &Path, err: io::Error) -> AnnotationError {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        AnnotationError::SessionLocked
+    } else {
+        AnnotationError::io(lock_path, err)
+    }
+}
+
+fn ignore_not_found(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_session_contents_except_lock(dir: &Path) -> io::Result<()> {
+    ignore_not_found(fs::remove_file(dir.join("session.json")))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if entry.file_name() == "session.lock" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            ignore_not_found(fs::remove_dir_all(&path))?;
+        } else {
+            ignore_not_found(fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_locked_session_dir(dir: &Path, lock: File) -> io::Result<()> {
+    remove_session_contents_except_lock(dir)?;
+    let lock_path = dir.join("session.lock");
+    #[cfg(unix)]
+    {
+        ignore_not_found(fs::remove_file(&lock_path))?;
+        ignore_not_found(fs::remove_dir(dir))?;
+        drop(lock);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock);
+        ignore_not_found(fs::remove_file(&lock_path))?;
+        ignore_not_found(fs::remove_dir(dir))?;
+    }
+    Ok(())
+}
+
+fn sqlite_probe_table(path: &Path, table: &str, query: &str) -> SqliteProbe {
     if !path.exists() {
-        return false;
+        return SqliteProbe::Empty;
     }
     let Ok(conn) = rusqlite::Connection::open(path) else {
-        return false;
+        return SqliteProbe::Error;
     };
-    let has_ro_col: bool = conn
-        .prepare("SELECT read_only FROM channels LIMIT 1")
-        .is_ok();
-    let sql = if has_ro_col {
-        "SELECT EXISTS(SELECT 1 FROM channels WHERE read_only = 0)"
-    } else {
-        "SELECT EXISTS(SELECT 1 FROM channels)"
+    let table_exists = match conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(v) => v != 0,
+        Err(_) => return SqliteProbe::Error,
     };
-    conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0
+    if !table_exists {
+        return SqliteProbe::Empty;
+    }
+    match conn.query_row(query, [], |r| r.get::<_, i64>(0)) {
+        Ok(v) if v != 0 => SqliteProbe::HasData,
+        Ok(_) => SqliteProbe::Empty,
+        Err(_) => SqliteProbe::Error,
+    }
 }
 
 fn resolve_sessions_base(scratch_root: Option<&Path>, package_id: Uuid) -> PathBuf {

@@ -1,4 +1,5 @@
 mod segmentation;
+mod session;
 mod tracks;
 
 use m4d_format::{

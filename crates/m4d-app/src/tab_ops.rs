@@ -368,10 +368,11 @@ impl AppUi {
             self.active_tab = 0;
         }
 
+        let init_error = session.annotations_mut().take_init_error();
         self.session = Some(session);
         self.renderer = Some(renderer);
         self.dialog_ch = DialogChannel::default();
-        self.status_error = None;
+        self.status_error = init_error.map(|e| format!("Annotation session error: {e}"));
         self.duplicate_notice = None;
         self.sidebar_tab = SidebarTab::Dynamic;
         self.modals = ModalState::default();
@@ -587,16 +588,19 @@ impl AppUi {
         let dataset_name = parked.dataset_name.clone();
         let package_id = parked.package_id;
         let ok = match ViewerSession::resume(*parked, self.config.budgets) {
-            Ok(session) => match VolumeRenderer::new(
+            Ok(mut session) => match VolumeRenderer::new(
                 gpu,
                 session.manifest().intensity_type,
                 self.config.budgets.vram_bytes,
             ) {
                 Ok(renderer) => {
+                    let init_error = session.annotations_mut().take_init_error();
                     self.session = Some(session);
                     self.renderer = Some(renderer);
                     self.sidebar_tab = sidebar_tab;
                     self.vol3d_showing_interactive = false;
+                    self.status_error =
+                        init_error.map(|e| format!("Annotation session error: {e}"));
                     self.tabs[self.active_tab].content = TabContent::ActiveDataset {
                         canonical_path,
                         dataset_name,

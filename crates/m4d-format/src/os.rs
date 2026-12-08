@@ -105,6 +105,19 @@ pub fn open_exclusive_lock(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+pub fn open_existing_exclusive_lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(path)?;
+    file.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "file is locked"),
+        fs::TryLockError::Error(io_err) => io_err,
+    })?;
+    Ok(file)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryInfo {
     pub total_bytes: u64,

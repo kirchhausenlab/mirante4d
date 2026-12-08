@@ -125,7 +125,7 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
     impl Drop for CrashCleanup {
         fn drop(&mut self) {
             for rec in m4d_annotations::AnnotationSessionDir::find_recoverable(None, self.0) {
-                let _ = std::fs::remove_dir_all(&rec.dir);
+                let _ = m4d_annotations::AnnotationSessionDir::discard(&rec);
             }
         }
     }
@@ -162,8 +162,42 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
         "reopening after unclosed dirty session must show Recover Unsaved Session modal: {}",
         reopened.all_text_joined()
     );
+    let rec_entry = reopened
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .recoverable_sessions()[0]
+        .clone();
+    let held_lock = m4d_annotations::AnnotationSessionDir::recover(&rec_entry).unwrap();
+    reopened.click_exact_text("Recover Latest");
+    reopened.settle(2);
+    assert!(
+        reopened
+            .all_text_joined()
+            .contains("Failed to recover session"),
+        "failed recovery must surface error toast: {}",
+        reopened.all_text_joined()
+    );
+    assert!(reopened.find_exact_text("Recover Latest").is_some());
+    drop(held_lock);
+
     reopened.click_exact_text("Recover Latest");
     reopened.settle(5);
+    assert!(
+        !reopened
+            .all_text_joined()
+            .contains("Failed to recover session")
+    );
+    assert!(
+        reopened
+            .app
+            .session()
+            .unwrap()
+            .annotations()
+            .has_unsaved_changes(),
+        "recovered unsaved session must remain marked dirty until saved"
+    );
     let restored_ch = reopened.app.session().unwrap().annotations().seg_channels();
     assert!(!restored_ch.is_empty());
     let occupied = reopened
@@ -176,6 +210,34 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
         .list_occupied_l0_chunks(restored_ch[0].id, 0)
         .unwrap();
     assert!(!occupied.is_empty());
+    reopened.app.close_all_tabs();
+
+    {
+        let mut crashed_discard =
+            m4d_viewer::ViewerSession::open(&crash_pkg, m4d_viewer::MemoryBudgets::auto_detect())
+                .unwrap();
+        let tracks = crashed_discard.annotations_mut().tracks_mut().unwrap();
+        tracks.create_channel("DiscardMe").unwrap();
+    }
+    let mut discard_app = E2eApp::new(1280, 800);
+    discard_app.open_package(&crash_pkg);
+    assert!(discard_app.find_exact_text("Discard").is_some());
+    discard_app.click_exact_text("Discard");
+    discard_app.settle(3);
+    assert!(discard_app.find_exact_text("Recover Latest").is_none());
+    assert!(
+        discard_app
+            .app
+            .session()
+            .unwrap()
+            .annotations()
+            .tracks()
+            .unwrap()
+            .list_channels()
+            .unwrap()
+            .is_empty()
+    );
+    discard_app.app.close_all_tabs();
 }
 
 #[test]

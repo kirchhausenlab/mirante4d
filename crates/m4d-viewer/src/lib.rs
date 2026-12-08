@@ -1,4 +1,5 @@
 mod annotations;
+mod annotations_channels;
 mod annotations_edit;
 mod annotations_gpu;
 mod brick_cache;

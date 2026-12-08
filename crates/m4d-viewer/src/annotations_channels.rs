@@ -1,0 +1,237 @@
+use crate::annotations::{AnnotationBridge, SegTool};
+use crate::state::PanelKind;
+use m4d_annotations::{AnnotationError, LabelInfo, SegmentationChannel};
+use std::path::Path;
+
+impl AnnotationBridge {
+    pub fn is_active_seg_read_only(&self) -> bool {
+        let (Some(seg), Some(ch_id)) = (self.seg.as_ref(), self.active_seg_channel) else {
+            return false;
+        };
+        seg.list_channels()
+            .ok()
+            .and_then(|list| list.into_iter().find(|c| c.id == ch_id))
+            .is_some_and(|c| c.read_only)
+    }
+
+    pub fn select_seg_channel(&mut self, ch_id: u32) {
+        self.active_seg_channel = Some(ch_id);
+        if let Some(seg) = self.seg.as_ref()
+            && let Ok(labels) = seg.list_labels(ch_id)
+            && !labels.iter().any(|l| l.label_id == self.active_label_id)
+            && let Some(first) = labels.first()
+        {
+            self.active_label_id = first.label_id;
+        }
+        self.palette_dirty = true;
+        self.full_sync_needed = true;
+    }
+
+    pub fn create_seg_channel(
+        &mut self,
+        name: &str,
+    ) -> Result<SegmentationChannel, AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        let ch = seg.create_channel(name)?;
+        let lbl = seg.allocate_label(ch.id, Some("Label 1"))?;
+        self.active_seg_channel = Some(ch.id);
+        self.active_label_id = lbl.label_id;
+        if self.seg_tool == SegTool::Hand {
+            self.seg_tool = SegTool::PaintBrush;
+        }
+        self.palette_dirty = true;
+        self.full_sync_needed = true;
+        Ok(ch)
+    }
+
+    pub fn copy_seg_channel(
+        &mut self,
+        src_channel_id: u32,
+        new_name: &str,
+    ) -> Result<SegmentationChannel, AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        let ch = seg.copy_channel(src_channel_id, new_name)?;
+        self.select_seg_channel(ch.id);
+        Ok(ch)
+    }
+
+    pub fn load_seg_sqlite(
+        &mut self,
+        path: &Path,
+    ) -> Result<Vec<SegmentationChannel>, AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        let loaded = seg.import_sqlite(path, None, false)?;
+        if let Some(first) = loaded.first() {
+            self.select_seg_channel(first.id);
+        }
+        Ok(loaded)
+    }
+
+    pub fn delete_seg_channel(&mut self, ch_id: u32) -> Result<(), AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        seg.delete_channel(ch_id)?;
+        let remaining = seg.list_channels()?;
+        self.active_seg_channel = remaining.first().map(|c| c.id);
+        self.palette_dirty = true;
+        self.full_sync_needed = true;
+        Ok(())
+    }
+
+    pub fn allocate_label(&mut self, name: Option<&str>) -> Result<LabelInfo, AnnotationError> {
+        let ch = self
+            .active_seg_channel
+            .ok_or_else(|| AnnotationError::InvalidInput("no active seg channel".into()))?;
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        let info = seg.allocate_label(ch, name)?;
+        self.active_label_id = info.label_id;
+        self.palette_dirty = true;
+        Ok(info)
+    }
+
+    pub fn update_label(&mut self, info: &LabelInfo) -> Result<(), AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        seg.upsert_label(info)?;
+        self.palette_dirty = true;
+        Ok(())
+    }
+
+    pub fn delete_label(&mut self, label_id: u16) -> Result<(), AnnotationError> {
+        let Some(ch) = self.active_seg_channel else {
+            return Ok(());
+        };
+        let Some(seg) = self.seg.as_mut() else {
+            return Ok(());
+        };
+        let dirty = seg.delete_label(ch, label_id, self.manifest.timepoint_count)?;
+        self.dirty_chunks.extend(dirty);
+        if self.active_label_id == label_id
+            && let Some(first) = seg.list_labels(ch)?.first()
+        {
+            self.active_label_id = first.label_id;
+        }
+        self.palette_dirty = true;
+        Ok(())
+    }
+
+    pub fn clear_label_at_t(&mut self, label_id: u16, t: u32) -> Result<bool, AnnotationError> {
+        let Some(ch) = self.active_seg_channel else {
+            return Ok(false);
+        };
+        let Some(seg) = self.seg.as_mut() else {
+            return Ok(false);
+        };
+        let dirty = seg.clear_label_at_t(ch, label_id, t)?;
+        let changed = !dirty.is_empty();
+        self.dirty_chunks.extend(dirty);
+        Ok(changed)
+    }
+
+    pub fn clear_all_labels(&mut self) -> Result<(), AnnotationError> {
+        let Some(ch) = self.active_seg_channel else {
+            return Ok(());
+        };
+        let Some(seg) = self.seg.as_mut() else {
+            return Ok(());
+        };
+        seg.clear_all_labels(ch)?;
+        self.palette_dirty = true;
+        self.full_sync_needed = true;
+        Ok(())
+    }
+
+    pub fn reorder_label(&mut self, label_id: u16, delta: i32) -> Result<(), AnnotationError> {
+        let Some(ch) = self.active_seg_channel else {
+            return Ok(());
+        };
+        let Some(seg) = self.seg.as_mut() else {
+            return Ok(());
+        };
+        seg.reorder_label(ch, label_id, delta)
+    }
+
+    pub fn pick_label_at(&mut self, t: u32, voxel: [u32; 3]) -> Result<u16, AnnotationError> {
+        let Some(ch) = self.active_seg_channel else {
+            return Ok(0);
+        };
+        let Some(seg) = self.seg.as_mut() else {
+            return Ok(0);
+        };
+        let picked = seg.pick_label_at(ch, t, voxel)?;
+        if picked != 0 {
+            self.active_label_id = picked;
+            self.last_op_summary = Some(format!("Picked label {picked}"));
+        }
+        Ok(picked)
+    }
+
+    pub fn set_seg_channel_style(
+        &mut self,
+        ch_id: u32,
+        visible: bool,
+        opacity: f32,
+    ) -> Result<(), AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        seg.set_channel_visibility(ch_id, visible)?;
+        seg.set_channel_opacity(ch_id, opacity)?;
+        Ok(())
+    }
+
+    pub fn active_seg_stroke_panel(&self) -> Option<PanelKind> {
+        self.active_stroke.as_ref().map(|s| s.panel)
+    }
+
+    pub fn sample_visible_label_cached(&self, t: u32, full_xyz: [u32; 3]) -> u16 {
+        if !self.cached_ch_visible {
+            return 0;
+        }
+        let Some(ch) = self.active_seg_channel else {
+            return 0;
+        };
+        let raw = if let Some(stroke) = self.active_stroke.as_ref()
+            && let Some(v) = stroke.peek_voxel(t, ch, full_xyz)
+        {
+            v
+        } else if let Some(seg) = self.seg.as_ref() {
+            seg.peek_cached_voxel(ch, t, full_xyz)
+        } else {
+            0
+        };
+        if raw != 0 && self.cached_visible_labels.contains(&raw) {
+            raw
+        } else {
+            0
+        }
+    }
+
+    pub fn label_display_name(&self, label_id: u16) -> String {
+        self.cached_label_names
+            .get(&label_id)
+            .cloned()
+            .unwrap_or_else(|| format!("#{label_id}"))
+    }
+
+    pub fn label_color_srgb(&self, label_id: u16) -> Option<[f32; 3]> {
+        self.cached_label_colors.get(&label_id).copied()
+    }
+}

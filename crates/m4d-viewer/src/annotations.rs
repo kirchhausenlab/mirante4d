@@ -1,14 +1,12 @@
 use crate::seg_stroke::ActiveSegStroke;
-use crate::state::PanelKind;
 use glam::DVec3;
 use m4d_annotations::{
     AnnotationError, AnnotationSessionDir, ConnectedFillParams, ConnectedRegion, FillScope,
-    LabelChunkKey, LabelInfo, RecoverableSession, SegmentationChannel, SegmentationStore,
-    TracksStore,
+    LabelChunkKey, RecoverableSession, SegmentationStore, TracksStore,
 };
 use m4d_format::Manifest;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
@@ -88,7 +86,6 @@ impl ParkedAnnotations {
 pub struct AnnotationBridge {
     package_dir: PathBuf,
     pub(crate) manifest: Manifest,
-    session_dir: Option<AnnotationSessionDir>,
     recoverable: Vec<RecoverableSession>,
     pub(crate) seg: Option<SegmentationStore>,
     pub(crate) tracks: Option<TracksStore>,
@@ -133,6 +130,8 @@ pub struct AnnotationBridge {
     pub(crate) cached_visible_labels: HashSet<u16>,
     pub(crate) cached_label_names: HashMap<u16, String>,
     pub(crate) cached_label_colors: HashMap<u16, [f32; 3]>,
+    init_error: Option<String>,
+    session_dir: Option<AnnotationSessionDir>,
 }
 
 impl AnnotationBridge {
@@ -186,11 +185,22 @@ impl AnnotationBridge {
             cached_visible_labels: HashSet::new(),
             cached_label_names: HashMap::new(),
             cached_label_colors: HashMap::new(),
+            init_error: None,
         };
-        if bridge.recoverable.is_empty() {
-            let _ = bridge.start_fresh();
+        if bridge.recoverable.is_empty()
+            && let Err(err) = bridge.start_fresh()
+        {
+            bridge.init_error = Some(err.to_string());
         }
         bridge
+    }
+
+    pub fn init_error(&self) -> Option<&str> {
+        self.init_error.as_deref()
+    }
+
+    pub fn take_init_error(&mut self) -> Option<String> {
+        self.init_error.take()
     }
 
     pub fn recoverable_sessions(&self) -> &[RecoverableSession] {
@@ -203,57 +213,154 @@ impl AnnotationBridge {
             self.manifest.package_identifier,
             &self.manifest.dataset_name,
         )?;
-        self.open_stores(dir, true)
+        self.open_stores(dir, true)?;
+        self.init_error = None;
+        Ok(())
     }
 
     pub fn recover_session(&mut self, index: usize) -> Result<(), AnnotationError> {
         let Some(rec) = self.recoverable.get(index).cloned() else {
-            return self.start_fresh();
+            return Err(AnnotationError::InvalidInput(
+                "recoverable session index out of range".into(),
+            ));
         };
         let dir = AnnotationSessionDir::recover(&rec)?;
+        self.open_stores(dir, false)?;
         self.recoverable.clear();
-        self.open_stores(dir, false)
+        self.init_error = None;
+        Ok(())
     }
 
     pub fn discard_recoverable_and_start_fresh(&mut self) -> Result<(), AnnotationError> {
-        let recs = std::mem::take(&mut self.recoverable);
-        for r in &recs {
-            let _ = AnnotationSessionDir::discard(r);
+        let mut remaining = Vec::new();
+        let mut first_err: Option<AnnotationError> = None;
+        for r in self.recoverable.drain(..) {
+            match AnnotationSessionDir::discard(&r) {
+                Ok(()) | Err(AnnotationError::SessionLocked) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    remaining.push(r);
+                }
+            }
         }
-        self.start_fresh()
+        self.recoverable = remaining;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        match self.start_fresh() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.init_error = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     fn open_stores(
         &mut self,
-        dir: AnnotationSessionDir,
+        mut dir: AnnotationSessionDir,
         load_packaged: bool,
     ) -> Result<(), AnnotationError> {
-        let mut seg = SegmentationStore::open(
-            &dir.segmentation_db_path(),
-            self.manifest.dimensions_xyz,
-            self.manifest.levels.clone(),
-        )?;
-        if load_packaged {
-            for pseg in &self.manifest.packaged_segmentations {
-                let db_path = self.package_dir.join(&pseg.relative_path);
-                if db_path.exists() {
-                    let _ = seg.import_sqlite(&db_path, Some(&pseg.label), true);
+        struct OpenedStores {
+            seg: SegmentationStore,
+            tracks: TracksStore,
+            active_seg_channel: Option<u32>,
+            active_label_id: Option<u16>,
+            active_track_channel: Option<u32>,
+            active_track_id: Option<u32>,
+        }
+        let opened = (|| -> Result<OpenedStores, AnnotationError> {
+            let mut seg = SegmentationStore::open(
+                &dir.segmentation_db_path(),
+                self.manifest.dimensions_xyz,
+                self.manifest.levels.clone(),
+            )?;
+            if load_packaged {
+                for pseg in &self.manifest.packaged_segmentations {
+                    let db_path = self.package_dir.join(&pseg.relative_path);
+                    if db_path.exists() {
+                        let _ = seg.import_sqlite(&db_path, Some(&pseg.label), true);
+                    }
                 }
             }
-        }
-        let tracks = TracksStore::open(&dir.tracks_db_path())?;
-        self.active_seg_channel = seg.list_channels()?.first().map(|c| c.id);
-        if let Some(ch) = self.active_seg_channel
-            && let Some(first_lbl) = seg.list_labels(ch)?.first()
+            let mut tracks = TracksStore::open(&dir.tracks_db_path())?;
+            let seg_channels = seg.list_channels()?;
+            let track_channels = tracks.list_channels()?;
+            if !load_packaged {
+                let seg_dirty: HashSet<u32> = seg_channels
+                    .iter()
+                    .filter(|c| !c.read_only)
+                    .map(|c| c.id)
+                    .collect();
+                seg.set_dirty_channels(seg_dirty);
+                let track_dirty: HashSet<u32> = track_channels.iter().map(|c| c.id).collect();
+                tracks.set_dirty_channels(track_dirty);
+            }
+            let active_seg_channel = seg_channels.first().map(|c| c.id);
+            let active_label_id = if let Some(ch) = active_seg_channel {
+                seg.list_labels(ch)?.first().map(|l| l.label_id)
+            } else {
+                None
+            };
+            let active_track_channel = track_channels.first().map(|c| c.id);
+            let active_track_id = if let Some(ch) = active_track_channel {
+                tracks.list_tracks(ch)?.first().map(|t| t.id)
+            } else {
+                None
+            };
+            Ok(OpenedStores {
+                seg,
+                tracks,
+                active_seg_channel,
+                active_label_id,
+                active_track_channel,
+                active_track_id,
+            })
+        })();
+
+        let opened = match opened {
+            Ok(v) => v,
+            Err(err) => {
+                if load_packaged {
+                    dir.mark_clean_close();
+                }
+                return Err(err);
+            }
+        };
+
+        let had_unsaved = self.has_unsaved_changes();
+        self.cancel_pending_fill_and_wait();
+        self.active_stroke = None;
+        self.seg = None;
+        self.tracks = None;
+        if let Some(mut old_dir) = self.session_dir.take()
+            && !had_unsaved
         {
-            self.active_label_id = first_lbl.label_id;
+            old_dir.mark_clean_close();
         }
-        self.active_track_channel = tracks.list_channels()?.first().map(|c| c.id);
-        if let Some(ch) = self.active_track_channel {
-            self.active_track_id = tracks.list_tracks(ch)?.first().map(|t| t.id);
+
+        self.active_seg_channel = opened.active_seg_channel;
+        if let Some(lbl) = opened.active_label_id {
+            self.active_label_id = lbl;
         }
-        self.seg = Some(seg);
-        self.tracks = Some(tracks);
+        self.active_track_channel = opened.active_track_channel;
+        self.active_track_id = opened.active_track_id;
+        self.hovered_track_id = None;
+        self.drag_track_override = None;
+        self.last_op_summary = None;
+        self.dirty_chunks.clear();
+        self.last_synced_t = None;
+        self.last_synced_ch = None;
+        self.synced_label_lods = None;
+        self.last_desired_label_lods = None;
+        self.cached_ch_visible = false;
+        self.cached_visible_labels.clear();
+        self.cached_label_names.clear();
+        self.cached_label_colors.clear();
+        self.seg = Some(opened.seg);
+        self.tracks = Some(opened.tracks);
         self.session_dir = Some(dir);
         self.palette_dirty = true;
         self.full_sync_needed = true;
@@ -433,12 +540,13 @@ impl AnnotationBridge {
             cached_visible_labels: HashSet::new(),
             cached_label_names: HashMap::new(),
             cached_label_colors: HashMap::new(),
+            init_error: None,
         };
         if bridge.session_dir.is_none()
             && bridge.recoverable.is_empty()
             && let Err(err) = bridge.start_fresh()
         {
-            return Err((Box::new(bridge.park()), err));
+            bridge.init_error = Some(err.to_string());
         }
         Ok(bridge)
     }
@@ -457,236 +565,5 @@ impl AnnotationBridge {
 
     pub fn tracks_mut(&mut self) -> Option<&mut TracksStore> {
         self.tracks.as_mut()
-    }
-
-    pub fn is_active_seg_read_only(&self) -> bool {
-        let (Some(seg), Some(ch_id)) = (self.seg.as_ref(), self.active_seg_channel) else {
-            return false;
-        };
-        seg.list_channels()
-            .ok()
-            .and_then(|list| list.into_iter().find(|c| c.id == ch_id))
-            .is_some_and(|c| c.read_only)
-    }
-
-    pub fn select_seg_channel(&mut self, ch_id: u32) {
-        self.active_seg_channel = Some(ch_id);
-        if let Some(seg) = self.seg.as_ref()
-            && let Ok(labels) = seg.list_labels(ch_id)
-            && !labels.iter().any(|l| l.label_id == self.active_label_id)
-            && let Some(first) = labels.first()
-        {
-            self.active_label_id = first.label_id;
-        }
-        self.palette_dirty = true;
-        self.full_sync_needed = true;
-    }
-
-    pub fn create_seg_channel(
-        &mut self,
-        name: &str,
-    ) -> Result<SegmentationChannel, AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        let ch = seg.create_channel(name)?;
-        let lbl = seg.allocate_label(ch.id, Some("Label 1"))?;
-        self.active_seg_channel = Some(ch.id);
-        self.active_label_id = lbl.label_id;
-        if self.seg_tool == SegTool::Hand {
-            self.seg_tool = SegTool::PaintBrush;
-        }
-        self.palette_dirty = true;
-        self.full_sync_needed = true;
-        Ok(ch)
-    }
-
-    pub fn copy_seg_channel(
-        &mut self,
-        src_channel_id: u32,
-        new_name: &str,
-    ) -> Result<SegmentationChannel, AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        let ch = seg.copy_channel(src_channel_id, new_name)?;
-        self.select_seg_channel(ch.id);
-        Ok(ch)
-    }
-
-    pub fn load_seg_sqlite(
-        &mut self,
-        path: &Path,
-    ) -> Result<Vec<SegmentationChannel>, AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        let loaded = seg.import_sqlite(path, None, false)?;
-        if let Some(first) = loaded.first() {
-            self.select_seg_channel(first.id);
-        }
-        Ok(loaded)
-    }
-
-    pub fn delete_seg_channel(&mut self, ch_id: u32) -> Result<(), AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        seg.delete_channel(ch_id)?;
-        let remaining = seg.list_channels()?;
-        self.active_seg_channel = remaining.first().map(|c| c.id);
-        self.palette_dirty = true;
-        self.full_sync_needed = true;
-        Ok(())
-    }
-
-    pub fn allocate_label(&mut self, name: Option<&str>) -> Result<LabelInfo, AnnotationError> {
-        let ch = self
-            .active_seg_channel
-            .ok_or_else(|| AnnotationError::InvalidInput("no active seg channel".into()))?;
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        let info = seg.allocate_label(ch, name)?;
-        self.active_label_id = info.label_id;
-        self.palette_dirty = true;
-        Ok(info)
-    }
-
-    pub fn update_label(&mut self, info: &LabelInfo) -> Result<(), AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        seg.upsert_label(info)?;
-        self.palette_dirty = true;
-        Ok(())
-    }
-
-    pub fn delete_label(&mut self, label_id: u16) -> Result<(), AnnotationError> {
-        let Some(ch) = self.active_seg_channel else {
-            return Ok(());
-        };
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(());
-        };
-        let dirty = seg.delete_label(ch, label_id, self.manifest.timepoint_count)?;
-        self.dirty_chunks.extend(dirty);
-        if self.active_label_id == label_id
-            && let Some(first) = seg.list_labels(ch)?.first()
-        {
-            self.active_label_id = first.label_id;
-        }
-        self.palette_dirty = true;
-        Ok(())
-    }
-
-    pub fn clear_label_at_t(&mut self, label_id: u16, t: u32) -> Result<bool, AnnotationError> {
-        let Some(ch) = self.active_seg_channel else {
-            return Ok(false);
-        };
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(false);
-        };
-        let dirty = seg.clear_label_at_t(ch, label_id, t)?;
-        let changed = !dirty.is_empty();
-        self.dirty_chunks.extend(dirty);
-        Ok(changed)
-    }
-
-    pub fn clear_all_labels(&mut self) -> Result<(), AnnotationError> {
-        let Some(ch) = self.active_seg_channel else {
-            return Ok(());
-        };
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(());
-        };
-        seg.clear_all_labels(ch)?;
-        self.palette_dirty = true;
-        self.full_sync_needed = true;
-        Ok(())
-    }
-
-    pub fn reorder_label(&mut self, label_id: u16, delta: i32) -> Result<(), AnnotationError> {
-        let Some(ch) = self.active_seg_channel else {
-            return Ok(());
-        };
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(());
-        };
-        seg.reorder_label(ch, label_id, delta)
-    }
-
-    pub fn pick_label_at(&mut self, t: u32, voxel: [u32; 3]) -> Result<u16, AnnotationError> {
-        let Some(ch) = self.active_seg_channel else {
-            return Ok(0);
-        };
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(0);
-        };
-        let picked = seg.pick_label_at(ch, t, voxel)?;
-        if picked != 0 {
-            self.active_label_id = picked;
-            self.last_op_summary = Some(format!("Picked label {picked}"));
-        }
-        Ok(picked)
-    }
-
-    pub fn set_seg_channel_style(
-        &mut self,
-        ch_id: u32,
-        visible: bool,
-        opacity: f32,
-    ) -> Result<(), AnnotationError> {
-        let seg = self
-            .seg
-            .as_mut()
-            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        seg.set_channel_visibility(ch_id, visible)?;
-        seg.set_channel_opacity(ch_id, opacity)?;
-        Ok(())
-    }
-
-    pub fn active_seg_stroke_panel(&self) -> Option<PanelKind> {
-        self.active_stroke.as_ref().map(|s| s.panel)
-    }
-
-    pub fn sample_visible_label_cached(&self, t: u32, full_xyz: [u32; 3]) -> u16 {
-        if !self.cached_ch_visible {
-            return 0;
-        }
-        let Some(ch) = self.active_seg_channel else {
-            return 0;
-        };
-        let raw = if let Some(stroke) = self.active_stroke.as_ref()
-            && let Some(v) = stroke.peek_voxel(t, ch, full_xyz)
-        {
-            v
-        } else if let Some(seg) = self.seg.as_ref() {
-            seg.peek_cached_voxel(ch, t, full_xyz)
-        } else {
-            0
-        };
-        if raw != 0 && self.cached_visible_labels.contains(&raw) {
-            raw
-        } else {
-            0
-        }
-    }
-
-    pub fn label_display_name(&self, label_id: u16) -> String {
-        self.cached_label_names
-            .get(&label_id)
-            .cloned()
-            .unwrap_or_else(|| format!("#{label_id}"))
-    }
-
-    pub fn label_color_srgb(&self, label_id: u16) -> Option<[f32; 3]> {
-        self.cached_label_colors.get(&label_id).copied()
     }
 }

@@ -1,9 +1,10 @@
-use crate::app_shell::{PanelTargetSlot, draw_hairline, draw_sidebar_tabs};
+use crate::app_shell::{
+    PanelTargetSlot, draw_hairline, draw_recovery_modal, draw_sidebar_tabs, draw_status_error_toast,
+};
 use crate::channel_ui::show_channel_panel;
 use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
-use crate::icons::{Icon, icon_button};
 use crate::modals::{ModalState, show_modals};
 use crate::render_ui::{show_render_tab, show_settings_tab};
 use crate::resource_ui::ResourceViewData;
@@ -17,7 +18,7 @@ use crate::tracks_ui::show_tracks_panel;
 use crate::viewer_bar::{show_channels_bar, show_menu_bar, show_readouts_bar};
 use crate::viewer_ui::show_viewports;
 use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
-use egui::{CornerRadius, Rect, Stroke, Vec2};
+use egui::{Rect, Vec2};
 use m4d_annotations::TiffExportLayout;
 use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
 use m4d_render::{GpuContext, VolumeRenderer};
@@ -454,28 +455,7 @@ impl AppUi {
 
         let layout_before = self.session.as_ref().map(|s| s.state().layout);
         if let Some(session) = self.session.as_mut() {
-            if !session.annotations().recoverable_sessions().is_empty() {
-                egui::Window::new("Recover Unsaved Session")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(&ctx, |ui| {
-                        let n = session.annotations().recoverable_sessions().len();
-                        ui.label(format!("{n} unsaved annotation session(s) found"));
-                        ui.horizontal(|ui| {
-                            if ui.button("Recover Latest").clicked() {
-                                let _ = session.annotations_mut().recover_session(0);
-                                session.mark_all_dirty();
-                            }
-                            if ui.button("Discard").clicked() {
-                                let _ = session
-                                    .annotations_mut()
-                                    .discard_recoverable_and_start_fresh();
-                                session.mark_all_dirty();
-                            }
-                        });
-                    });
-            }
+            draw_recovery_modal(&ctx, session, &mut self.status_error);
 
             let top_frame = egui::Frame::new()
                 .fill(pal.surface)
@@ -587,32 +567,7 @@ impl AppUi {
         self.telemetry_visible = resource_ui_visible;
         self.telemetry.set_active(resource_ui_visible);
 
-        if let Some(err_msg) = self.status_error.clone() {
-            let mut dismiss = false;
-            egui::Area::new(egui::Id::unique("viewer-status-error"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .stroke(Stroke::new(1.0, pal.error))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(pal.error, &err_msg);
-                                if icon_button(ui, Icon::Close, 20.0, false, true, "Dismiss")
-                                    .clicked()
-                                {
-                                    dismiss = true;
-                                }
-                            });
-                        });
-                });
-            if dismiss {
-                self.status_error = None;
-            }
-        }
+        draw_status_error_toast(&ctx, &pal, &mut self.status_error);
 
         self.apply_ui_actions(gpu, top_action, seg_action, tracks_action, settings_action);
 
