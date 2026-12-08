@@ -1,4 +1,4 @@
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use m4d_format::{IntensityType, PhysicalUnit};
 use m4d_packaging::{
     BackgroundMaskConfig, ChannelSourceConfig, ChannelSourceKind, DetectedPaddingCandidate,
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 pub struct PreflightChannelRow {
+    pub id: u64,
     pub source_path: Option<PathBuf>,
     pub inspection: Option<SourceInspection>,
     pub inspect_error: Option<String>,
@@ -26,9 +27,10 @@ pub struct PreflightChannelRow {
     pub bg_share: bool,
 }
 
-impl Default for PreflightChannelRow {
-    fn default() -> Self {
+impl PreflightChannelRow {
+    pub fn with_id(id: u64) -> Self {
         Self {
+            id,
             source_path: None,
             inspection: None,
             inspect_error: None,
@@ -46,12 +48,26 @@ impl Default for PreflightChannelRow {
     }
 }
 
+impl Default for PreflightChannelRow {
+    fn default() -> Self {
+        Self::with_id(0)
+    }
+}
+
+#[derive(Clone)]
+pub struct PendingImportWarnings {
+    pub path: PathBuf,
+    pub warnings: Vec<PackagingWarning>,
+    pub overwrote_existing: bool,
+}
+
 pub struct RunningImport {
     pub cancel: Arc<AtomicBool>,
     pub progress_rx: Receiver<PackagingProgress>,
     pub done_rx: Receiver<Result<PackagingOutput, String>>,
     pub last_progress: Option<PackagingProgress>,
     pub worker: Option<JoinHandle<()>>,
+    pub overwrote_existing: bool,
 }
 
 pub struct ImportWizardState {
@@ -59,6 +75,7 @@ pub struct ImportWizardState {
     pub dataset_name: String,
     pub dataset_description: String,
     pub channels: Vec<PreflightChannelRow>,
+    next_row_id: u64,
     pub target_intensity: IntensityType,
     pub spacing_unit: PhysicalUnit,
     pub spacing_xyz: [f64; 3],
@@ -67,7 +84,7 @@ pub struct ImportWizardState {
     pub destination_dir: Option<PathBuf>,
     pub confirm_overwrite: bool,
     pub running: Option<RunningImport>,
-    pub pending_warnings: Option<(PathBuf, Vec<PackagingWarning>)>,
+    pub pending_warnings: Option<PendingImportWarnings>,
     pub finished_path: Option<PathBuf>,
     pub error: Option<String>,
 }
@@ -84,7 +101,8 @@ impl Default for ImportWizardState {
             open: false,
             dataset_name: String::new(),
             dataset_description: String::new(),
-            channels: vec![PreflightChannelRow::default()],
+            channels: vec![PreflightChannelRow::with_id(1)],
+            next_row_id: 2,
             target_intensity: IntensityType::U16,
             spacing_unit: PhysicalUnit::Micrometer,
             spacing_xyz: [1.0, 1.0, 1.0],
@@ -101,13 +119,42 @@ impl Default for ImportWizardState {
 }
 
 impl ImportWizardState {
+    pub fn add_channel(&mut self) {
+        let id = self.next_row_id;
+        self.next_row_id = self.next_row_id.wrapping_add(1).max(1);
+        self.channels.push(PreflightChannelRow::with_id(id));
+    }
+
+    pub fn shared_bg_owner(&self) -> Option<usize> {
+        self.channels.iter().position(|c| {
+            c.kind == ChannelSourceKind::Intensity && c.bg_share && c.source_path.is_some()
+        })
+    }
+
+    pub fn set_channel_source_by_id(&mut self, row_id: u64, path: PathBuf) {
+        if self.running.is_some() || self.pending_warnings.is_some() {
+            return;
+        }
+        if let Some(idx) = self.channels.iter().position(|r| r.id == row_id) {
+            self.set_channel_source(idx, path);
+        }
+    }
+
+    pub fn decline_pending_warnings(&mut self) {
+        if let Some(pw) = self.pending_warnings.take()
+            && !pw.overwrote_existing
+        {
+            let _ = std::fs::remove_dir_all(&pw.path);
+        }
+    }
+
     pub fn set_channel_source(&mut self, index: usize, path: PathBuf) {
-        if index >= self.channels.len() {
+        if index >= self.channels.len() || self.running.is_some() || self.pending_warnings.is_some()
+        {
             return;
         }
         self.error = None;
         self.finished_path = None;
-        self.pending_warnings = None;
         match SourceDataset::open(&path) {
             Ok((ds, insp)) => {
                 if self.dataset_name.trim().is_empty() {
@@ -118,10 +165,12 @@ impl ImportWizardState {
                     self.dataset_name = stem.clone();
                     if self.package_file_name.trim().is_empty() {
                         self.package_file_name = format!("{stem}.m4d");
+                        self.confirm_overwrite = false;
                     }
                 }
                 if self.destination_dir.is_none() {
                     self.destination_dir = path.parent().map(PathBuf::from);
+                    self.confirm_overwrite = false;
                 }
                 if !self.spacing_known
                     && let Some(sp_um) = insp.voxel_spacing_micrometers
@@ -219,7 +268,13 @@ impl ImportWizardState {
     }
 
     pub fn set_destination_dir(&mut self, dir: PathBuf) {
-        self.destination_dir = Some(dir);
+        if self.running.is_some() || self.pending_warnings.is_some() {
+            return;
+        }
+        if self.destination_dir.as_ref() != Some(&dir) {
+            self.destination_dir = Some(dir);
+            self.confirm_overwrite = false;
+        }
     }
 
     pub fn resolved_destination(&self) -> Option<PathBuf> {
@@ -243,21 +298,35 @@ impl ImportWizardState {
         while let Ok(p) = run.progress_rx.try_recv() {
             run.last_progress = Some(p);
         }
-        if let Ok(done) = run.done_rx.try_recv() {
-            let mut finished = self.running.take().unwrap();
-            if let Some(handle) = finished.worker.take() {
-                let _ = handle.join();
-            }
-            match done {
-                Ok(out) => {
-                    if out.warnings.is_empty() {
-                        self.finished_path = Some(out.destination_path);
-                    } else {
-                        self.pending_warnings = Some((out.destination_path, out.warnings));
-                    }
+        match run.done_rx.try_recv() {
+            Ok(done) => {
+                let mut finished = self.running.take().unwrap();
+                if let Some(handle) = finished.worker.take() {
+                    let _ = handle.join();
                 }
-                Err(e) => self.error = Some(e),
+                match done {
+                    Ok(out) => {
+                        if out.warnings.is_empty() {
+                            self.finished_path = Some(out.destination_path);
+                        } else {
+                            self.pending_warnings = Some(PendingImportWarnings {
+                                path: out.destination_path,
+                                warnings: out.warnings,
+                                overwrote_existing: finished.overwrote_existing,
+                            });
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
             }
+            Err(TryRecvError::Disconnected) => {
+                let mut finished = self.running.take().unwrap();
+                if let Some(handle) = finished.worker.take() {
+                    let _ = handle.join();
+                }
+                self.error = Some("Packaging worker terminated unexpectedly".to_string());
+            }
+            Err(TryRecvError::Empty) => {}
         }
         true
     }
@@ -273,13 +342,14 @@ impl ImportWizardState {
     }
 
     pub fn start(&mut self) {
+        if self.running.is_some() || self.pending_warnings.is_some() {
+            return;
+        }
         let Some(dest) = self.resolved_destination() else {
             self.error = Some("Destination path is required".to_string());
             return;
         };
-        let shared_owner = self.channels.iter().position(|c| {
-            c.kind == ChannelSourceKind::Intensity && c.bg_share && c.source_path.is_some()
-        });
+        let shared_owner = self.shared_bg_owner();
         let mut ch_cfgs = Vec::new();
         for (idx, row) in self.channels.iter().enumerate() {
             let Some(ref path) = row.source_path else {
@@ -322,6 +392,7 @@ impl ImportWizardState {
             self.error = Some("Add at least one channel source".to_string());
             return;
         }
+        let overwrote_existing = self.confirm_overwrite && std::fs::symlink_metadata(&dest).is_ok();
         let mut cfg = PackagingConfig::default_for(ch_cfgs[0].source_path.clone(), dest);
         cfg.channels = ch_cfgs;
         cfg.dataset_name = self.dataset_name.trim().to_string();
@@ -337,6 +408,7 @@ impl ImportWizardState {
             cfg.preferred_physical_unit = Some(self.spacing_unit);
         }
         cfg.overwrite = self.confirm_overwrite;
+        self.confirm_overwrite = false;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -355,13 +427,14 @@ impl ImportWizardState {
             done_rx: drx,
             last_progress: None,
             worker: Some(worker),
+            overwrote_existing,
         });
     }
 }
 
 pub enum ImportUiAction {
-    PickChannelFile(usize),
-    PickChannelFolder(usize),
+    PickChannelFile(u64),
+    PickChannelFolder(u64),
     PickDestinationDir,
     OpenPackaged(PathBuf),
     ToggleTheme,

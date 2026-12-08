@@ -42,9 +42,33 @@ impl E2eApp {
     }
 
     pub fn with_config(width: u32, height: u32, config: AppConfig) -> Self {
-        let gpu = shared_gpu();
         let dialogs = ScriptedDialogProvider::new();
-        let app = AppUi::new(gpu, config, Arc::new(dialogs.clone())).expect("AppUi::new");
+        Self::with_dialog_provider(width, height, config, Arc::new(dialogs.clone()), dialogs)
+    }
+
+    pub fn with_custom_dialogs(
+        width: u32,
+        height: u32,
+        provider: Arc<dyn m4d_app::DialogProvider>,
+    ) -> Self {
+        Self::with_dialog_provider(
+            width,
+            height,
+            AppConfig::default(),
+            provider,
+            ScriptedDialogProvider::new(),
+        )
+    }
+
+    fn with_dialog_provider(
+        width: u32,
+        height: u32,
+        config: AppConfig,
+        provider: Arc<dyn m4d_app::DialogProvider>,
+        dialogs: ScriptedDialogProvider,
+    ) -> Self {
+        let gpu = shared_gpu();
+        let app = AppUi::new(gpu, config, provider).expect("AppUi::new");
         let target = OffscreenTarget::new(gpu, width, height, false).expect("target");
         let ctx = egui::Context::default();
         ctx.enable_accesskit();

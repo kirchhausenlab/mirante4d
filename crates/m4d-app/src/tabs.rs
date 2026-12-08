@@ -64,6 +64,13 @@ impl TabEntry {
         }
     }
 
+    pub(crate) fn has_pending_warnings(&self) -> bool {
+        match &self.content {
+            TabContent::Start { import_wizard, .. } => import_wizard.pending_warnings.is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn has_unsaved_changes(&self, active_session: Option<&ViewerSession>) -> bool {
         match &self.content {
             TabContent::Start { .. } => false,
@@ -110,6 +117,7 @@ pub(crate) enum PendingTabOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabConfirmReason {
     CancelPreprocessing,
+    DiscardPendingPackage,
     CancelFill,
     ClearUndoRedo,
     DiscardUnsaved,
@@ -253,6 +261,21 @@ pub(crate) fn show_tab_confirm_modal(
             "Cancel preprocessing",
             "Switching tabs will cancel the running dataset preprocessing. Continue?",
             "Cancel & Switch",
+        ),
+        (PendingTabOp::QuitApp, TabConfirmReason::DiscardPendingPackage) => (
+            "Unreviewed package warnings",
+            "Quitting will discard the unreviewed packaged dataset. Continue?",
+            "Discard & Quit",
+        ),
+        (PendingTabOp::CloseTab(_), TabConfirmReason::DiscardPendingPackage) => (
+            "Unreviewed package warnings",
+            "Closing this tab will discard the unreviewed packaged dataset. Continue?",
+            "Discard & Close",
+        ),
+        (_, TabConfirmReason::DiscardPendingPackage) => (
+            "Unreviewed package warnings",
+            "Leaving this tab will discard the unreviewed packaged dataset. Continue?",
+            "Discard & Switch",
         ),
         (PendingTabOp::QuitApp, TabConfirmReason::CancelFill) => (
             "Cancel Connected Fill",

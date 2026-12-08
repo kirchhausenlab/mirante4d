@@ -19,6 +19,7 @@ pub fn show_viewports(
     tex_ids: [TextureId; 4],
     atlas_slot_capacity: usize,
     now: Instant,
+    modal_dismissed_esc: bool,
 ) -> ViewportResult {
     let mut result = ViewportResult {
         viewports: PanelViewports {
@@ -122,7 +123,7 @@ pub fn show_viewports(
         )
     });
     if session.annotations().active_seg_stroke_panel().is_some() {
-        if escape_pressed {
+        if escape_pressed && !modal_dismissed_esc {
             let _ = session.annotations_mut().finish_seg_stroke(true);
             session.mark_all_dirty();
         } else if !primary_down || !ctrl_held {

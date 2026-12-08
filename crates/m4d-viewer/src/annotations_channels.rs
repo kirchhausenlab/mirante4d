@@ -235,10 +235,14 @@ impl AnnotationBridge {
     }
 
     pub fn clear_all_labels(&mut self) -> Result<(), AnnotationError> {
-        self.cancel_pending_fill_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(());
         };
+        self.clear_all_labels_for_channel(ch)
+    }
+
+    pub fn clear_all_labels_for_channel(&mut self, ch: u32) -> Result<(), AnnotationError> {
+        self.cancel_pending_fill_and_wait();
         if self
             .active_stroke
             .as_ref()
@@ -250,7 +254,9 @@ impl AnnotationBridge {
             return Ok(());
         };
         seg.clear_all_labels(ch)?;
-        self.active_label_id = 0;
+        if self.active_seg_channel == Some(ch) {
+            self.active_label_id = 0;
+        }
         self.palette_dirty = true;
         self.full_sync_needed = true;
         Ok(())

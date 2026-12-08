@@ -19,11 +19,11 @@ use crate::viewer_bar::{show_channels_bar, show_menu_bar, show_readouts_bar};
 use crate::viewer_ui::show_viewports;
 use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
 use egui::{Rect, Vec2};
-use m4d_annotations::TiffExportLayout;
 use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::{
-    ChannelSelection, FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerSession,
+    ChannelSelection, FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerCommand,
+    ViewerSession,
 };
 use m4d_vr::{VrController, VrPreferences, WakeupCallback};
 use std::path::Path;
@@ -35,12 +35,6 @@ pub(crate) enum SidebarTab {
     Dynamic,
     Render,
     Settings,
-}
-
-pub(crate) struct PendingTiffExport {
-    pub(crate) first_t: u32,
-    pub(crate) last_t: u32,
-    pub(crate) layout: TiffExportLayout,
 }
 
 pub struct AppUi {
@@ -63,7 +57,6 @@ pub struct AppUi {
     pub(crate) status_error: Option<String>,
     pub(crate) sidebar_tab: SidebarTab,
     pub(crate) modals: ModalState,
-    pub(crate) pending_tiff_export: Option<PendingTiffExport>,
     fonts_installed: bool,
     theme_applied: Option<ThemeMode>,
     last_frame_instant: Option<Instant>,
@@ -115,7 +108,6 @@ impl AppUi {
             status_error: None,
             sidebar_tab: SidebarTab::Dynamic,
             modals: ModalState::default(),
-            pending_tiff_export: None,
             fonts_installed: false,
             theme_applied: None,
             last_frame_instant: None,
@@ -186,15 +178,34 @@ impl AppUi {
         self.telemetry.is_active()
     }
 
+    pub(crate) fn has_blocking_overlay(&self) -> bool {
+        let has_recovery = self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.annotations().recoverable_sessions().is_empty());
+        self.tab_confirm.is_some() || self.modals.has_blocking_modal() || has_recovery
+    }
+
     pub fn enter_vr(&mut self, gpu: &GpuContext) -> Result<(), String> {
         if self.session.is_none() || self.renderer.is_none() {
             return Err("Open a dataset before entering VR".to_string());
+        }
+        if self.has_blocking_overlay() {
+            return Err("Dismiss open dialogs before entering VR".to_string());
         }
         self.vr.stop(self.session.as_mut());
         let port = 8443u16;
         let res = self.vr.start_lan(gpu, port, self.vr_wakeup.clone());
         if res.is_err() {
             self.vr.start_lan(gpu, 0, self.vr_wakeup.clone())?;
+        }
+        self.dialog_ch = DialogChannel::default();
+        self.modals = ModalState::default();
+        self.duplicate_notice = None;
+        if let Some(session) = self.session.as_mut()
+            && session.state().focus_roi.editing
+        {
+            session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
         }
         self.needs_repaint = true;
         Ok(())
@@ -332,18 +343,54 @@ impl AppUi {
             self.theme_applied = Some(self.config.theme);
         }
 
-        self.poll_dialogs(gpu);
+        if !self.vr.is_active() {
+            self.poll_dialogs(gpu);
+        }
         let import_active = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
             Some(TabContent::Start { import_wizard, .. }) => import_wizard.poll(),
             _ => false,
         };
+        let fill_was_running = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.annotations().is_fill_running());
+        if let Some(session) = self.session.as_mut()
+            && session.annotations_mut().poll_pending_fill()
+        {
+            session.mark_all_dirty();
+        }
+        let fill_finished = fill_was_running
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|s| !s.annotations().is_fill_running());
+        if fill_finished {
+            self.needs_repaint = true;
+        }
+        self.prune_stale_tab_confirm();
+
+        let (confirmed_modal, tab_modal_dismissed_esc) =
+            show_tab_confirm_modal(&ctx, &mut self.tab_confirm);
+        if let Some(conf) = confirmed_modal {
+            self.execute_pending_tab_op(gpu, conf);
+        }
+        let viewer_modal_dismissed_esc = if !tab_modal_dismissed_esc && !self.vr.is_active() {
+            self.modals.dismiss_on_escape(&ctx)
+        } else {
+            false
+        };
+        let modal_dismissed_esc = tab_modal_dismissed_esc || viewer_modal_dismissed_esc;
+        if modal_dismissed_esc {
+            self.needs_repaint = true;
+        }
+        let blocking_overlay = self.has_blocking_overlay();
 
         let stroke_active = self
             .session
             .as_ref()
             .is_some_and(|s| s.annotations().has_active_seg_stroke());
         if !self.vr.is_active()
-            && self.tab_confirm.is_none()
+            && !blocking_overlay
             && !stroke_active
             && !ctx.egui_wants_keyboard_input()
         {
@@ -371,7 +418,7 @@ impl AppUi {
                 .frame(tab_frame)
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                    ui.add_enabled_ui(!blocking_overlay, |ui| {
                         tab_action = show_tab_bar(
                             ui,
                             &self.tabs,
@@ -390,12 +437,8 @@ impl AppUi {
             }
         }
 
-        let (confirmed_modal, modal_dismissed_esc) =
-            show_tab_confirm_modal(&ctx, &mut self.tab_confirm);
-        if let Some(conf) = confirmed_modal {
-            self.execute_pending_tab_op(gpu, conf);
-        }
-        if let Some(switch_id) = show_duplicate_notice(&ctx, &mut self.duplicate_notice, &pal)
+        if !blocking_overlay
+            && let Some(switch_id) = show_duplicate_notice(&ctx, &mut self.duplicate_notice, &pal)
             && let Some(switch_idx) = self.find_tab_index_by_id(switch_id)
         {
             self.request_switch_tab(gpu, switch_idx);
@@ -406,13 +449,8 @@ impl AppUi {
             return;
         }
 
-        let viewer_drop_allowed = !self.vr.is_active()
-            && self.tab_confirm.is_none()
-            && !self.modals.has_blocking_modal()
-            && self
-                .session
-                .as_ref()
-                .is_none_or(|s| s.annotations().recoverable_sessions().is_empty());
+        let blocking_overlay = self.has_blocking_overlay();
+        let viewer_drop_allowed = !self.vr.is_active() && !blocking_overlay;
         if viewer_drop_allowed {
             if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
                 paint_viewer_drop_overlay(&ctx, &pal);
@@ -435,7 +473,11 @@ impl AppUi {
             let pal = UiPalette::for_mode(self.config.theme);
             let status = self.vr.status();
             let prefs = self.vr.preferences();
-            match draw_vr_desktop_screen(ui, &status, prefs, &pal) {
+            let mut vr_action = VrDesktopAction::None;
+            ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                vr_action = draw_vr_desktop_screen(ui, &status, prefs, &pal);
+            });
+            match vr_action {
                 VrDesktopAction::None => {}
                 VrDesktopAction::ReturnToDesktop => {
                     self.exit_vr();
@@ -448,7 +490,7 @@ impl AppUi {
             return;
         }
 
-        let continuous_keys = if self.tab_confirm.is_none() && !modal_dismissed_esc {
+        let continuous_keys = if !blocking_overlay && !modal_dismissed_esc {
             self.handle_keyboard(&ctx, now, dt)
         } else {
             false
@@ -480,8 +522,9 @@ impl AppUi {
         let mut resource_ui_visible = self.sidebar_tab == SidebarTab::Settings;
 
         let layout_before = self.session.as_ref().map(|s| s.state().layout);
+        let tab_confirm_open = self.tab_confirm.is_some();
         if let Some(session) = self.session.as_mut() {
-            draw_recovery_modal(&ctx, session, &mut self.status_error);
+            draw_recovery_modal(&ctx, session, &mut self.status_error, !tab_confirm_open);
 
             let top_frame = egui::Frame::new()
                 .fill(pal.surface)
@@ -490,9 +533,11 @@ impl AppUi {
                 .frame(top_frame)
                 .show_separator_line(true)
                 .show(ui, |ui| {
-                    let (act, res_open) = show_menu_bar(ui, session, theme_mode, &resources);
-                    top_action = act;
-                    resource_ui_visible |= res_open;
+                    ui.add_enabled_ui(!blocking_overlay, |ui| {
+                        let (act, res_open) = show_menu_bar(ui, session, theme_mode, &resources);
+                        top_action = act;
+                        resource_ui_visible |= res_open;
+                    });
                 });
 
             let dyn_tab_label = match session.state().selection {
@@ -511,44 +556,49 @@ impl AppUi {
                 .min_size(240.0)
                 .max_size(480.0)
                 .show(ui, |ui| {
-                    draw_sidebar_tabs(ui, &mut self.sidebar_tab, dyn_tab_label, &pal);
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| match self.sidebar_tab {
-                                    SidebarTab::Dynamic => match session.state().selection {
-                                        ChannelSelection::Intensity(_) => {
-                                            show_channel_panel(ui, session)
-                                        }
-                                        ChannelSelection::Segmentation(_) => {
-                                            seg_action = show_seg_panel(ui, session);
-                                        }
-                                        ChannelSelection::Tracks(_) => {
-                                            tracks_action =
-                                                show_tracks_panel(ui, session, UiSurface::Desktop);
-                                        }
-                                    },
-                                    SidebarTab::Render => show_render_tab(
-                                        ui,
-                                        session,
-                                        &mut self.config,
-                                        UiSurface::Desktop,
-                                        atlas_slot_capacity,
-                                    ),
-                                    SidebarTab::Settings => {
-                                        settings_action = show_settings_tab(
+                    ui.add_enabled_ui(!blocking_overlay, |ui| {
+                        draw_sidebar_tabs(ui, &mut self.sidebar_tab, dyn_tab_label, &pal);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| match self.sidebar_tab {
+                                        SidebarTab::Dynamic => match session.state().selection {
+                                            ChannelSelection::Intensity(_) => {
+                                                show_channel_panel(ui, session)
+                                            }
+                                            ChannelSelection::Segmentation(_) => {
+                                                seg_action = show_seg_panel(ui, session);
+                                            }
+                                            ChannelSelection::Tracks(_) => {
+                                                tracks_action = show_tracks_panel(
+                                                    ui,
+                                                    session,
+                                                    UiSurface::Desktop,
+                                                );
+                                            }
+                                        },
+                                        SidebarTab::Render => show_render_tab(
                                             ui,
                                             session,
                                             &mut self.config,
-                                            now,
                                             UiSurface::Desktop,
-                                            Some(&resources),
-                                        );
-                                    }
-                                });
-                        });
+                                            atlas_slot_capacity,
+                                        ),
+                                        SidebarTab::Settings => {
+                                            settings_action = show_settings_tab(
+                                                ui,
+                                                session,
+                                                &mut self.config,
+                                                now,
+                                                UiSurface::Desktop,
+                                                Some(&resources),
+                                            );
+                                        }
+                                    });
+                            });
+                    });
                 });
             self.config.sidebar_width = sidebar_resp.response.rect.width().clamp(240.0, 480.0);
 
@@ -558,36 +608,46 @@ impl AppUi {
             egui::CentralPanel::default()
                 .frame(central_frame)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.add_enabled_ui(!blocking_overlay, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            show_readouts_bar(
-                                ui,
-                                session,
-                                &self.last_report,
-                                gpu.capabilities.device_type == wgpu::DeviceType::Cpu,
-                                now,
-                            );
-                        });
-                    draw_hairline(ui, pal.border);
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                show_readouts_bar(
+                                    ui,
+                                    session,
+                                    &self.last_report,
+                                    gpu.capabilities.device_type == wgpu::DeviceType::Cpu,
+                                    now,
+                                );
+                            });
+                        draw_hairline(ui, pal.border);
 
-                    egui::Frame::new()
-                        .fill(pal.surface)
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            if let Some(ch_act) = show_channels_bar(ui, session, UiSurface::Desktop)
-                            {
-                                top_action = Some(ch_act);
-                            }
-                        });
-                    draw_hairline(ui, pal.border);
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                if let Some(ch_act) =
+                                    show_channels_bar(ui, session, UiSurface::Desktop)
+                                {
+                                    top_action = Some(ch_act);
+                                }
+                            });
+                        draw_hairline(ui, pal.border);
 
-                    let res = show_viewports(ui, session, tex_ids, atlas_slot_capacity, now);
-                    self.viewports = res.viewports;
-                    self.panel_rects = res.panel_rects;
+                        let res = show_viewports(
+                            ui,
+                            session,
+                            tex_ids,
+                            atlas_slot_capacity,
+                            now,
+                            modal_dismissed_esc,
+                        );
+                        self.viewports = res.viewports;
+                        self.panel_rects = res.panel_rects;
+                    });
                 });
         }
         self.telemetry_visible = resource_ui_visible;
@@ -602,7 +662,7 @@ impl AppUi {
         }
 
         let modal_output = if let Some(session) = self.session.as_mut() {
-            show_modals(&ctx, &mut self.modals, session)
+            show_modals(&ctx, &mut self.modals, session, &mut self.status_error)
         } else {
             return;
         };

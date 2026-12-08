@@ -14,6 +14,7 @@ pub struct ParkedSession {
     pub path: PathBuf,
     pub dataset_name: String,
     pub package_id: uuid::Uuid,
+    pub dimensions_xyz: [u32; 3],
     pub state: ViewerState,
     pub playback: ParkedPlayback,
     pub auto_contrast_stage: Vec<usize>,
@@ -34,6 +35,7 @@ impl ViewerSession {
     pub fn park(self) -> ParkedSession {
         let dataset_name = self.reader.manifest().dataset_name.clone();
         let package_id = self.reader.manifest().package_identifier;
+        let dimensions_xyz = self.reader.manifest().dimensions_xyz;
         let playback = self.playback.park();
         let annotations = self.annotations.park();
         let mut state = self.state;
@@ -45,6 +47,7 @@ impl ViewerSession {
             path: self.path,
             dataset_name,
             package_id,
+            dimensions_xyz,
             state,
             playback,
             auto_contrast_stage: self.auto_contrast_stage,
@@ -60,6 +63,17 @@ impl ViewerSession {
             Ok(r) => Arc::new(r),
             Err(err) => return Err((Box::new(parked), err.to_string())),
         };
+        let m = reader.manifest();
+        if m.package_identifier != parked.package_id
+            || m.channels.len() != parked.state.channels.len()
+            || m.timepoint_count != parked.state.timepoint_count
+            || m.dimensions_xyz != parked.dimensions_xyz
+        {
+            return Err((
+                Box::new(parked),
+                "Package on disk changed while tab was inactive".to_string(),
+            ));
+        }
         let annotations = match AnnotationBridge::resume(
             parked.path.clone(),
             reader.manifest().clone(),

@@ -11,7 +11,7 @@ use m4d_viewer::{ChannelSelection, SegTool, ViewerCommand, ViewerSession};
 
 pub enum SegUiAction {
     OpenCopyModal(u32),
-    ConfirmClearAll,
+    ConfirmClearAll(u32),
 }
 
 pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<SegUiAction> {
@@ -94,7 +94,7 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
         section_heading(ui, "Labels");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !ch.read_only && ui.small_button("Clear all").clicked() {
-                action = Some(SegUiAction::ConfirmClearAll);
+                action = Some(SegUiAction::ConfirmClearAll(ch.id));
             }
             if !ch.read_only && ui.small_button("Add label").clicked() {
                 let _ = session.annotations_mut().allocate_label(None);

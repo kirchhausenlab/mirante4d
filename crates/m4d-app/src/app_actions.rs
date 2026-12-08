@@ -1,4 +1,4 @@
-use crate::app::{AppUi, PendingTiffExport, SidebarTab};
+use crate::app::{AppUi, SidebarTab};
 use crate::dialogs::DialogResult;
 use crate::modals::{
     ConfirmAction, CopySegModal, ExportTiffModal, ImportFromSegModal, ModalOutput, TiffTimeScope,
@@ -83,7 +83,7 @@ impl AppUi {
                     "sqlite",
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::LoadSegSqlite,
+                    Box::new(DialogResult::LoadSegSqlite),
                 ),
                 TopBarAction::SaveSegSqlite => self.dialogs.save_file_as(
                     "Save Segmentation SQLite",
@@ -91,22 +91,29 @@ impl AppUi {
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_seg.sqlite"),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::SaveSegSqlite,
+                    Box::new(DialogResult::SaveSegSqlite),
                 ),
                 TopBarAction::OpenExportSegTiff => {
-                    self.modals.export_tiff = Some(ExportTiffModal {
-                        layout: TiffExportLayout::Stack3D,
-                        scope: TiffTimeScope::Current,
-                        first_t: cur_t,
-                        last_t: max_t,
-                    });
+                    if let Some(seg_channel_id) = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.annotations().active_seg_channel)
+                    {
+                        self.modals.export_tiff = Some(ExportTiffModal {
+                            seg_channel_id,
+                            layout: TiffExportLayout::Stack3D,
+                            scope: TiffTimeScope::Current,
+                            first_t: cur_t,
+                            last_t: max_t,
+                        });
+                    }
                 }
                 TopBarAction::LoadTracksSqlite => self.dialogs.open_file_as(
                     "Load Tracks SQLite",
                     "sqlite",
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::LoadTracksSqlite,
+                    Box::new(DialogResult::LoadTracksSqlite),
                 ),
                 TopBarAction::SaveTracksSqlite => self.dialogs.save_file_as(
                     "Save Tracks SQLite",
@@ -114,23 +121,34 @@ impl AppUi {
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_tracks.sqlite"),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::SaveTracksSqlite,
+                    Box::new(DialogResult::SaveTracksSqlite),
                 ),
                 TopBarAction::ImportTracksCsv => self.dialogs.open_file_as(
                     "Import Tracks CSV",
                     "csv",
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::ImportTracksCsv,
+                    Box::new(DialogResult::ImportTracksCsv),
                 ),
-                TopBarAction::ExportTracksCsv => self.dialogs.save_file_as(
-                    "Export Tracks CSV",
-                    "csv",
-                    self.config.last_directory.as_deref(),
-                    &format!("{ds}_tracks.csv"),
-                    self.dialog_ch.tx.clone(),
-                    DialogResult::ExportTracksCsv,
-                ),
+                TopBarAction::ExportTracksCsv => {
+                    if let Some(channel_id) = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.annotations().active_track_channel)
+                    {
+                        self.dialogs.save_file_as(
+                            "Export Tracks CSV",
+                            "csv",
+                            self.config.last_directory.as_deref(),
+                            &format!("{ds}_tracks.csv"),
+                            self.dialog_ch.tx.clone(),
+                            Box::new(move |path| DialogResult::ExportTracksCsv {
+                                channel_id,
+                                path,
+                            }),
+                        );
+                    }
+                }
                 TopBarAction::OpenCopySegModal(src_id) => {
                     let base = self
                         .session
@@ -167,8 +185,8 @@ impl AppUi {
                         new_name: "Segmentation Copy".to_string(),
                     });
                 }
-                SegUiAction::ConfirmClearAll => {
-                    self.modals.confirm = Some(ConfirmAction::ClearAllSeg);
+                SegUiAction::ConfirmClearAll(ch_id) => {
+                    self.modals.confirm = Some(ConfirmAction::ClearAllSeg(ch_id));
                 }
             }
         }
@@ -200,10 +218,10 @@ impl AppUi {
                     "csv",
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::ImportTracksCsv,
+                    Box::new(DialogResult::ImportTracksCsv),
                 ),
-                TracksUiAction::ConfirmClearAll => {
-                    self.modals.confirm = Some(ConfirmAction::ClearAllTracks);
+                TracksUiAction::ConfirmClearAll(ch_id) => {
+                    self.modals.confirm = Some(ConfirmAction::ClearAllTracks(ch_id));
                 }
             }
         }
@@ -225,36 +243,40 @@ impl AppUi {
             .map(|s| s.manifest().dataset_name.clone())
             .unwrap_or_else(|| "mirante4d".to_string());
         match out {
-            ModalOutput::ExportTiffPickFile { first_t } => {
-                self.pending_tiff_export = Some(PendingTiffExport {
-                    first_t,
-                    last_t: first_t,
-                    layout: TiffExportLayout::Stack3D,
-                });
+            ModalOutput::ExportTiffPickFile {
+                seg_channel_id,
+                first_t,
+            } => {
                 self.dialogs.save_file_as(
                     "Export 16-bit Labels TIFF",
                     "tif",
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_labels.tif"),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::ExportSegTiff,
+                    Box::new(move |path| DialogResult::ExportSegTiff {
+                        channel_id: seg_channel_id,
+                        first_t,
+                        path,
+                    }),
                 );
             }
             ModalOutput::ExportTiffPickDir {
+                seg_channel_id,
                 first_t,
                 last_t,
                 layout,
             } => {
-                self.pending_tiff_export = Some(PendingTiffExport {
-                    first_t,
-                    last_t,
-                    layout,
-                });
                 self.dialogs.pick_folder_as(
                     "Choose TIFF Export Directory",
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
-                    DialogResult::ExportSegTiffDir,
+                    Box::new(move |path| DialogResult::ExportSegTiffDir {
+                        channel_id: seg_channel_id,
+                        first_t,
+                        last_t,
+                        layout,
+                        path,
+                    }),
                 );
             }
             ModalOutput::SelectDynamicTab => {
@@ -518,17 +540,17 @@ impl AppUi {
                     }
                 }
                 DialogResult::PickImportSource {
-                    channel_idx,
+                    row_id,
                     path: Some(path),
                 }
                 | DialogResult::PickImportFile {
-                    channel_idx,
+                    row_id,
                     path: Some(path),
                 } => {
                     if let Some(TabContent::Start { import_wizard, .. }) =
                         self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
-                        import_wizard.set_channel_source(channel_idx, path);
+                        import_wizard.set_channel_source_by_id(row_id, path);
                     }
                 }
                 DialogResult::PickPackageOutputDir(Some(dir)) => {
@@ -538,30 +560,33 @@ impl AppUi {
                         import_wizard.set_destination_dir(dir);
                     }
                 }
-                DialogResult::ExportSegTiff(Some(path)) => {
-                    if let Some(session) = self.session.as_mut() {
-                        let t = self
-                            .pending_tiff_export
-                            .take()
-                            .map(|p| p.first_t)
-                            .unwrap_or(session.state().timepoint);
-                        if let Err(err) = session.annotations_mut().export_seg_tiff(t, &path) {
-                            self.status_error = Some(err.to_string());
-                        }
+                DialogResult::ExportSegTiff {
+                    channel_id,
+                    first_t,
+                    path: Some(path),
+                } => {
+                    if let Some(session) = self.session.as_mut()
+                        && let Err(err) = session
+                            .annotations_mut()
+                            .export_seg_tiff_for_channel(channel_id, first_t, &path)
+                    {
+                        self.status_error = Some(err.to_string());
                     }
                 }
-                DialogResult::ExportSegTiffDir(Some(dir)) => {
-                    if let Some(session) = self.session.as_mut()
-                        && let Some(req) = self.pending_tiff_export.take()
-                    {
+                DialogResult::ExportSegTiffDir {
+                    channel_id,
+                    first_t,
+                    last_t,
+                    layout,
+                    path: Some(dir),
+                } => {
+                    if let Some(session) = self.session.as_mut() {
                         let base = session.manifest().dataset_name.clone();
-                        if let Err(err) = session.annotations_mut().export_seg_tiff_range(
-                            req.first_t,
-                            req.last_t,
-                            req.layout,
-                            &dir,
-                            &base,
-                        ) {
+                        if let Err(err) =
+                            session.annotations_mut().export_seg_tiff_range_for_channel(
+                                channel_id, first_t, last_t, layout, &dir, &base,
+                            )
+                        {
                             self.status_error = Some(err.to_string());
                         }
                     }
@@ -625,9 +650,14 @@ impl AppUi {
                         }
                     }
                 }
-                DialogResult::ExportTracksCsv(Some(path)) => {
+                DialogResult::ExportTracksCsv {
+                    channel_id,
+                    path: Some(path),
+                } => {
                     if let Some(session) = self.session.as_ref()
-                        && let Err(err) = session.annotations().export_tracks_csv(&path)
+                        && let Err(err) = session
+                            .annotations()
+                            .export_tracks_csv_for_channel(channel_id, &path)
                     {
                         self.status_error = Some(err.to_string());
                     }

@@ -11,7 +11,7 @@ use m4d_viewer::{ChannelSelection, TrackTool, ViewerCommand, ViewerSession};
 pub enum TracksUiAction {
     OpenImportFromSegModal,
     ImportCsv,
-    ConfirmClearAll,
+    ConfirmClearAll(u32),
 }
 
 pub fn show_tracks_panel(
@@ -74,7 +74,7 @@ pub fn show_tracks_panel(
         section_heading(ui, "Objects");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Clear all").clicked() {
-                action = Some(TracksUiAction::ConfirmClearAll);
+                action = Some(TracksUiAction::ConfirmClearAll(ch.id));
             }
             if ui.small_button("Add object").clicked()
                 && let Some(tracks) = session.annotations_mut().tracks_mut()

@@ -1,9 +1,7 @@
 use crate::config::{AppConfig, ThemeMode};
 use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button};
-use crate::import_state::{
-    ImportUiAction, ImportWizardState, PreflightChannelRow, parse_seed_list, phase_label,
-};
+use crate::import_state::{ImportUiAction, ImportWizardState, parse_seed_list, phase_label};
 use crate::resource_ui::{
     ResourceViewData, show_resource_popover_button, show_resource_usage_block,
 };
@@ -20,6 +18,7 @@ pub fn show_import_wizard(
     config: &mut AppConfig,
     settings_open: &mut bool,
     resources: &ResourceViewData,
+    dest_open_in_tab: bool,
 ) -> (Option<ImportUiAction>, bool, Vec<(usize, Rect)>) {
     let mut action = None;
     let mut resource_open = false;
@@ -97,7 +96,10 @@ pub fn show_import_wizard(
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(state.running.is_none(), egui::Button::new("Back"))
+                                .add_enabled(
+                                    state.running.is_none() && state.pending_warnings.is_none(),
+                                    egui::Button::new("Back"),
+                                )
                                 .clicked()
                             {
                                 action = Some(ImportUiAction::Close);
@@ -106,24 +108,23 @@ pub fn show_import_wizard(
                     });
                     ui.add_space(8.0);
 
-                    if let Some((path, warnings)) = state.pending_warnings.clone() {
+                    if let Some(pw) = state.pending_warnings.clone() {
                         card_frame(&pal).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             section_heading(ui, "Review packaging warnings");
                             ui.add_space(6.0);
-                            for w in &warnings {
+                            for w in &pw.warnings {
                                 ui.colored_label(pal.warn, format!("• {w}"));
                             }
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 if ui.button("Publish Package").clicked() {
                                     state.pending_warnings = None;
-                                    state.finished_path = Some(path.clone());
-                                    action = Some(ImportUiAction::OpenPackaged(path.clone()));
+                                    state.finished_path = Some(pw.path.clone());
+                                    action = Some(ImportUiAction::OpenPackaged(pw.path.clone()));
                                 }
                                 if ui.button("Decline").clicked() {
-                                    let _ = std::fs::remove_dir_all(&path);
-                                    state.pending_warnings = None;
+                                    state.decline_pending_warnings();
                                 }
                             });
                         });
@@ -238,10 +239,7 @@ pub fn show_import_wizard(
                     });
 
                     ui.add_space(10.0);
-                    let shared_owner = state
-                        .channels
-                        .iter()
-                        .position(|c| c.kind == ChannelSourceKind::Intensity && c.bg_share);
+                    let shared_owner = state.shared_bg_owner();
                     let max_t = state
                         .channels
                         .iter()
@@ -253,7 +251,7 @@ pub fn show_import_wizard(
                         section_heading(ui, &format!("Channels ({} / 8)", state.channels.len()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if state.channels.len() < 8 && ui.button("Add new channel").clicked() {
-                                state.channels.push(PreflightChannelRow::default());
+                                state.add_channel();
                             }
                         });
                     });
@@ -351,17 +349,18 @@ pub fn show_import_wizard(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui.small_button("Folder...").clicked() {
-                                            action = Some(ImportUiAction::PickChannelFolder(idx));
+                                            action =
+                                                Some(ImportUiAction::PickChannelFolder(row.id));
                                         }
                                         if ui.small_button("File...").clicked() {
-                                            action = Some(ImportUiAction::PickChannelFile(idx));
+                                            action = Some(ImportUiAction::PickChannelFile(row.id));
                                         }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 let drop = path_drop_zone(
                                                     ui,
-                                                    ("ch-source-drop", idx),
+                                                    ("ch-source-drop", row.id),
                                                     &pal,
                                                     row.source_path.as_deref(),
                                                     "Drop a file or folder here, or click to browse",
@@ -371,7 +370,7 @@ pub fn show_import_wizard(
                                                 channel_drop_rects.push((idx, drop.rect));
                                                 if drop.browse_clicked {
                                                     action =
-                                                        Some(ImportUiAction::PickChannelFile(idx));
+                                                        Some(ImportUiAction::PickChannelFile(row.id));
                                                 } else if drop.clear_clicked {
                                                     clear_req = Some(idx);
                                                 }
@@ -491,9 +490,12 @@ pub fn show_import_wizard(
                                         ui.horizontal(|ui| {
                                             ui.label("Mask dilation");
                                             ui.add(egui::Slider::new(&mut row.bg_dilation, 0..=8));
-                                            ui.checkbox(
-                                                &mut row.bg_share,
-                                                "Use this mask for all other intensity channels",
+                                            ui.add_enabled(
+                                                row.source_path.is_some(),
+                                                egui::Checkbox::new(
+                                                    &mut row.bg_share,
+                                                    "Use this mask for all other intensity channels",
+                                                ),
                                             );
                                         });
                                     });
@@ -575,7 +577,12 @@ pub fn show_import_wizard(
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Package name");
-                            ui.text_edit_singleline(&mut state.package_file_name);
+                            if ui
+                                .text_edit_singleline(&mut state.package_file_name)
+                                .changed()
+                            {
+                                state.confirm_overwrite = false;
+                            }
                             if ui.button("Choose destination directory").clicked() {
                                 action = Some(ImportUiAction::PickDestinationDir);
                             }
@@ -587,7 +594,12 @@ pub fn show_import_wizard(
                                     .size(11.5)
                                     .color(pal.text_muted),
                             );
-                            if p.exists() {
+                            if dest_open_in_tab {
+                                ui.colored_label(
+                                    pal.error,
+                                    "Cannot overwrite a dataset currently open in another tab",
+                                );
+                            } else if p.exists() {
                                 ui.checkbox(
                                     &mut state.confirm_overwrite,
                                     format!("Confirm destructive overwrite of {}", p.display()),
@@ -611,6 +623,7 @@ pub fn show_import_wizard(
                     let can_run = !state.dataset_name.trim().is_empty()
                         && first_dims.is_some()
                         && resolved.is_some()
+                        && !dest_open_in_tab
                         && (!exists || state.confirm_overwrite);
 
                     card_frame(&pal).show(ui, |ui| {

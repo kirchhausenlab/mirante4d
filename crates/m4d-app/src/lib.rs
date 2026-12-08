@@ -30,4 +30,4 @@ mod widgets;
 
 pub use app::AppUi;
 pub use config::{AppConfig, ThemeMode};
-pub use dialogs::{DialogProvider, DialogResult, NativeDialogProvider};
+pub use dialogs::{DialogMapFn, DialogProvider, DialogResult, NativeDialogProvider};

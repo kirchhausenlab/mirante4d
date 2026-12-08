@@ -1,5 +1,5 @@
 use crossbeam_channel::Sender;
-use m4d_app::{DialogProvider, DialogResult};
+use m4d_app::{DialogMapFn, DialogProvider, DialogResult};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -54,12 +54,7 @@ impl DialogProvider for ScriptedDialogProvider {
         let _ = tx.send(DialogResult::SaveScreenshot(p));
     }
 
-    fn pick_import_source(
-        &self,
-        channel_idx: usize,
-        _start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    ) {
+    fn pick_import_source(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let p = self
             .queue
             .lock()
@@ -67,23 +62,12 @@ impl DialogProvider for ScriptedDialogProvider {
             .import_source
             .pop_front()
             .flatten();
-        let _ = tx.send(DialogResult::PickImportSource {
-            channel_idx,
-            path: p,
-        });
+        let _ = tx.send(DialogResult::PickImportSource { row_id, path: p });
     }
 
-    fn pick_import_file(
-        &self,
-        channel_idx: usize,
-        _start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    ) {
+    fn pick_import_file(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let p = self.queue.lock().unwrap().import_file.pop_front().flatten();
-        let _ = tx.send(DialogResult::PickImportFile {
-            channel_idx,
-            path: p,
-        });
+        let _ = tx.send(DialogResult::PickImportFile { row_id, path: p });
     }
 
     fn pick_folder_as(
@@ -91,7 +75,7 @@ impl DialogProvider for ScriptedDialogProvider {
         _title: &str,
         _start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let p = self.queue.lock().unwrap().folder.pop_front().flatten();
         let _ = tx.send(map(p));
@@ -104,7 +88,7 @@ impl DialogProvider for ScriptedDialogProvider {
         _start_dir: Option<&Path>,
         _default_name: &str,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let p = self.queue.lock().unwrap().save_file.pop_front().flatten();
         let _ = tx.send(map(p));
@@ -116,7 +100,7 @@ impl DialogProvider for ScriptedDialogProvider {
         _ext: &str,
         _start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let p = self.queue.lock().unwrap().open_file.pop_front().flatten();
         let _ = tx.send(map(p));

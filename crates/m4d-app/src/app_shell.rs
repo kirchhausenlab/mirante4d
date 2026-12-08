@@ -82,6 +82,12 @@ impl AppUi {
             let mut still_running = false;
             let mut has_pending_warnings = false;
             let mut drop_rects: Vec<(usize, Rect)> = Vec::new();
+            let dest_open_in_tab = match self.tabs.get(self.active_tab).map(|t| &t.content) {
+                Some(TabContent::Start { import_wizard, .. }) => import_wizard
+                    .resolved_destination()
+                    .is_some_and(|p| self.is_path_open_in_tabs(&p)),
+                _ => false,
+            };
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -102,6 +108,7 @@ impl AppUi {
                                 &mut self.config,
                                 settings_open,
                                 &resources,
+                                dest_open_in_tab,
                             );
                             import_act = act;
                             res_open = ro;
@@ -157,16 +164,16 @@ impl AppUi {
             let act_ran = import_act.is_some();
             if let Some(act) = import_act {
                 match act {
-                    ImportUiAction::PickChannelFile(idx) => {
+                    ImportUiAction::PickChannelFile(row_id) => {
                         self.dialogs.pick_import_file(
-                            idx,
+                            row_id,
                             self.config.last_directory.as_deref(),
                             self.dialog_ch.tx.clone(),
                         );
                     }
-                    ImportUiAction::PickChannelFolder(idx) => {
+                    ImportUiAction::PickChannelFolder(row_id) => {
                         self.dialogs.pick_import_source(
-                            idx,
+                            row_id,
                             self.config.last_directory.as_deref(),
                             self.dialog_ch.tx.clone(),
                         );
@@ -176,7 +183,7 @@ impl AppUi {
                             "Choose Destination Directory",
                             self.config.last_directory.as_deref(),
                             self.dialog_ch.tx.clone(),
-                            DialogResult::PickPackageOutputDir,
+                            Box::new(DialogResult::PickPackageOutputDir),
                         );
                     }
                     ImportUiAction::OpenPackaged(path) => {
@@ -481,6 +488,7 @@ pub(crate) fn draw_recovery_modal(
     ctx: &egui::Context,
     session: &mut ViewerSession,
     status_error: &mut Option<String>,
+    enabled: bool,
 ) {
     if session.annotations().recoverable_sessions().is_empty() {
         return;
@@ -490,34 +498,36 @@ pub(crate) fn draw_recovery_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            let n = session.annotations().recoverable_sessions().len();
-            ui.label(format!("{n} unsaved annotation session(s) found"));
-            ui.horizontal(|ui| {
-                if ui.button("Recover Latest").clicked() {
-                    match session.annotations_mut().recover_session(0) {
-                        Ok(()) => {
-                            *status_error = None;
-                            session.mark_all_dirty();
-                        }
-                        Err(err) => {
-                            *status_error = Some(format!("Failed to recover session: {err}"));
-                        }
-                    }
-                }
-                if ui.button("Discard").clicked() {
-                    match session
-                        .annotations_mut()
-                        .discard_recoverable_and_start_fresh()
-                    {
-                        Ok(()) => {
-                            *status_error = None;
-                            session.mark_all_dirty();
-                        }
-                        Err(err) => {
-                            *status_error = Some(format!("Failed to discard session: {err}"));
+            ui.add_enabled_ui(enabled, |ui| {
+                let n = session.annotations().recoverable_sessions().len();
+                ui.label(format!("{n} unsaved annotation session(s) found"));
+                ui.horizontal(|ui| {
+                    if ui.button("Recover Latest").clicked() {
+                        match session.annotations_mut().recover_session(0) {
+                            Ok(()) => {
+                                *status_error = None;
+                                session.mark_all_dirty();
+                            }
+                            Err(err) => {
+                                *status_error = Some(format!("Failed to recover session: {err}"));
+                            }
                         }
                     }
-                }
+                    if ui.button("Discard").clicked() {
+                        match session
+                            .annotations_mut()
+                            .discard_recoverable_and_start_fresh()
+                        {
+                            Ok(()) => {
+                                *status_error = None;
+                                session.mark_all_dirty();
+                            }
+                            Err(err) => {
+                                *status_error = Some(format!("Failed to discard session: {err}"));
+                            }
+                        }
+                    }
+                });
             });
         });
 }

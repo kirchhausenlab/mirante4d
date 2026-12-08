@@ -42,11 +42,19 @@ impl AnnotationBridge {
         let ch = self
             .active_track_channel
             .ok_or_else(|| AnnotationError::InvalidInput("no active track channel".into()))?;
+        self.export_tracks_csv_for_channel(ch, dest)
+    }
+
+    pub fn export_tracks_csv_for_channel(
+        &self,
+        channel_id: u32,
+        dest: &Path,
+    ) -> Result<usize, AnnotationError> {
         let tracks = self
             .tracks
             .as_ref()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
-        export_tracks_csv(tracks, ch, dest)
+        export_tracks_csv(tracks, channel_id, dest)
     }
 
     pub fn save_tracks_sqlite(&mut self, dest: &Path) -> Result<(), AnnotationError> {

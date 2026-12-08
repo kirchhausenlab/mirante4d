@@ -338,23 +338,26 @@ pub fn draw_vr_in_headset_menu(
                                     session.mark_all_dirty();
                                 }
                             }
-                            SegUiAction::ConfirmClearAll => {
-                                let _ = session.annotations_mut().clear_all_labels();
+                            SegUiAction::ConfirmClearAll(ch_id) => {
+                                let _ = session
+                                    .annotations_mut()
+                                    .clear_all_labels_for_channel(ch_id);
                                 session.mark_all_dirty();
                             }
                         }
                     }
                 }
                 ChannelSelection::Tracks(_) => {
-                    if let Some(TracksUiAction::ConfirmClearAll) =
+                    if let Some(TracksUiAction::ConfirmClearAll(ch_id)) =
                         show_tracks_panel(ui, session, UiSurface::Vr)
-                        && let Some(ch_id) = session.annotations().active_track_channel
                         && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
                         let _ = tracks.clear_all_tracks(ch_id);
                         let ann = session.annotations_mut();
-                        ann.active_track_id = None;
-                        ann.hovered_track_id = None;
+                        if ann.active_track_channel == Some(ch_id) {
+                            ann.active_track_id = None;
+                            ann.hovered_track_id = None;
+                        }
                         ann.drag_track_override = None;
                         session.mark_all_dirty();
                     }

@@ -1,27 +1,43 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use m4d_annotations::TiffExportLayout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub type DialogMapFn = Box<dyn FnOnce(Option<PathBuf>) -> DialogResult + Send>;
 
 #[derive(Debug, Clone)]
 pub enum DialogResult {
     OpenPackage(Option<PathBuf>),
     SaveScreenshot(Option<PathBuf>),
     PickImportSource {
-        channel_idx: usize,
+        row_id: u64,
         path: Option<PathBuf>,
     },
     PickImportFile {
-        channel_idx: usize,
+        row_id: u64,
         path: Option<PathBuf>,
     },
     PickPackageOutputDir(Option<PathBuf>),
-    ExportSegTiff(Option<PathBuf>),
-    ExportSegTiffDir(Option<PathBuf>),
+    ExportSegTiff {
+        channel_id: u32,
+        first_t: u32,
+        path: Option<PathBuf>,
+    },
+    ExportSegTiffDir {
+        channel_id: u32,
+        first_t: u32,
+        last_t: u32,
+        layout: TiffExportLayout,
+        path: Option<PathBuf>,
+    },
     LoadSegSqlite(Option<PathBuf>),
     SaveSegSqlite(Option<PathBuf>),
     LoadTracksSqlite(Option<PathBuf>),
     ImportTracksCsv(Option<PathBuf>),
-    ExportTracksCsv(Option<PathBuf>),
+    ExportTracksCsv {
+        channel_id: u32,
+        path: Option<PathBuf>,
+    },
     SaveTracksSqlite(Option<PathBuf>),
 }
 
@@ -33,24 +49,14 @@ pub trait DialogProvider: Send + Sync {
         default_name: &str,
         tx: Sender<DialogResult>,
     );
-    fn pick_import_source(
-        &self,
-        channel_idx: usize,
-        start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    );
-    fn pick_import_file(
-        &self,
-        channel_idx: usize,
-        start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    );
+    fn pick_import_source(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>);
+    fn pick_import_file(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>);
     fn pick_folder_as(
         &self,
         title: &str,
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     );
     fn save_file_as(
         &self,
@@ -59,7 +65,7 @@ pub trait DialogProvider: Send + Sync {
         start_dir: Option<&Path>,
         default_name: &str,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     );
     fn open_file_as(
         &self,
@@ -67,7 +73,7 @@ pub trait DialogProvider: Send + Sync {
         ext: &str,
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     );
 }
 
@@ -129,12 +135,7 @@ impl DialogProvider for NativeDialogProvider {
         });
     }
 
-    fn pick_import_source(
-        &self,
-        channel_idx: usize,
-        start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    ) {
+    fn pick_import_source(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let dir = start_dir.map(Path::to_path_buf);
         let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
@@ -144,19 +145,14 @@ impl DialogProvider for NativeDialogProvider {
             }
             let picked = dialog.pick_folder();
             let _ = tx.send(DialogResult::PickImportSource {
-                channel_idx,
+                row_id,
                 path: picked,
             });
             notify_wakeup(wakeup.as_ref());
         });
     }
 
-    fn pick_import_file(
-        &self,
-        channel_idx: usize,
-        start_dir: Option<&Path>,
-        tx: Sender<DialogResult>,
-    ) {
+    fn pick_import_file(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let dir = start_dir.map(Path::to_path_buf);
         let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
@@ -168,7 +164,7 @@ impl DialogProvider for NativeDialogProvider {
             }
             let picked = dialog.pick_file();
             let _ = tx.send(DialogResult::PickImportFile {
-                channel_idx,
+                row_id,
                 path: picked,
             });
             notify_wakeup(wakeup.as_ref());
@@ -180,7 +176,7 @@ impl DialogProvider for NativeDialogProvider {
         title: &str,
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let title = title.to_string();
         let dir = start_dir.map(Path::to_path_buf);
@@ -202,7 +198,7 @@ impl DialogProvider for NativeDialogProvider {
         start_dir: Option<&Path>,
         default_name: &str,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let title = title.to_string();
         let ext = ext.to_string();
@@ -228,7 +224,7 @@ impl DialogProvider for NativeDialogProvider {
         ext: &str,
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
-        map: fn(Option<PathBuf>) -> DialogResult,
+        map: DialogMapFn,
     ) {
         let title = title.to_string();
         let ext = ext.to_string();

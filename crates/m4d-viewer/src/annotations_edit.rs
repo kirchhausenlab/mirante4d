@@ -533,6 +533,15 @@ impl AnnotationBridge {
         let ch = self
             .active_seg_channel
             .ok_or_else(|| AnnotationError::InvalidInput("no active seg channel".into()))?;
+        self.export_seg_tiff_for_channel(ch, t, dest)
+    }
+
+    pub fn export_seg_tiff_for_channel(
+        &mut self,
+        ch: u32,
+        t: u32,
+        dest: &Path,
+    ) -> Result<(), AnnotationError> {
         let seg = self
             .seg
             .as_mut()
@@ -551,6 +560,18 @@ impl AnnotationBridge {
         let ch = self
             .active_seg_channel
             .ok_or_else(|| AnnotationError::InvalidInput("no active seg channel".into()))?;
+        self.export_seg_tiff_range_for_channel(ch, first_t, last_t, layout, dest, base_name)
+    }
+
+    pub fn export_seg_tiff_range_for_channel(
+        &mut self,
+        ch: u32,
+        first_t: u32,
+        last_t: u32,
+        layout: TiffExportLayout,
+        dest: &Path,
+        base_name: &str,
+    ) -> Result<usize, AnnotationError> {
         let seg = self
             .seg
             .as_mut()

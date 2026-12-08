@@ -54,11 +54,58 @@ impl AppUi {
             .position(|t| t.matches_dataset(canonical, pkg_id))
     }
 
+    pub(crate) fn is_path_open_in_tabs(&self, path: &Path) -> bool {
+        let canonical = canonical_with_parent_fallback(path);
+        self.find_open_dataset_tab(&canonical, None).is_some()
+    }
+
+    pub(crate) fn prune_stale_tab_confirm(&mut self) {
+        let Some(ref conf) = self.tab_confirm else {
+            return;
+        };
+        let still_valid = match conf.reason {
+            TabConfirmReason::CancelPreprocessing => match &conf.op {
+                PendingTabOp::QuitApp => self.tabs.iter().any(TabEntry::is_preprocessing),
+                PendingTabOp::CloseTab(id) => self
+                    .find_tab_index_by_id(*id)
+                    .and_then(|i| self.tabs.get(i))
+                    .is_some_and(TabEntry::is_preprocessing),
+                _ => self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(TabEntry::is_preprocessing),
+            },
+            TabConfirmReason::DiscardPendingPackage => match &conf.op {
+                PendingTabOp::QuitApp => self.tabs.iter().any(TabEntry::has_pending_warnings),
+                PendingTabOp::CloseTab(id) => self
+                    .find_tab_index_by_id(*id)
+                    .and_then(|i| self.tabs.get(i))
+                    .is_some_and(TabEntry::has_pending_warnings),
+                _ => self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(TabEntry::has_pending_warnings),
+            },
+            TabConfirmReason::CancelFill => self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.annotations().is_fill_running()),
+            TabConfirmReason::ClearUndoRedo | TabConfirmReason::DiscardUnsaved => true,
+        };
+        if !still_valid {
+            self.tab_confirm = None;
+            self.needs_repaint = true;
+        }
+    }
+
     pub(crate) fn active_tab_switch_guard(&self) -> Option<TabConfirmReason> {
-        if let Some(tab) = self.tabs.get(self.active_tab)
-            && tab.is_preprocessing()
-        {
-            return Some(TabConfirmReason::CancelPreprocessing);
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_preprocessing() {
+                return Some(TabConfirmReason::CancelPreprocessing);
+            }
+            if tab.has_pending_warnings() {
+                return Some(TabConfirmReason::DiscardPendingPackage);
+            }
         }
         if let Some(session) = self.session.as_ref() {
             if session.annotations().is_fill_running() {
@@ -75,6 +122,9 @@ impl AppUi {
         let tab = self.tabs.get(idx)?;
         if tab.is_preprocessing() {
             return Some(TabConfirmReason::CancelPreprocessing);
+        }
+        if tab.has_pending_warnings() {
+            return Some(TabConfirmReason::DiscardPendingPackage);
         }
         if idx == self.active_tab
             && self
@@ -97,6 +147,9 @@ impl AppUi {
     pub(crate) fn quit_guard(&self) -> Option<TabConfirmReason> {
         if self.tabs.iter().any(TabEntry::is_preprocessing) {
             return Some(TabConfirmReason::CancelPreprocessing);
+        }
+        if self.tabs.iter().any(TabEntry::has_pending_warnings) {
+            return Some(TabConfirmReason::DiscardPendingPackage);
         }
         if self
             .session
@@ -183,7 +236,9 @@ impl AppUi {
     pub(crate) fn execute_pending_tab_op(&mut self, gpu: &GpuContext, conf: TabConfirmModal) {
         let was_cancel_job = matches!(
             conf.reason,
-            TabConfirmReason::CancelPreprocessing | TabConfirmReason::CancelFill
+            TabConfirmReason::CancelPreprocessing
+                | TabConfirmReason::DiscardPendingPackage
+                | TabConfirmReason::CancelFill
         );
         match conf.op {
             PendingTabOp::SwitchTo(target_id) => {
@@ -225,6 +280,7 @@ impl AppUi {
                     self.tabs.get_mut(idx).map(|t| &mut t.content)
                 {
                     import_wizard.cancel_and_wait();
+                    import_wizard.decline_pending_warnings();
                 }
                 if idx == self.active_tab
                     && let Some(session) = self.session.as_mut()
@@ -313,8 +369,13 @@ impl AppUi {
             Ok(s) => s,
             Err(e) => {
                 let err = e.to_string();
-                if parked_prev {
-                    let _ = self.activate_current_tab(gpu);
+                if parked_prev && !self.activate_current_tab(gpu) {
+                    let combined = match self.status_error.take() {
+                        Some(rb) => format!("{err}; failed to restore previous tab: {rb}"),
+                        None => err,
+                    };
+                    self.fallback_to_start_tab(Some(combined.clone()));
+                    return Err(combined);
                 }
                 return Err(err);
             }
@@ -338,8 +399,13 @@ impl AppUi {
             Err(e) => {
                 let err = e.to_string();
                 session.close_clean();
-                if parked_prev {
-                    let _ = self.activate_current_tab(gpu);
+                if parked_prev && !self.activate_current_tab(gpu) {
+                    let combined = match self.status_error.take() {
+                        Some(rb) => format!("{err}; failed to restore previous tab: {rb}"),
+                        None => err,
+                    };
+                    self.fallback_to_start_tab(Some(combined.clone()));
+                    return Err(combined);
                 }
                 return Err(err);
             }
@@ -376,7 +442,6 @@ impl AppUi {
         self.duplicate_notice = None;
         self.sidebar_tab = SidebarTab::Dynamic;
         self.modals = ModalState::default();
-        self.pending_tiff_export = None;
         self.config.record_recent(path);
         self.needs_repaint = true;
         Ok(())
@@ -391,8 +456,10 @@ impl AppUi {
         self.dialog_ch = DialogChannel::default();
         self.status_error = None;
         self.duplicate_notice = None;
+        self.tab_confirm = None;
         self.modals = ModalState::default();
-        self.pending_tiff_export = None;
+        self.vol3d_showing_interactive = false;
+        self.needs_repaint = true;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.content = TabContent::Start {
                 open_dataset: None,
@@ -422,7 +489,8 @@ impl AppUi {
         self.duplicate_notice = None;
         self.tab_confirm = None;
         self.modals = ModalState::default();
-        self.pending_tiff_export = None;
+        self.vol3d_showing_interactive = false;
+        self.needs_repaint = true;
     }
 
     fn cancel_active_background_jobs(&mut self) {
@@ -430,6 +498,7 @@ impl AppUi {
             self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
         {
             import_wizard.cancel_and_wait();
+            import_wizard.decline_pending_warnings();
         }
         if let Some(session) = self.session.as_mut() {
             session.annotations_mut().cancel_pending_fill_and_wait();
@@ -440,11 +509,20 @@ impl AppUi {
         for tab in &mut self.tabs {
             if let TabContent::Start { import_wizard, .. } = &mut tab.content {
                 import_wizard.cancel_and_wait();
+                import_wizard.decline_pending_warnings();
             }
         }
         if let Some(session) = self.session.as_mut() {
             session.annotations_mut().cancel_pending_fill_and_wait();
         }
+    }
+
+    fn fallback_to_start_tab(&mut self, err: Option<String>) {
+        let id = self.next_tab_id();
+        self.tabs.push(TabEntry::new_start(id));
+        self.active_tab = self.tabs.len() - 1;
+        self.status_error = err;
+        self.needs_repaint = true;
     }
 
     fn unload_active_runtime(&mut self, gpu: &GpuContext) {
@@ -469,7 +547,6 @@ impl AppUi {
         }
         self.dialog_ch = DialogChannel::default();
         self.modals = ModalState::default();
-        self.pending_tiff_export = None;
         self.vol3d_showing_interactive = false;
         if let Some(parked) = parked_session
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -498,8 +575,16 @@ impl AppUi {
         if !self.activate_current_tab(gpu) {
             let err = self.status_error.clone();
             self.active_tab = prev_idx;
-            let _ = self.activate_current_tab(gpu);
-            self.status_error = err;
+            if !self.activate_current_tab(gpu) {
+                let fallback_err = match (err, self.status_error.clone()) {
+                    (Some(a), Some(b)) if a != b => Some(format!("{a} (rollback failed: {b})")),
+                    (Some(a), _) => Some(a),
+                    (None, b) => b,
+                };
+                self.fallback_to_start_tab(fallback_err);
+            } else {
+                self.status_error = err;
+            }
         }
     }
 
@@ -523,7 +608,6 @@ impl AppUi {
             self.unload_active_runtime(gpu);
             self.dialog_ch = DialogChannel::default();
             self.modals = ModalState::default();
-            self.pending_tiff_export = None;
         }
         let mut removed = self.tabs.remove(idx);
         match &mut removed.content {
@@ -532,6 +616,7 @@ impl AppUi {
             }
             TabContent::Start { import_wizard, .. } => {
                 import_wizard.cancel_and_wait();
+                import_wizard.decline_pending_warnings();
             }
             TabContent::ActiveDataset { .. } => {}
         }
@@ -550,10 +635,7 @@ impl AppUi {
             self.status_error = None;
             if !self.activate_current_tab(gpu) {
                 let err = self.status_error.clone();
-                let id = self.next_tab_id();
-                self.tabs.push(TabEntry::new_start(id));
-                self.active_tab = self.tabs.len() - 1;
-                self.status_error = err;
+                self.fallback_to_start_tab(err);
             }
         } else if idx < self.active_tab {
             self.active_tab -= 1;
@@ -631,4 +713,16 @@ impl AppUi {
         self.needs_repaint = true;
         ok
     }
+}
+
+fn canonical_with_parent_fallback(path: &Path) -> std::path::PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(cp) = std::fs::canonicalize(parent)
+    {
+        return cp.join(name);
+    }
+    path.to_path_buf()
 }

@@ -144,9 +144,11 @@ impl ViewerSession {
             self.state.mark_all_dirty();
         }
         let displayed_t = pub_report.displayed_timepoint;
+        let fill_was_running = self.annotations.is_fill_running();
         if self.annotations.poll_pending_fill() {
             self.state.mark_all_dirty();
         }
+        let fill_finished = fill_was_running && !self.annotations.is_fill_running();
         let desired_seg_2d = pub_report
             .published_slice_lods
             .iter()
@@ -311,7 +313,8 @@ impl ViewerSession {
             || pub_report.tail_warming
             || any_visible_dirty
             || (show_3d && (self.state.hover_dirty_3d || has_selected_track))
-            || self.annotations.is_fill_running();
+            || self.annotations.is_fill_running()
+            || fill_finished;
 
         FrameReport {
             rendered_panels,

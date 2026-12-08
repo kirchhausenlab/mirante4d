@@ -13,6 +13,7 @@ pub enum TiffTimeScope {
 }
 
 pub struct ExportTiffModal {
+    pub seg_channel_id: u32,
     pub layout: TiffExportLayout,
     pub scope: TiffTimeScope,
     pub first_t: u32,
@@ -33,8 +34,8 @@ pub struct CopySegModal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
-    ClearAllSeg,
-    ClearAllTracks,
+    ClearAllSeg(u32),
+    ClearAllTracks(u32),
 }
 
 #[derive(Default)]
@@ -54,13 +55,32 @@ impl ModalState {
             || self.import_from_seg.is_some()
             || self.confirm.is_some()
     }
+
+    pub fn dismiss_on_escape(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return false;
+        }
+        let dismissed = self.export_tiff.take().is_some()
+            || self.copy_seg.take().is_some()
+            || self.import_from_seg.take().is_some()
+            || self.confirm.take().is_some()
+            || self.show_controls
+            || self.show_about;
+        if dismissed {
+            self.show_controls = false;
+            self.show_about = false;
+        }
+        dismissed
+    }
 }
 
 pub enum ModalOutput {
     ExportTiffPickFile {
+        seg_channel_id: u32,
         first_t: u32,
     },
     ExportTiffPickDir {
+        seg_channel_id: u32,
         first_t: u32,
         last_t: u32,
         layout: TiffExportLayout,
@@ -72,21 +92,9 @@ pub fn show_modals(
     ctx: &egui::Context,
     modals: &mut ModalState,
     session: &mut ViewerSession,
+    status_error: &mut Option<String>,
 ) -> Option<ModalOutput> {
     let mut output = None;
-    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if esc_pressed
-        && (modals.export_tiff.take().is_some()
-            || modals.copy_seg.take().is_some()
-            || modals.import_from_seg.take().is_some()
-            || modals.confirm.take().is_some()
-            || modals.show_controls
-            || modals.show_about)
-    {
-        modals.show_controls = false;
-        modals.show_about = false;
-        return None;
-    }
 
     if modals.show_controls {
         let mut open = modals.show_controls;
@@ -167,15 +175,20 @@ pub fn show_modals(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Copy").clicked() && !modal.new_name.trim().is_empty() {
-                        if let Ok(ch) = session
+                        match session
                             .annotations_mut()
                             .copy_seg_channel(modal.src_channel_id, modal.new_name.trim())
                         {
-                            session.dispatch(ViewerCommand::SetSelection(
-                                ChannelSelection::Segmentation(ch.id),
-                            ));
-                            session.mark_all_dirty();
-                            output = Some(ModalOutput::SelectDynamicTab);
+                            Ok(ch) => {
+                                session.dispatch(ViewerCommand::SetSelection(
+                                    ChannelSelection::Segmentation(ch.id),
+                                ));
+                                session.mark_all_dirty();
+                                output = Some(ModalOutput::SelectDynamicTab);
+                            }
+                            Err(err) => {
+                                *status_error = Some(format!("Copy segmentation failed: {err}"));
+                            }
                         }
                         keep = false;
                     }
@@ -278,9 +291,13 @@ pub fn show_modals(
                             ),
                         };
                         if modal.layout == TiffExportLayout::Stack3D && first_t == last_t {
-                            output = Some(ModalOutput::ExportTiffPickFile { first_t });
+                            output = Some(ModalOutput::ExportTiffPickFile {
+                                seg_channel_id: modal.seg_channel_id,
+                                first_t,
+                            });
                         } else {
                             output = Some(ModalOutput::ExportTiffPickDir {
+                                seg_channel_id: modal.seg_channel_id,
                                 first_t,
                                 last_t,
                                 layout: modal.layout,
@@ -306,21 +323,41 @@ pub fn show_modals(
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let cur_name = seg_channels
+                let prev_src_id = modal.seg_channel_id;
+                let prev_name = seg_channels
                     .iter()
-                    .find(|c| c.id == modal.seg_channel_id)
+                    .find(|c| c.id == prev_src_id)
                     .map(|c| c.name.as_str())
                     .unwrap_or("Segmentation");
                 ui.horizontal(|ui| {
                     ui.label("Source");
                     egui::ComboBox::from_id_salt("imp-seg-src")
-                        .selected_text(cur_name)
+                        .selected_text(prev_name)
                         .show_ui(ui, |ui| {
                             for sc in &seg_channels {
                                 ui.selectable_value(&mut modal.seg_channel_id, sc.id, &sc.name);
                             }
                         });
                 });
+                let cur_name = seg_channels
+                    .iter()
+                    .find(|c| c.id == modal.seg_channel_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Segmentation");
+                if modal.seg_channel_id != prev_src_id {
+                    modal.selected_labels = session
+                        .annotations()
+                        .seg()
+                        .and_then(|s| s.list_labels(modal.seg_channel_id).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|l| l.label_id)
+                        .collect();
+                    let prev_default = format!("{prev_name} Tracks");
+                    if modal.target_name.trim().is_empty() || modal.target_name == prev_default {
+                        modal.target_name = format!("{cur_name} Tracks");
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("Target name");
                     ui.text_edit_singleline(&mut modal.target_name);
@@ -370,18 +407,24 @@ pub fn show_modals(
                         } else {
                             modal.target_name.trim().to_string()
                         };
-                        if session
-                            .annotations_mut()
-                            .convert_seg_to_tracks(modal.seg_channel_id, &name, filter)
-                            .is_ok()
-                        {
-                            if let Some(tid) = session.annotations().active_track_channel {
-                                session.dispatch(ViewerCommand::SetSelection(
-                                    ChannelSelection::Tracks(tid),
-                                ));
+                        match session.annotations_mut().convert_seg_to_tracks(
+                            modal.seg_channel_id,
+                            &name,
+                            filter,
+                        ) {
+                            Ok(_) => {
+                                if let Some(tid) = session.annotations().active_track_channel {
+                                    session.dispatch(ViewerCommand::SetSelection(
+                                        ChannelSelection::Tracks(tid),
+                                    ));
+                                }
+                                session.mark_all_dirty();
+                                output = Some(ModalOutput::SelectDynamicTab);
                             }
-                            session.mark_all_dirty();
-                            output = Some(ModalOutput::SelectDynamicTab);
+                            Err(err) => {
+                                *status_error =
+                                    Some(format!("Import from segmentation failed: {err}"));
+                            }
                         }
                         keep = false;
                     }
@@ -398,12 +441,12 @@ pub fn show_modals(
     if let Some(conf) = modals.confirm {
         let mut close = false;
         let (title, prompt, confirm_lbl) = match conf {
-            ConfirmAction::ClearAllSeg => (
+            ConfirmAction::ClearAllSeg(_) => (
                 "Clear all labels",
                 "Delete all labels and voxels in this channel?",
                 "Clear all",
             ),
-            ConfirmAction::ClearAllTracks => (
+            ConfirmAction::ClearAllTracks(_) => (
                 "Clear all objects",
                 "Delete all objects and points in this channel?",
                 "Clear all",
@@ -419,20 +462,33 @@ pub fn show_modals(
                 ui.horizontal(|ui| {
                     if ui.button(confirm_lbl).clicked() {
                         match conf {
-                            ConfirmAction::ClearAllSeg => {
-                                let _ = session.annotations_mut().clear_all_labels();
+                            ConfirmAction::ClearAllSeg(ch_id) => {
+                                if let Err(err) = session
+                                    .annotations_mut()
+                                    .clear_all_labels_for_channel(ch_id)
+                                {
+                                    *status_error = Some(format!("Failed to clear labels: {err}"));
+                                }
                                 session.mark_all_dirty();
                             }
-                            ConfirmAction::ClearAllTracks => {
-                                if let Some(ch) = session.annotations().active_track_channel
-                                    && let Some(tracks) = session.annotations_mut().tracks_mut()
-                                {
-                                    let _ = tracks.clear_all_tracks(ch);
-                                    let ann = session.annotations_mut();
-                                    ann.active_track_id = None;
-                                    ann.hovered_track_id = None;
-                                    ann.drag_track_override = None;
-                                    session.mark_all_dirty();
+                            ConfirmAction::ClearAllTracks(ch_id) => {
+                                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                                    if let Err(err) = tracks.clear_all_tracks(ch_id) {
+                                        *status_error =
+                                            Some(format!("Failed to clear objects: {err}"));
+                                    } else {
+                                        let ann = session.annotations_mut();
+                                        if ann.active_track_channel == Some(ch_id) {
+                                            ann.active_track_id = None;
+                                            ann.hovered_track_id = None;
+                                        }
+                                        if let Some((drag_tid, _, _)) = ann.drag_track_override
+                                            && ann.track_record(drag_tid).is_none()
+                                        {
+                                            ann.drag_track_override = None;
+                                        }
+                                        session.mark_all_dirty();
+                                    }
                                 }
                             }
                         }
