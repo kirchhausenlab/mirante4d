@@ -396,3 +396,268 @@ fn recovered_session_marks_channels_dirty_and_preserves_recoverable_on_error() {
     assert!(resumed.annotations().has_unsaved_changes());
     resumed.close_clean();
 }
+
+#[test]
+fn stroke_full_sync_fill_cancel_lod1_picking_and_selection_reconciliation() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = build_4d_2lod_multibrick_pkg(dir.path());
+    let gpu = shared_gpu();
+    let budgets = MemoryBudgets::auto_detect();
+
+    let mut session = ViewerSession::open(&pkg_dir, budgets).unwrap();
+    let mut renderer = VolumeRenderer::new(
+        gpu,
+        session.manifest().intensity_type,
+        session.state().budgets.vram_bytes,
+    )
+    .unwrap();
+
+    let seg_a = session
+        .annotations_mut()
+        .create_seg_channel("SegA")
+        .unwrap();
+    let seg_b = session
+        .annotations_mut()
+        .create_seg_channel("SegB")
+        .unwrap();
+    session.annotations_mut().select_seg_channel(seg_b.id);
+    session.dispatch(ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Segmentation(seg_b.id),
+    ));
+    let reader = std::sync::Arc::clone(session.reader());
+    assert!(session.annotations_mut().start_fill_at(
+        reader,
+        &m4d_viewer::FillSeedRequest {
+            source_channel: 0,
+            t: 0,
+            voxel: [16, 16, 16],
+            iso_range: None,
+            seed_ray_voxel: None,
+            displayed_scale: 1.0,
+        },
+    ));
+    assert!(session.annotations().is_fill_running());
+
+    session.annotations_mut().brush_3d = true;
+    session.annotations_mut().brush_radius = 10.0;
+    assert!(
+        session
+            .annotations_mut()
+            .begin_seg_stroke(
+                PanelKind::Xy,
+                0,
+                [32.5, 32.5, 32.5],
+                false,
+                DQuat::IDENTITY,
+                None,
+            )
+            .unwrap()
+    );
+    assert!(!session.annotations().is_fill_running());
+    assert!(session.annotations().has_active_seg_stroke());
+
+    session.dispatch(ViewerCommand::StepTimepoint(1));
+    assert_eq!(session.state().timepoint, 0);
+    assert!(!session.annotations_mut().undo_seg().unwrap());
+
+    assert!(
+        session
+            .annotations_mut()
+            .move_seg_stroke([96.5, 32.5, 32.5])
+            .unwrap()
+    );
+
+    session.dispatch(ViewerCommand::SetChannelVisible {
+        ch: 0,
+        visible: false,
+    });
+    session.dispatch(ViewerCommand::SetChannelVisible {
+        ch: 1,
+        visible: false,
+    });
+    session.dispatch(ViewerCommand::SetSliceCursor(DVec3::new(32.5, 32.5, 32.5)));
+    let mut active_lbl = session
+        .annotations()
+        .seg()
+        .unwrap()
+        .list_labels(seg_b.id)
+        .unwrap()[0]
+        .clone();
+    active_lbl.color_srgb = [1.0, 0.0, 0.0];
+    session.annotations_mut().update_label(&active_lbl).unwrap();
+    session
+        .annotations_mut()
+        .set_seg_channel_style(seg_b.id, true, 1.0)
+        .unwrap();
+
+    let t_xy = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 256, 256, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 256, 256, true).unwrap();
+    let targets = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let vps = PanelViewports {
+        xy: [256, 256],
+        xz: [256, 256],
+        yz: [256, 256],
+        vol3d: [256, 256],
+    };
+
+    let now = Instant::now();
+    session.update_and_render(
+        gpu,
+        &mut renderer,
+        targets,
+        vps,
+        now,
+        Duration::from_millis(50),
+    );
+    renderer.label_atlas_mut().clear(gpu);
+    assert!(
+        session
+            .annotations_mut()
+            .sync_labels_to_gpu(gpu, &mut renderer, 0, Some(0), Some(0),)
+    );
+    session.mark_all_dirty();
+    session.update_and_render(
+        gpu,
+        &mut renderer,
+        targets,
+        vps,
+        now,
+        Duration::from_millis(50),
+    );
+
+    let xy_px = t_xy.read_rgba8(gpu).unwrap();
+    let plane_xy = session.state().slices.to_slice_plane(PanelKind::Xy, vps.xy);
+    let sample_xy = |vox: DVec3| -> [u8; 4] {
+        let w = m4d_format::voxel_to_physical(session.manifest(), vox);
+        let rel = w - plane_xy.origin_world;
+        let u = rel.dot(plane_xy.u_axis) / plane_xy.half_extent_uv[0];
+        let v = rel.dot(plane_xy.v_axis) / plane_xy.half_extent_uv[1];
+        let px = ((u * 0.5 + 0.5) * f64::from(vps.xy[0])).floor() as usize;
+        let py = ((0.5 - v * 0.5) * f64::from(vps.xy[1])).floor() as usize;
+        let idx = (py * vps.xy[0] as usize + px) * 4;
+        [xy_px[idx], xy_px[idx + 1], xy_px[idx + 2], xy_px[idx + 3]]
+    };
+    let move1_px = sample_xy(DVec3::new(32.5, 32.5, 32.5));
+    let move2_px = sample_xy(DVec3::new(96.5, 32.5, 32.5));
+    assert!(move1_px[0] > 180 && move1_px[1] < 40);
+    assert!(move2_px[0] > 180 && move2_px[1] < 40);
+
+    assert!(session.annotations_mut().finish_seg_stroke(false).unwrap());
+    assert!(!session.annotations().has_active_seg_stroke());
+
+    let parked = session.park();
+    let mut resumed = ViewerSession::resume(parked, budgets)
+        .unwrap_or_else(|(_, e)| panic!("resume failed: {e}"));
+    resumed
+        .annotations_mut()
+        .sync_labels_to_gpu(gpu, &mut renderer, 0, Some(1), Some(1));
+    assert_eq!(
+        resumed
+            .annotations()
+            .sample_visible_label_cached(0, [32, 32, 32]),
+        active_lbl.label_id
+    );
+    let mut one_vox = vec![0u16; m4d_annotations::LABEL_CHUNK_VOXELS];
+    one_vox[(10 * 64 + 10) * 64 + 10] = active_lbl.label_id;
+    let mut single_edit = std::collections::HashMap::new();
+    single_edit.insert(
+        m4d_annotations::LabelChunkKey {
+            channel: seg_b.id,
+            t: 0,
+            lod: 0,
+            bx: 0,
+            by: 0,
+            bz: 0,
+        },
+        one_vox,
+    );
+    resumed
+        .annotations_mut()
+        .seg_mut()
+        .unwrap()
+        .apply_l0_edits("SingleVox", single_edit)
+        .unwrap();
+    resumed
+        .annotations_mut()
+        .sync_labels_to_gpu(gpu, &mut renderer, 0, Some(0), Some(1));
+    assert_eq!(
+        resumed
+            .annotations()
+            .sample_visible_label_cached(0, [10, 10, 10]),
+        active_lbl.label_id
+    );
+    assert_eq!(
+        resumed
+            .annotations()
+            .sample_visible_label_cached(0, [11, 10, 10]),
+        0
+    );
+    resumed
+        .annotations_mut()
+        .set_seg_channel_style(seg_b.id, false, 1.0)
+        .unwrap();
+    assert!(
+        resumed
+            .annotations_mut()
+            .sync_labels_to_gpu(gpu, &mut renderer, 0, Some(1), Some(1),)
+    );
+
+    resumed.annotations_mut().clear_all_labels().unwrap();
+    assert_eq!(resumed.annotations().active_label_id, 0);
+    assert!(
+        !resumed
+            .annotations_mut()
+            .paint_at(0, [32.5, 32.5, 32.5], false, None)
+            .unwrap()
+    );
+
+    resumed.dispatch(ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Segmentation(seg_b.id),
+    ));
+    resumed
+        .annotations_mut()
+        .delete_seg_channel(seg_b.id)
+        .unwrap();
+    resumed.reconcile_selection();
+    assert_eq!(
+        resumed.state().selection,
+        m4d_viewer::ChannelSelection::Segmentation(seg_a.id)
+    );
+
+    let tr_ch1 = resumed
+        .annotations_mut()
+        .create_track_channel("Tr1")
+        .unwrap();
+    let t1 = resumed
+        .annotations_mut()
+        .tracks_mut()
+        .unwrap()
+        .create_track(tr_ch1.id, Some("Obj1"), None)
+        .unwrap();
+    resumed.annotations_mut().active_track_id = Some(t1.id);
+    let tr_ch2 = resumed
+        .annotations_mut()
+        .create_track_channel("Tr2")
+        .unwrap();
+    assert_eq!(resumed.annotations().active_track_channel, Some(tr_ch2.id));
+    assert_eq!(resumed.annotations().active_track_id, None);
+    resumed.annotations_mut().select_track_channel(tr_ch1.id);
+    assert_eq!(resumed.annotations().active_track_id, Some(t1.id));
+    resumed.annotations_mut().select_track_channel(tr_ch2.id);
+    assert_eq!(resumed.annotations().active_track_id, None);
+    resumed.dispatch(ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Tracks(tr_ch2.id),
+    ));
+    resumed
+        .annotations_mut()
+        .delete_track_channel(tr_ch2.id)
+        .unwrap();
+    resumed.reconcile_selection();
+    assert_eq!(
+        resumed.state().selection,
+        m4d_viewer::ChannelSelection::Tracks(tr_ch1.id)
+    );
+    resumed.close_clean();
+}

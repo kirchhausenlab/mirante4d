@@ -1,9 +1,11 @@
 use crate::error::AnnotationError;
 use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey, SegmentationStore};
+use m4d_format::os::sync_parent_dir;
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use tempfile::NamedTempFile;
 use tiff::encoder::TiffEncoder;
 use tiff::encoder::colortype::Gray16;
 
@@ -20,42 +22,44 @@ pub fn export_labels_tiff_16bit(
     destination: &Path,
 ) -> Result<(), AnnotationError> {
     let [nx, ny, nz] = store.dimensions_xyz();
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
 
-    let tmp = parent.join(format!(".labels-export-{}.tif", uuid::Uuid::new_v4()));
     let occupied: HashSet<[u32; 3]> = store
         .list_occupied_l0_chunks(channel_id, t)?
         .into_iter()
         .map(|k| [k.bx, k.by, k.bz])
         .collect();
 
-    let res = (|| -> Result<(), AnnotationError> {
-        let file = File::create(&tmp).map_err(|e| AnnotationError::io(&tmp, e))?;
-        let mut enc = TiffEncoder::new(BufWriter::new(file))
-            .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| AnnotationError::io(parent, e))?;
+    {
+        let mut bw = BufWriter::new(tmp.as_file_mut());
+        {
+            let mut enc =
+                TiffEncoder::new(&mut bw).map_err(|e| AnnotationError::Tiff(e.to_string()))?;
 
-        let mut plane = vec![0u16; (nx as usize) * (ny as usize)];
-        for z in 0..nz {
-            fill_label_plane(store, channel_id, t, z, &occupied, &mut plane)?;
-            let img = enc
-                .new_image::<Gray16>(nx, ny)
-                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-            img.write_data(&plane)
-                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+            let mut plane = vec![0u16; (nx as usize) * (ny as usize)];
+            for z in 0..nz {
+                fill_label_plane(store, channel_id, t, z, &occupied, &mut plane)?;
+                let img = enc
+                    .new_image::<Gray16>(nx, ny)
+                    .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+                img.write_data(&plane)
+                    .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+            }
         }
-        Ok(())
-    })();
-
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+        bw.flush()
+            .map_err(|e| AnnotationError::io(destination, e))?;
     }
-
-    fs::rename(&tmp, destination).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        AnnotationError::io(destination, e)
-    })?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| AnnotationError::io(tmp.path(), e))?;
+    tmp.persist(destination)
+        .map_err(|e| AnnotationError::io(destination, e.error))?;
+    let _ = sync_parent_dir(destination);
     Ok(())
 }
 
@@ -71,6 +75,7 @@ pub fn export_labels_tiff_range(
     let start_t = first_t.min(last_t);
     let end_t = first_t.max(last_t);
     let [nx, ny, nz] = store.dimensions_xyz();
+    let safe_base = sanitize_base_name(base_name);
 
     match layout {
         TiffExportLayout::Stack3D => {
@@ -81,7 +86,7 @@ pub fn export_labels_tiff_range(
                 fs::create_dir_all(destination).map_err(|e| AnnotationError::io(destination, e))?;
                 let mut count = 0usize;
                 for t in start_t..=end_t {
-                    let path = destination.join(format!("{base_name}_t{t:04}.tif"));
+                    let path = destination.join(format!("{safe_base}_t{t:04}.tif"));
                     export_labels_tiff_16bit(store, channel_id, t, &path)?;
                     count += 1;
                 }
@@ -101,23 +106,69 @@ pub fn export_labels_tiff_range(
                 for z in 0..nz {
                     fill_label_plane(store, channel_id, t, z, &occupied, &mut plane)?;
                     let path = if start_t == end_t {
-                        destination.join(format!("{base_name}_z{z:04}.tif"))
+                        destination.join(format!("{safe_base}_z{z:04}.tif"))
                     } else {
-                        destination.join(format!("{base_name}_t{t:04}_z{z:04}.tif"))
+                        destination.join(format!("{safe_base}_t{t:04}_z{z:04}.tif"))
                     };
-                    let file = File::create(&path).map_err(|e| AnnotationError::io(&path, e))?;
-                    let mut enc = TiffEncoder::new(BufWriter::new(file))
-                        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-                    let img = enc
-                        .new_image::<Gray16>(nx, ny)
-                        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-                    img.write_data(&plane)
-                        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+                    write_single_plane_tiff_atomic(destination, &path, nx, ny, &plane)?;
                     count += 1;
                 }
             }
             Ok(count)
         }
+    }
+}
+
+fn write_single_plane_tiff_atomic(
+    dir: &Path,
+    destination: &Path,
+    nx: u32,
+    ny: u32,
+    plane: &[u16],
+) -> Result<(), AnnotationError> {
+    let mut tmp = NamedTempFile::new_in(dir).map_err(|e| AnnotationError::io(dir, e))?;
+    {
+        let mut bw = BufWriter::new(tmp.as_file_mut());
+        {
+            let mut enc =
+                TiffEncoder::new(&mut bw).map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+            let img = enc
+                .new_image::<Gray16>(nx, ny)
+                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+            img.write_data(plane)
+                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+        }
+        bw.flush()
+            .map_err(|e| AnnotationError::io(destination, e))?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| AnnotationError::io(tmp.path(), e))?;
+    tmp.persist(destination)
+        .map_err(|e| AnnotationError::io(destination, e.error))?;
+    let _ = sync_parent_dir(destination);
+    Ok(())
+}
+
+fn sanitize_base_name(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "labels".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 

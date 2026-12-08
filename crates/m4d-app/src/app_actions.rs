@@ -324,6 +324,10 @@ impl AppUi {
         });
 
         if esc {
+            if session.annotations().has_active_seg_stroke() {
+                let _ = session.annotations_mut().finish_seg_stroke(true);
+                session.mark_all_dirty();
+            }
             session.annotations_mut().seg_tool = SegTool::Hand;
             session.annotations_mut().track_tool = TrackTool::Hand;
             session.annotations_mut().drag_track_override = None;
@@ -331,81 +335,90 @@ impl AppUi {
                 session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
             }
         }
-        if enter && session.state().focus_roi.editing && session.state().focus_roi.has_box {
+        let stroke_active = session.annotations().has_active_seg_stroke();
+        if enter
+            && !stroke_active
+            && session.state().focus_roi.editing
+            && session.state().focus_roi.has_box
+        {
             session.dispatch(ViewerCommand::SetFocusRoiActive(true));
         }
-        if let Some(d) = digit_pressed
+        if !stroke_active
+            && let Some(d) = digit_pressed
             && d < session.state().channels.len()
         {
             session.dispatch(ViewerCommand::SelectChannel(d));
             self.sidebar_tab = SidebarTab::Dynamic;
         }
-        if undo {
-            match session.state().selection {
-                ChannelSelection::Tracks(_) => {
-                    if let Some(tracks) = session.annotations_mut().tracks_mut()
-                        && tracks.undo().unwrap_or(false)
-                    {
-                        session.mark_all_dirty();
+        if !stroke_active {
+            if undo {
+                match session.state().selection {
+                    ChannelSelection::Tracks(_) => {
+                        if let Some(tracks) = session.annotations_mut().tracks_mut()
+                            && tracks.undo().unwrap_or(false)
+                        {
+                            session.mark_all_dirty();
+                        }
+                    }
+                    _ => {
+                        if session.annotations_mut().undo_seg().unwrap_or(false) {
+                            session.mark_all_dirty();
+                        }
                     }
                 }
-                _ => {
-                    if session.annotations_mut().undo_seg().unwrap_or(false) {
-                        session.mark_all_dirty();
+            } else if redo {
+                match session.state().selection {
+                    ChannelSelection::Tracks(_) => {
+                        if let Some(tracks) = session.annotations_mut().tracks_mut()
+                            && tracks.redo().unwrap_or(false)
+                        {
+                            session.mark_all_dirty();
+                        }
+                    }
+                    _ => {
+                        if session.annotations_mut().redo_seg().unwrap_or(false) {
+                            session.mark_all_dirty();
+                        }
                     }
                 }
-            }
-        } else if redo {
-            match session.state().selection {
-                ChannelSelection::Tracks(_) => {
-                    if let Some(tracks) = session.annotations_mut().tracks_mut()
-                        && tracks.redo().unwrap_or(false)
-                    {
-                        session.mark_all_dirty();
+            } else if space {
+                let cur = session.state().timepoint;
+                session.playback_mut().toggle(cur, now);
+            } else if left {
+                session.dispatch(ViewerCommand::StepTimepoint(-1));
+            } else if right {
+                session.dispatch(ViewerCommand::StepTimepoint(1));
+            } else if pg_up || pg_dn {
+                let delta = if pg_up { -1i32 } else { 1i32 };
+                match session.state().selection {
+                    ChannelSelection::Segmentation(ch_id) => {
+                        if let Some(seg) = session.annotations().seg()
+                            && let Ok(labels) = seg.list_labels(ch_id)
+                            && !labels.is_empty()
+                        {
+                            let cur = session.annotations().active_label_id;
+                            let pos = labels.iter().position(|l| l.label_id == cur).unwrap_or(0);
+                            let next =
+                                (pos as i32 + delta).rem_euclid(labels.len() as i32) as usize;
+                            session.annotations_mut().active_label_id = labels[next].label_id;
+                        }
                     }
-                }
-                _ => {
-                    if session.annotations_mut().redo_seg().unwrap_or(false) {
-                        session.mark_all_dirty();
+                    ChannelSelection::Tracks(ch_id) => {
+                        if let Some(tracks) = session.annotations().tracks()
+                            && let Ok(list) = tracks.list_tracks(ch_id)
+                            && !list.is_empty()
+                        {
+                            let cur = session.annotations().active_track_id;
+                            let pos = cur
+                                .and_then(|id| list.iter().position(|t| t.id == id))
+                                .unwrap_or(0);
+                            let next = (pos as i32 + delta).rem_euclid(list.len() as i32) as usize;
+                            session.annotations_mut().active_track_id = Some(list[next].id);
+                            session.mark_all_dirty();
+                        }
                     }
+                    ChannelSelection::Intensity(_) => {}
                 }
-            }
-        } else if space {
-            let cur = session.state().timepoint;
-            session.playback_mut().toggle(cur, now);
-        } else if left {
-            session.dispatch(ViewerCommand::StepTimepoint(-1));
-        } else if right {
-            session.dispatch(ViewerCommand::StepTimepoint(1));
-        } else if pg_up || pg_dn {
-            let delta = if pg_up { -1i32 } else { 1i32 };
-            match session.state().selection {
-                ChannelSelection::Segmentation(ch_id) => {
-                    if let Some(seg) = session.annotations().seg()
-                        && let Ok(labels) = seg.list_labels(ch_id)
-                        && !labels.is_empty()
-                    {
-                        let cur = session.annotations().active_label_id;
-                        let pos = labels.iter().position(|l| l.label_id == cur).unwrap_or(0);
-                        let next = (pos as i32 + delta).rem_euclid(labels.len() as i32) as usize;
-                        session.annotations_mut().active_label_id = labels[next].label_id;
-                    }
-                }
-                ChannelSelection::Tracks(ch_id) => {
-                    if let Some(tracks) = session.annotations().tracks()
-                        && let Ok(list) = tracks.list_tracks(ch_id)
-                        && !list.is_empty()
-                    {
-                        let cur = session.annotations().active_track_id;
-                        let pos = cur
-                            .and_then(|id| list.iter().position(|t| t.id == id))
-                            .unwrap_or(0);
-                        let next = (pos as i32 + delta).rem_euclid(list.len() as i32) as usize;
-                        session.annotations_mut().active_track_id = Some(list[next].id);
-                        session.mark_all_dirty();
-                    }
-                }
-                ChannelSelection::Intensity(_) => {}
             }
         }
 

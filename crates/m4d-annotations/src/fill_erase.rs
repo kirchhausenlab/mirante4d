@@ -1,7 +1,9 @@
 use crate::error::AnnotationError;
 use crate::fill::{
-    ConnectedFillParams, ConnectedRegion, FillResult, FillScope, find_connected_region,
+    ConnectedFillParams, ConnectedRegion, FillLabelBarrier, FillResult, FillScope,
+    find_connected_region,
 };
+use crate::label_io::ensure_channel_writable;
 use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey, SegmentationStore};
 use m4d_format::PackageReader;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,6 +13,7 @@ pub fn apply_connected_region(
     params: &ConnectedFillParams,
     region: &ConnectedRegion,
 ) -> Result<FillResult, AnnotationError> {
+    ensure_channel_writable(&store.conn, params.seg_channel_id)?;
     if region.canceled || region.reached_chunks.is_empty() {
         return Ok(FillResult {
             filled_voxels: 0,
@@ -81,15 +84,16 @@ pub fn connected_fill(
     reader: &PackageReader,
     params: &ConnectedFillParams,
 ) -> Result<FillResult, AnnotationError> {
-    let locked = store.locked_label_ids(params.seg_channel_id)?;
-    if params.label_id != 0 && locked.contains(&params.label_id) {
+    ensure_channel_writable(&store.conn, params.seg_channel_id)?;
+    let barrier = FillLabelBarrier::from_store(store, params)?;
+    if barrier.is_target_locked() {
         return Ok(FillResult {
             filled_voxels: 0,
             dirty_chunks: Vec::new(),
             seed_rejected: false,
         });
     }
-    let region = find_connected_region(reader, params, None, None)?;
+    let region = find_connected_region(reader, params, Some(&barrier), None, None)?;
     apply_connected_region(store, params, &region)
 }
 
@@ -102,6 +106,7 @@ pub fn erase_connected_component(
     scope: FillScope,
     max_voxels: Option<usize>,
 ) -> Result<FillResult, AnnotationError> {
+    ensure_channel_writable(&store.conn, seg_channel_id)?;
     let [nx, ny, nz] = store.dimensions_xyz();
     let [sx, sy, sz] = seed_voxel;
     if sx >= nx || sy >= ny || sz >= nz {

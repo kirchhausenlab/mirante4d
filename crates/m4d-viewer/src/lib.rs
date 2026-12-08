@@ -15,6 +15,7 @@ mod residency_present;
 mod seg_stroke;
 mod session;
 mod session_lifecycle;
+mod session_render;
 mod state;
 mod stereo_session;
 mod track_geom;

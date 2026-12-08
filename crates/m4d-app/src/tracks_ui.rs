@@ -6,7 +6,7 @@ use crate::widgets::{
 };
 use egui::RichText;
 use m4d_annotations::TrackRecord;
-use m4d_viewer::{TrackTool, ViewerSession};
+use m4d_viewer::{ChannelSelection, TrackTool, ViewerCommand, ViewerSession};
 
 pub enum TracksUiAction {
     OpenImportFromSegModal,
@@ -26,10 +26,9 @@ pub fn show_tracks_panel(
     let Some(active_ch_id) = session.annotations().active_track_channel else {
         ui.horizontal(|ui| {
             if ui.button("Add tracks channel").clicked()
-                && let Some(tracks) = session.annotations_mut().tracks_mut()
-                && let Ok(ch) = tracks.create_channel("Tracks 1")
+                && let Ok(ch) = session.annotations_mut().create_track_channel("Tracks 1")
             {
-                session.annotations_mut().active_track_channel = Some(ch.id);
+                session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Tracks(ch.id)));
                 session.mark_all_dirty();
             }
             if surface == UiSurface::Desktop && ui.button("Import CSV").clicked() {
@@ -63,6 +62,7 @@ pub fn show_tracks_panel(
             }
             if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
                 let _ = session.annotations_mut().delete_track_channel(ch.id);
+                session.reconcile_selection();
                 session.mark_all_dirty();
             }
         });
@@ -141,9 +141,15 @@ pub fn show_tracks_panel(
                 if let Some(tracks) = session.annotations_mut().tracks_mut() {
                     let _ = tracks.delete_track(id);
                 }
-                if session.annotations().active_track_id == Some(id) {
-                    session.annotations_mut().active_track_id =
-                        track_list.iter().find(|t| t.id != id).map(|t| t.id);
+                let ann = session.annotations_mut();
+                if ann.active_track_id == Some(id) {
+                    ann.active_track_id = track_list.iter().find(|t| t.id != id).map(|t| t.id);
+                }
+                if ann.hovered_track_id == Some(id) {
+                    ann.hovered_track_id = None;
+                }
+                if ann.drag_track_override.is_some_and(|(tid, _)| tid == id) {
+                    ann.drag_track_override = None;
                 }
                 session.mark_all_dirty();
             }

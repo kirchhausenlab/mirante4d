@@ -3,8 +3,8 @@ use crate::seg_stroke::{ActiveSegStroke, choose_brush_shape};
 use crate::state::PanelKind;
 use glam::{DQuat, DVec3};
 use m4d_annotations::{
-    AnnotationError, BrushParams, BrushShape, ConnectedFillParams, FillCriterion, MorphOp,
-    MorphologyParams, TiffExportLayout, apply_brush_stroke, apply_connected_region,
+    AnnotationError, BrushParams, BrushShape, ConnectedFillParams, FillCriterion, FillLabelBarrier,
+    MorphOp, MorphologyParams, TiffExportLayout, apply_brush_stroke, apply_connected_region,
     apply_morphology, connected_fill, convert_segmentation_to_tracks, erase_connected_component,
     expand_or_shrink_label, export_labels_tiff_16bit, export_labels_tiff_range,
     find_connected_region,
@@ -60,10 +60,14 @@ impl AnnotationBridge {
         if self.is_active_seg_read_only() {
             return Ok(false);
         }
+        self.cancel_pending_fill_and_wait();
         let _ = self.finish_seg_stroke(false);
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
+        if !erase && !self.is_active_label_valid(ch) {
+            return Ok(false);
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -132,9 +136,14 @@ impl AnnotationBridge {
         if self.is_active_seg_read_only() {
             return Ok(false);
         }
+        self.cancel_pending_fill_and_wait();
+        let _ = self.finish_seg_stroke(false);
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
+        if !erase && !self.is_active_label_valid(ch) {
+            return Ok(false);
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -251,10 +260,7 @@ impl AnnotationBridge {
     }
 
     pub fn cancel_pending_fill(&mut self) {
-        if let Some(job) = self.pending_fill.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-            self.last_op_summary = Some("Fill canceled".to_string());
-        }
+        self.cancel_pending_fill_and_wait();
     }
 
     pub fn cancel_pending_fill_and_wait(&mut self) {
@@ -271,16 +277,32 @@ impl AnnotationBridge {
         if self.pending_fill.is_some() {
             return false;
         }
+        let _ = self.finish_seg_stroke(false);
         let Some(params) = self.build_fill_params(req) else {
             return false;
         };
+        let Some(seg) = self.seg.as_mut() else {
+            return false;
+        };
+        let Ok(barrier) = FillLabelBarrier::from_store(seg, &params) else {
+            return false;
+        };
+        if barrier.is_target_locked() {
+            return false;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
         let cancel_w = Arc::clone(&cancel);
         let progress_w = Arc::clone(&progress);
         let worker = std::thread::spawn(move || {
-            let res = find_connected_region(&reader, &params, Some(&cancel_w), Some(&progress_w));
+            let res = find_connected_region(
+                &reader,
+                &params,
+                Some(&barrier),
+                Some(&cancel_w),
+                Some(&progress_w),
+            );
             let _ = tx.send(res);
         });
         self.pending_fill = Some(PendingFillJob {
@@ -299,7 +321,10 @@ impl AnnotationBridge {
         };
         match job.rx.try_recv() {
             Ok(result) => {
-                let job = self.pending_fill.take().unwrap();
+                let mut job = self.pending_fill.take().unwrap();
+                if let Some(handle) = job.worker.take() {
+                    let _ = handle.join();
+                }
                 match result {
                     Ok(region) if region.canceled => {
                         self.last_op_summary = Some("Fill canceled".to_string());
@@ -310,7 +335,26 @@ impl AnnotationBridge {
                         false
                     }
                     Ok(region) => {
+                        if self.active_stroke.is_some() {
+                            self.last_op_summary = Some("Fill canceled".to_string());
+                            return false;
+                        }
                         if let Some(seg) = self.seg.as_mut() {
+                            let ch_ok = seg.list_channels().ok().is_some_and(|list| {
+                                list.iter()
+                                    .any(|c| c.id == job.params.seg_channel_id && !c.read_only)
+                            });
+                            let lbl_ok = job.params.label_id == 0
+                                || seg.list_labels(job.params.seg_channel_id).ok().is_some_and(
+                                    |list| {
+                                        list.iter()
+                                            .any(|l| l.label_id == job.params.label_id && !l.locked)
+                                    },
+                                );
+                            if !ch_ok || !lbl_ok {
+                                self.last_op_summary = Some("Fill canceled".to_string());
+                                return false;
+                            }
                             match apply_connected_region(seg, &job.params, &region) {
                                 Ok(res) => {
                                     self.dirty_chunks.extend(res.dirty_chunks);
@@ -335,7 +379,11 @@ impl AnnotationBridge {
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.pending_fill = None;
+                if let Some(mut job) = self.pending_fill.take()
+                    && let Some(handle) = job.worker.take()
+                {
+                    let _ = handle.join();
+                }
                 false
             }
         }
@@ -346,6 +394,8 @@ impl AnnotationBridge {
         reader: &PackageReader,
         req: &FillSeedRequest,
     ) -> Result<usize, AnnotationError> {
+        self.cancel_pending_fill_and_wait();
+        let _ = self.finish_seg_stroke(false);
         let Some(params) = self.build_fill_params(req) else {
             return Ok(0);
         };
@@ -370,6 +420,8 @@ impl AnnotationBridge {
         if self.is_active_seg_read_only() {
             return Ok(0);
         }
+        self.cancel_pending_fill_and_wait();
+        let _ = self.finish_seg_stroke(false);
         let Some(ch) = self.active_seg_channel else {
             return Ok(0);
         };
@@ -387,9 +439,14 @@ impl AnnotationBridge {
         if self.is_active_seg_read_only() {
             return Ok(false);
         }
+        self.cancel_pending_fill_and_wait();
+        let _ = self.finish_seg_stroke(false);
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
+        if !self.is_active_label_valid(ch) {
+            return Ok(false);
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -415,9 +472,14 @@ impl AnnotationBridge {
         if self.is_active_seg_read_only() {
             return Ok(false);
         }
+        self.cancel_pending_fill_and_wait();
+        let _ = self.finish_seg_stroke(false);
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
+        if !self.is_active_label_valid(ch) {
+            return Ok(false);
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -440,6 +502,10 @@ impl AnnotationBridge {
     }
 
     pub fn undo_seg(&mut self) -> Result<bool, AnnotationError> {
+        if self.active_stroke.is_some() {
+            return Ok(false);
+        }
+        self.cancel_pending_fill_and_wait();
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -450,6 +516,10 @@ impl AnnotationBridge {
     }
 
     pub fn redo_seg(&mut self) -> Result<bool, AnnotationError> {
+        if self.active_stroke.is_some() {
+            return Ok(false);
+        }
+        self.cancel_pending_fill_and_wait();
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -518,8 +588,7 @@ impl AnnotationBridge {
             name,
             label_filter,
         )?;
-        self.active_track_channel = Some(res.channel.id);
-        self.active_track_id = tracks.list_tracks(res.channel.id)?.first().map(|t| t.id);
+        self.select_track_channel(res.channel.id);
         Ok(res.track_count)
     }
 }

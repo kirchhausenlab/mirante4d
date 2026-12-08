@@ -1,5 +1,5 @@
 use crate::error::AnnotationError;
-use crate::label_io::{alloc_monotonic_u32_tx, seed_tracks_store_meta};
+use crate::label_io::{alloc_monotonic_u32_tx, save_sqlite_atomic, seed_tracks_store_meta};
 use crate::labels::deterministic_label_color;
 use crate::tracks_io::{insert_track_row, row_to_track, update_track_row};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -654,22 +654,7 @@ impl TracksStore {
     }
 
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
-        let tmp = parent.join(format!(".tracks-save-{}.sqlite", uuid::Uuid::new_v4()));
-        let escaped = tmp.to_string_lossy().replace('\'', "''");
-        if let Err(err) = self.conn.execute(&format!("VACUUM INTO '{escaped}'"), []) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        fs::rename(&tmp, destination).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            AnnotationError::io(destination, e)
-        })?;
-        Ok(())
+        save_sqlite_atomic(&self.conn, destination)
     }
 
     fn purge_undo_for_channel(&mut self, channel_id: u32) {

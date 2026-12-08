@@ -556,7 +556,7 @@ pub fn show_channels_bar(
                                     ui, &pal, None, &title, None, is_sel, tc.visible,
                                 );
                                 if clicked {
-                                    session.annotations_mut().active_track_channel = Some(tc.id);
+                                    session.annotations_mut().select_track_channel(tc.id);
                                     session.dispatch(ViewerCommand::SetSelection(
                                         ChannelSelection::Tracks(tc.id),
                                     ));
@@ -599,12 +599,10 @@ pub fn show_channels_bar(
                                 }
                                 if ui.button("Add tracks channel").clicked() {
                                     let n = session.annotations().track_channels().len() + 1;
-                                    if let Some(tracks) = session.annotations_mut().tracks_mut()
-                                        && let Ok(ch) =
-                                            tracks.create_channel(&format!("Tracks {n}"))
+                                    if let Ok(ch) = session
+                                        .annotations_mut()
+                                        .create_track_channel(&format!("Tracks {n}"))
                                     {
-                                        session.annotations_mut().active_track_channel =
-                                            Some(ch.id);
                                         session.dispatch(ViewerCommand::SetSelection(
                                             ChannelSelection::Tracks(ch.id),
                                         ));

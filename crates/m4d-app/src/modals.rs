@@ -428,7 +428,10 @@ pub fn show_modals(
                                     && let Some(tracks) = session.annotations_mut().tracks_mut()
                                 {
                                     let _ = tracks.clear_all_tracks(ch);
-                                    session.annotations_mut().active_track_id = None;
+                                    let ann = session.annotations_mut();
+                                    ann.active_track_id = None;
+                                    ann.hovered_track_id = None;
+                                    ann.drag_track_override = None;
                                     session.mark_all_dirty();
                                 }
                             }

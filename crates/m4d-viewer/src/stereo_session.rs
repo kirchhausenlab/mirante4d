@@ -284,6 +284,7 @@ impl ViewerSession {
         let mut needs_redraw = pub_report.stats.page_table_rebuilt;
 
         if is_playing
+            && !self.annotations.has_active_seg_stroke()
             && let Some(next_t) = self.playback.advance_ready(
                 self.state.timepoint,
                 self.state.timepoint_count,

@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 use egui::RichText;
 use m4d_annotations::{FillScope, LabelInfo};
-use m4d_viewer::{SegTool, ViewerSession};
+use m4d_viewer::{ChannelSelection, SegTool, ViewerCommand, ViewerSession};
 
 pub enum SegUiAction {
     OpenCopyModal(u32),
@@ -20,10 +20,14 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
 
     let channels = session.annotations().seg_channels();
     let Some(active_ch_id) = session.annotations().active_seg_channel else {
-        if ui.button("Add segmentation channel").clicked() {
-            let _ = session
+        if ui.button("Add segmentation channel").clicked()
+            && let Ok(ch) = session
                 .annotations_mut()
-                .create_seg_channel("Segmentation 1");
+                .create_seg_channel("Segmentation 1")
+        {
+            session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
+                ch.id,
+            )));
             session.mark_all_dirty();
         }
         return action;
@@ -59,6 +63,7 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                 ui.colored_label(pal.warn, "RO");
             } else if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
                 let _ = session.annotations_mut().delete_seg_channel(ch.id);
+                session.reconcile_selection();
                 session.mark_all_dirty();
             }
         });
@@ -123,10 +128,12 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                 session.annotations_mut().active_label_id = id as u16;
             }
             AnnotationListEvent::ToggleVisible(id) => {
-                if let Some(mut lbl) = labels.iter().find(|l| u32::from(l.label_id) == id).cloned()
-                {
-                    lbl.visible = !lbl.visible;
-                    let _ = session.annotations_mut().update_label(&lbl);
+                if let Some(lbl) = labels.iter().find(|l| u32::from(l.label_id) == id) {
+                    let _ = session.annotations_mut().set_label_visibility(
+                        ch.id,
+                        lbl.label_id,
+                        !lbl.visible,
+                    );
                     session.mark_all_dirty();
                 }
             }
@@ -168,7 +175,12 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
             {
                 let _ = session.annotations_mut().update_label(&active_lbl);
             }
-            if show_color_swatch_popover(ui, "seg-lbl-color", &mut active_lbl.color_srgb, true) {
+            if show_color_swatch_popover(
+                ui,
+                "seg-lbl-color",
+                &mut active_lbl.color_srgb,
+                !ch.read_only,
+            ) {
                 let _ = session.annotations_mut().update_label(&active_lbl);
                 session.mark_all_dirty();
             }
@@ -259,12 +271,13 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            let stroke_active = session.annotations().has_active_seg_stroke();
             if toolbar_icon_button(
                 ui,
                 Icon::Redo,
                 30.0,
                 false,
-                !ch.read_only && can_redo,
+                !ch.read_only && can_redo && !stroke_active,
                 "Redo (Ctrl+Shift+Z)",
             )
             .clicked()
@@ -277,7 +290,7 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                 Icon::Undo,
                 30.0,
                 false,
-                !ch.read_only && can_undo,
+                !ch.read_only && can_undo && !stroke_active,
                 "Undo (Ctrl+Z)",
             )
             .clicked()

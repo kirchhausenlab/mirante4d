@@ -225,7 +225,7 @@ pub(crate) fn handle_panel_input(
     } else if ctrl_held
         && primary_down
         && resp.dragged()
-        && matches!(session.state().selection, ChannelSelection::Tracks(_))
+        && let ChannelSelection::Tracks(ch_id) = session.state().selection
         && session.annotations().track_tool == TrackTool::Edit
         && let Some(pos) = resp.interact_pointer_pos()
     {
@@ -234,6 +234,10 @@ pub(crate) fn handle_panel_input(
         let pick = session.pick_panel(kind, px, py, vp);
         if pick.hit
             && let Some(tid) = session.annotations().active_track_id
+            && session
+                .annotations()
+                .track_record(tid)
+                .is_some_and(|r| r.channel_id == ch_id)
         {
             session.annotations_mut().drag_track_override = Some((tid, pick.world_pos));
             session.mark_all_dirty();
@@ -459,10 +463,16 @@ fn execute_active_tool_press(
         ChannelSelection::Tracks(ch_id) => {
             let tool = session.annotations().track_tool;
             let p = [pick.world_pos.x, pick.world_pos.y, pick.world_pos.z];
+            let valid_tid = session.annotations().active_track_id.filter(|&tid| {
+                session
+                    .annotations()
+                    .track_record(tid)
+                    .is_some_and(|r| r.channel_id == ch_id)
+            });
             match tool {
                 TrackTool::Hand => {}
                 TrackTool::Place => {
-                    let tid = if let Some(tid) = session.annotations().active_track_id {
+                    let tid = if let Some(tid) = valid_tid {
                         Some(tid)
                     } else if let Some(tracks) = session.annotations_mut().tracks_mut() {
                         tracks.create_track(ch_id, None, None).ok().map(|r| r.id)
@@ -470,6 +480,7 @@ fn execute_active_tool_press(
                         None
                     };
                     if let Some(tid) = tid {
+                        session.annotations_mut().active_track_channel = Some(ch_id);
                         session.annotations_mut().active_track_id = Some(tid);
                         if let Some(tracks) = session.annotations_mut().tracks_mut() {
                             let _ = tracks.set_point(tid, t, p);
@@ -478,7 +489,7 @@ fn execute_active_tool_press(
                     }
                 }
                 TrackTool::Edit => {
-                    if let Some(tid) = session.annotations().active_track_id
+                    if let Some(tid) = valid_tid
                         && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
                         let _ = tracks.set_point(tid, t, p);
@@ -486,7 +497,7 @@ fn execute_active_tool_press(
                     }
                 }
                 TrackTool::Erase => {
-                    if let Some(tid) = session.annotations().active_track_id
+                    if let Some(tid) = valid_tid
                         && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
                         let _ = tracks.delete_point(tid, t);

@@ -126,6 +126,7 @@ pub struct AnnotationBridge {
     pub(crate) last_synced_ch: Option<u32>,
     pub(crate) synced_label_lods: Option<(Option<u32>, Option<u32>)>,
     pub(crate) last_desired_label_lods: Option<(Option<u32>, Option<u32>)>,
+    pub(crate) last_label_atlas_gen: Option<u64>,
     pub(crate) cached_ch_visible: bool,
     pub(crate) cached_visible_labels: HashSet<u16>,
     pub(crate) cached_label_names: HashMap<u16, String>,
@@ -181,6 +182,7 @@ impl AnnotationBridge {
             last_synced_ch: None,
             synced_label_lods: None,
             last_desired_label_lods: None,
+            last_label_atlas_gen: None,
             cached_ch_visible: false,
             cached_visible_labels: HashSet::new(),
             cached_label_names: HashMap::new(),
@@ -355,6 +357,7 @@ impl AnnotationBridge {
         self.last_synced_ch = None;
         self.synced_label_lods = None;
         self.last_desired_label_lods = None;
+        self.last_label_atlas_gen = None;
         self.cached_ch_visible = false;
         self.cached_visible_labels.clear();
         self.cached_label_names.clear();
@@ -536,6 +539,7 @@ impl AnnotationBridge {
             last_synced_ch: None,
             synced_label_lods: None,
             last_desired_label_lods: None,
+            last_label_atlas_gen: None,
             cached_ch_visible: false,
             cached_visible_labels: HashSet::new(),
             cached_label_names: HashMap::new(),
@@ -565,5 +569,15 @@ impl AnnotationBridge {
 
     pub fn tracks_mut(&mut self) -> Option<&mut TracksStore> {
         self.tracks.as_mut()
+    }
+
+    pub fn has_active_seg_stroke(&self) -> bool {
+        self.active_stroke.is_some()
+    }
+}
+
+impl Drop for AnnotationBridge {
+    fn drop(&mut self) {
+        self.cancel_pending_fill_and_wait();
     }
 }

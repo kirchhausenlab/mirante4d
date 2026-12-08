@@ -298,6 +298,7 @@ impl LabelAtlas {
             }
         }
         self.page_table.rebuild(gpu, &[]);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn acquire_slot(&mut self, gpu: &GpuContext) -> Result<(u32, u32), RenderError> {

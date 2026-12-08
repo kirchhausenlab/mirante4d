@@ -1,4 +1,5 @@
 use crate::error::AnnotationError;
+use crate::label_io::ensure_channel_writable;
 use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey, SegmentationStore};
 use std::collections::{HashMap, HashSet};
 
@@ -202,7 +203,8 @@ pub fn apply_brush_stroke(
     params: &BrushParams,
     points_voxel: &[[f64; 3]],
 ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
-    if points_voxel.is_empty() || params.radius_voxels <= 0.0 {
+    ensure_channel_writable(&store.conn, params.channel_id)?;
+    if points_voxel.is_empty() || !params.radius_voxels.is_finite() || params.radius_voxels <= 0.0 {
         return Ok(Vec::new());
     }
     let locked = store.locked_label_ids(params.channel_id)?;

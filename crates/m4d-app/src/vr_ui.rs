@@ -293,8 +293,11 @@ pub fn draw_vr_in_headset_menu(
                     .into_iter()
                     .find(|c| c.id == ch_id)
                     .map(|c| format!("{} copy", c.name))
+                    && let Ok(ch) = session.annotations_mut().copy_seg_channel(ch_id, &name)
                 {
-                    let _ = session.annotations_mut().copy_seg_channel(ch_id, &name);
+                    session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
+                        ch.id,
+                    )));
                     session.mark_all_dirty();
                 }
             }
@@ -326,9 +329,12 @@ pub fn draw_vr_in_headset_menu(
                                     .into_iter()
                                     .find(|c| c.id == ch_id)
                                     .map(|c| format!("{} copy", c.name))
+                                    && let Ok(ch) =
+                                        session.annotations_mut().copy_seg_channel(ch_id, &name)
                                 {
-                                    let _ =
-                                        session.annotations_mut().copy_seg_channel(ch_id, &name);
+                                    session.dispatch(ViewerCommand::SetSelection(
+                                        ChannelSelection::Segmentation(ch.id),
+                                    ));
                                     session.mark_all_dirty();
                                 }
                             }
@@ -346,7 +352,10 @@ pub fn draw_vr_in_headset_menu(
                         && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
                         let _ = tracks.clear_all_tracks(ch_id);
-                        session.annotations_mut().active_track_id = None;
+                        let ann = session.annotations_mut();
+                        ann.active_track_id = None;
+                        ann.hovered_track_id = None;
+                        ann.drag_track_override = None;
                         session.mark_all_dirty();
                     }
                 }

@@ -1,9 +1,19 @@
 use crate::annotations::{AnnotationBridge, SegTool};
 use crate::state::PanelKind;
-use m4d_annotations::{AnnotationError, LabelInfo, SegmentationChannel};
+use m4d_annotations::{AnnotationError, LabelInfo, SegmentationChannel, TrackChannel};
 use std::path::Path;
 
 impl AnnotationBridge {
+    pub(crate) fn is_active_label_valid(&self, ch_id: u32) -> bool {
+        if self.active_label_id == 0 {
+            return false;
+        }
+        self.seg
+            .as_ref()
+            .and_then(|s| s.list_labels(ch_id).ok())
+            .is_some_and(|list| list.iter().any(|l| l.label_id == self.active_label_id))
+    }
+
     pub fn is_active_seg_read_only(&self) -> bool {
         let (Some(seg), Some(ch_id)) = (self.seg.as_ref(), self.active_seg_channel) else {
             return false;
@@ -15,22 +25,57 @@ impl AnnotationBridge {
     }
 
     pub fn select_seg_channel(&mut self, ch_id: u32) {
+        if self
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.params.channel_id != ch_id)
+        {
+            let _ = self.finish_seg_stroke(false);
+        }
         self.active_seg_channel = Some(ch_id);
         if let Some(seg) = self.seg.as_ref()
             && let Ok(labels) = seg.list_labels(ch_id)
             && !labels.iter().any(|l| l.label_id == self.active_label_id)
-            && let Some(first) = labels.first()
         {
-            self.active_label_id = first.label_id;
+            self.active_label_id = labels.first().map_or(0, |l| l.label_id);
         }
         self.palette_dirty = true;
         self.full_sync_needed = true;
+    }
+
+    pub fn select_track_channel(&mut self, ch_id: u32) {
+        self.active_track_channel = Some(ch_id);
+        self.hovered_track_id = None;
+        self.drag_track_override = None;
+        if let Some(tracks) = self.tracks.as_ref()
+            && let Ok(list) = tracks.list_tracks(ch_id)
+        {
+            let keep = self
+                .active_track_id
+                .is_some_and(|tid| list.iter().any(|t| t.id == tid));
+            if !keep {
+                self.active_track_id = list.first().map(|t| t.id);
+            }
+        } else {
+            self.active_track_id = None;
+        }
+    }
+
+    pub fn create_track_channel(&mut self, name: &str) -> Result<TrackChannel, AnnotationError> {
+        let tracks = self
+            .tracks
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        let ch = tracks.create_channel(name)?;
+        self.select_track_channel(ch.id);
+        Ok(ch)
     }
 
     pub fn create_seg_channel(
         &mut self,
         name: &str,
     ) -> Result<SegmentationChannel, AnnotationError> {
+        let _ = self.finish_seg_stroke(false);
         let seg = self
             .seg
             .as_mut()
@@ -77,15 +122,44 @@ impl AnnotationBridge {
     }
 
     pub fn delete_seg_channel(&mut self, ch_id: u32) -> Result<(), AnnotationError> {
+        self.cancel_pending_fill_and_wait();
+        if self
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.params.channel_id == ch_id)
+        {
+            self.active_stroke = None;
+        }
         let seg = self
             .seg
             .as_mut()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.delete_channel(ch_id)?;
-        let remaining = seg.list_channels()?;
-        self.active_seg_channel = remaining.first().map(|c| c.id);
+        if self.active_seg_channel == Some(ch_id) {
+            let remaining = seg.list_channels()?;
+            self.active_seg_channel = remaining.first().map(|c| c.id);
+            self.active_label_id = match self.active_seg_channel {
+                Some(next_ch) => seg.list_labels(next_ch)?.first().map_or(0, |l| l.label_id),
+                None => 0,
+            };
+        }
         self.palette_dirty = true;
         self.full_sync_needed = true;
+        Ok(())
+    }
+
+    pub fn set_label_visibility(
+        &mut self,
+        ch_id: u32,
+        label_id: u16,
+        visible: bool,
+    ) -> Result<(), AnnotationError> {
+        let seg = self
+            .seg
+            .as_mut()
+            .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
+        seg.set_label_visibility(ch_id, label_id, visible)?;
+        self.palette_dirty = true;
         Ok(())
     }
 
@@ -114,27 +188,43 @@ impl AnnotationBridge {
     }
 
     pub fn delete_label(&mut self, label_id: u16) -> Result<(), AnnotationError> {
+        self.cancel_pending_fill_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(());
         };
+        if self
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.params.channel_id == ch)
+        {
+            self.active_stroke = None;
+            self.full_sync_needed = true;
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(());
         };
         let dirty = seg.delete_label(ch, label_id, self.manifest.timepoint_count)?;
         self.dirty_chunks.extend(dirty);
-        if self.active_label_id == label_id
-            && let Some(first) = seg.list_labels(ch)?.first()
-        {
-            self.active_label_id = first.label_id;
+        if self.active_label_id == label_id {
+            self.active_label_id = seg.list_labels(ch)?.first().map_or(0, |l| l.label_id);
         }
         self.palette_dirty = true;
         Ok(())
     }
 
     pub fn clear_label_at_t(&mut self, label_id: u16, t: u32) -> Result<bool, AnnotationError> {
+        self.cancel_pending_fill_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
+        if self
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.params.channel_id == ch && s.params.t == t)
+        {
+            self.active_stroke = None;
+            self.full_sync_needed = true;
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(false);
         };
@@ -145,13 +235,22 @@ impl AnnotationBridge {
     }
 
     pub fn clear_all_labels(&mut self) -> Result<(), AnnotationError> {
+        self.cancel_pending_fill_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(());
         };
+        if self
+            .active_stroke
+            .as_ref()
+            .is_some_and(|s| s.params.channel_id == ch)
+        {
+            self.active_stroke = None;
+        }
         let Some(seg) = self.seg.as_mut() else {
             return Ok(());
         };
         seg.clear_all_labels(ch)?;
+        self.active_label_id = 0;
         self.palette_dirty = true;
         self.full_sync_needed = true;
         Ok(())
@@ -213,7 +312,28 @@ impl AnnotationBridge {
         {
             v
         } else if let Some(seg) = self.seg.as_ref() {
-            seg.peek_cached_voxel(ch, t, full_xyz)
+            if let Some(l0) = seg.peek_cached_voxel_at_lod(ch, t, 0, full_xyz) {
+                l0
+            } else if let Some((lod_2d, lod_3d)) = self.synced_label_lods {
+                let mut lods = [lod_2d, lod_3d];
+                if let (Some(a), Some(b)) = (lods[0], lods[1])
+                    && b < a
+                {
+                    lods.swap(0, 1);
+                }
+                let mut found = 0u16;
+                for lod in lods.into_iter().flatten() {
+                    if lod > 0
+                        && let Some(v) = seg.peek_cached_voxel_at_lod(ch, t, lod, full_xyz)
+                    {
+                        found = v;
+                        break;
+                    }
+                }
+                found
+            } else {
+                0
+            }
         } else {
             0
         };

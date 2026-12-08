@@ -3,8 +3,104 @@ use crate::labels::{
     LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, LabelInfo, MAX_LABEL_ID,
     SegmentationChannel, SegmentationStore,
 };
+use m4d_format::os::sync_parent_dir;
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
+use std::time::Duration;
+use tempfile::NamedTempFile;
+
+pub(crate) fn ensure_channel_writable_tx(
+    tx: &Transaction<'_>,
+    channel_id: u32,
+) -> Result<(), AnnotationError> {
+    let ro: Option<i64> = tx
+        .query_row(
+            "SELECT read_only FROM channels WHERE id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match ro {
+        None => Err(AnnotationError::InvalidInput(format!(
+            "unknown segmentation channel {channel_id}"
+        ))),
+        Some(v) if v != 0 => Err(AnnotationError::InvalidInput(format!(
+            "segmentation channel {channel_id} is read-only"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+pub(crate) fn ensure_channel_writable(
+    conn: &Connection,
+    channel_id: u32,
+) -> Result<(), AnnotationError> {
+    let ro: Option<i64> = conn
+        .query_row(
+            "SELECT read_only FROM channels WHERE id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match ro {
+        None => Err(AnnotationError::InvalidInput(format!(
+            "unknown segmentation channel {channel_id}"
+        ))),
+        Some(v) if v != 0 => Err(AnnotationError::InvalidInput(format!(
+            "segmentation channel {channel_id} is read-only"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+pub(crate) fn locked_label_ids_tx(
+    tx: &Transaction<'_>,
+    channel_id: u32,
+) -> Result<HashSet<u16>, AnnotationError> {
+    let mut stmt =
+        tx.prepare("SELECT label_id FROM labels WHERE channel_id = ?1 AND locked != 0")?;
+    let rows = stmt.query_map(params![channel_id], |r| Ok(r.get::<_, u32>(0)? as u16))?;
+    rows.collect::<Result<HashSet<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn save_sqlite_atomic(
+    conn: &Connection,
+    destination: &Path,
+) -> Result<(), AnnotationError> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
+    let tmp_path = NamedTempFile::new_in(parent)
+        .map_err(|e| AnnotationError::io(parent, e))?
+        .into_temp_path();
+    {
+        let mut dst = Connection::open(&tmp_path)?;
+        {
+            let backup = Backup::new(conn, &mut dst)?;
+            backup.run_to_completion(100, Duration::ZERO, None)?;
+        }
+        dst.close().map_err(|(_, e)| AnnotationError::Sqlite(e))?;
+    }
+    {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| AnnotationError::io(&tmp_path, e))?;
+        file.sync_all()
+            .map_err(|e| AnnotationError::io(&tmp_path, e))?;
+    }
+    tmp_path
+        .persist(destination)
+        .map_err(|e| AnnotationError::io(destination, e.error))?;
+    let _ = sync_parent_dir(destination);
+    Ok(())
+}
 
 pub(crate) fn downsample_foreground_into(
     child: &[u16],

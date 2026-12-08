@@ -12,6 +12,7 @@ pub(crate) struct ActiveSegStroke {
     pub locked: HashSet<u16>,
     pub last_voxel: [f64; 3],
     pub touched_l0: HashMap<LabelChunkKey, Vec<u16>>,
+    pub coarse_preview: HashMap<LabelChunkKey, Vec<u16>>,
     pub pending_gpu: HashMap<LabelChunkKey, Vec<u16>>,
 }
 
@@ -29,6 +30,7 @@ impl ActiveSegStroke {
             locked,
             last_voxel: voxel,
             touched_l0: HashMap::new(),
+            coarse_preview: HashMap::new(),
             pending_gpu: HashMap::new(),
         };
         stroke.stamp_points(seg, &[voxel])?;
@@ -108,6 +110,7 @@ impl ActiveSegStroke {
         }
         let coarse = seg.compute_coarse_preview(&self.touched_l0, &dirty_l0)?;
         for (k, v) in coarse {
+            self.coarse_preview.insert(k, v.clone());
             self.pending_gpu.insert(k, v);
         }
         Ok(true)

@@ -1,10 +1,11 @@
 use crate::error::AnnotationError;
 use crate::label_io::{
-    advance_meta_at_least_tx, alloc_label_id_tx, alloc_monotonic_u32_tx, seed_seg_store_meta,
+    advance_meta_at_least_tx, alloc_label_id_tx, alloc_monotonic_u32_tx, ensure_channel_writable,
+    ensure_channel_writable_tx, save_sqlite_atomic, seed_seg_store_meta,
 };
 use crate::undo::SegUndoHistory;
 use m4d_format::{BRICK_CORE_DIM, LevelInfo};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -214,6 +215,7 @@ impl SegmentationStore {
     }
 
     pub fn rename_channel(&mut self, channel_id: u32, name: &str) -> Result<(), AnnotationError> {
+        ensure_channel_writable(&self.conn, channel_id)?;
         let changed = self.conn.execute(
             "UPDATE channels SET name = ?1 WHERE id = ?2",
             params![name, channel_id],
@@ -226,6 +228,7 @@ impl SegmentationStore {
 
     pub fn delete_channel(&mut self, channel_id: u32) -> Result<(), AnnotationError> {
         let tx = self.conn.unchecked_transaction()?;
+        ensure_channel_writable_tx(&tx, channel_id)?;
         tx.execute(
             "DELETE FROM chunks WHERE channel_id = ?1",
             params![channel_id],
@@ -276,24 +279,26 @@ impl SegmentationStore {
         Ok(())
     }
 
+    pub fn set_label_visibility(
+        &mut self,
+        channel_id: u32,
+        label_id: u16,
+        visible: bool,
+    ) -> Result<(), AnnotationError> {
+        self.conn.execute(
+            "UPDATE labels SET visible = ?1 WHERE channel_id = ?2 AND label_id = ?3",
+            params![i64::from(visible), channel_id, u32::from(label_id)],
+        )?;
+        Ok(())
+    }
+
     pub fn allocate_label(
         &mut self,
         channel_id: u32,
         name: Option<&str>,
     ) -> Result<LabelInfo, AnnotationError> {
         let tx = self.conn.unchecked_transaction()?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM channels WHERE id = ?1",
-                params![channel_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Err(AnnotationError::InvalidInput(format!(
-                "unknown segmentation channel {channel_id}"
-            )));
-        }
+        ensure_channel_writable_tx(&tx, channel_id)?;
         let label_id = alloc_label_id_tx(&tx, channel_id)?;
         let max_order: Option<i32> = tx.query_row(
             "SELECT MAX(sort_order) FROM labels WHERE channel_id = ?1",
@@ -346,19 +351,7 @@ impl SegmentationStore {
             ));
         }
         let tx = self.conn.unchecked_transaction()?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM channels WHERE id = ?1",
-                params![info.channel_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Err(AnnotationError::InvalidInput(format!(
-                "unknown segmentation channel {}",
-                info.channel_id
-            )));
-        }
+        ensure_channel_writable_tx(&tx, info.channel_id)?;
         tx.execute(
             "INSERT INTO labels (channel_id, label_id, name, r, g, b, visible, locked, sort_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -425,6 +418,7 @@ impl SegmentationStore {
         label_id: u16,
         delta: i32,
     ) -> Result<(), AnnotationError> {
+        ensure_channel_writable(&self.conn, channel_id)?;
         let mut labels = self.list_labels(channel_id)?;
         let Some(pos) = labels.iter().position(|l| l.label_id == label_id) else {
             return Ok(());
@@ -458,6 +452,7 @@ impl SegmentationStore {
                 "label_id 0 is background".into(),
             ));
         }
+        ensure_channel_writable(&self.conn, channel_id)?;
         let mut touched = HashMap::new();
         for key in self.list_all_occupied_l0_chunks(channel_id)? {
             let mut vox = self.read_chunk(key)?;
@@ -481,6 +476,7 @@ impl SegmentationStore {
         label_id: u16,
         t: u32,
     ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
+        ensure_channel_writable(&self.conn, channel_id)?;
         let mut touched = HashMap::new();
         for key in self.list_occupied_l0_chunks(channel_id, t)? {
             let mut vox = self.read_chunk(key)?;
@@ -500,16 +496,7 @@ impl SegmentationStore {
 
     pub fn clear_all_labels(&mut self, channel_id: u32) -> Result<(), AnnotationError> {
         let tx = self.conn.unchecked_transaction()?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM channels WHERE id = ?1",
-                params![channel_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Ok(());
-        }
+        ensure_channel_writable_tx(&tx, channel_id)?;
         tx.execute(
             "DELETE FROM chunks WHERE channel_id = ?1",
             params![channel_id],
@@ -527,22 +514,7 @@ impl SegmentationStore {
     }
 
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
-        let tmp = parent.join(format!(".seg-save-{}.sqlite", uuid::Uuid::new_v4()));
-        let escaped = tmp.to_string_lossy().replace('\'', "''");
-        if let Err(err) = self.conn.execute(&format!("VACUUM INTO '{escaped}'"), []) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        fs::rename(&tmp, destination).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            AnnotationError::io(destination, e)
-        })?;
-        Ok(())
+        save_sqlite_atomic(&self.conn, destination)
     }
 }
 

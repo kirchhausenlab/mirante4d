@@ -319,7 +319,15 @@ impl AppUi {
             _ => false,
         };
 
-        if !self.vr.is_active() && self.tab_confirm.is_none() && !ctx.egui_wants_keyboard_input() {
+        let stroke_active = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.annotations().has_active_seg_stroke());
+        if !self.vr.is_active()
+            && self.tab_confirm.is_none()
+            && !stroke_active
+            && !ctx.egui_wants_keyboard_input()
+        {
             let (new_tab_key, close_tab_key) = ctx.input(|i| {
                 let cmd = i.modifiers.command || i.modifiers.ctrl;
                 (

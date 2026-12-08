@@ -1,10 +1,12 @@
 use crate::error::AnnotationError;
 use crate::tracks::{TrackChannel, TracksStore};
 use crate::tracks_io::{BulkChannelSpec, BulkTrackSpec, TrackColorInit};
+use m4d_format::os::sync_parent_dir;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs;
 use std::io::BufWriter;
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 struct ParsedCsvTrack {
     name: String,
@@ -147,7 +149,6 @@ pub fn export_tracks_csv(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
-    let tmp = parent.join(format!(".tracks-export-{}.csv", uuid::Uuid::new_v4()));
 
     let tracks = store.list_tracks(channel_id)?;
     let track_meta: HashMap<u32, (String, Option<u32>)> = tracks
@@ -156,12 +157,12 @@ pub fn export_tracks_csv(
         .collect();
     let points = store.points_for_channel(channel_id)?;
 
-    let res = (|| -> Result<usize, AnnotationError> {
-        let file = File::create(&tmp).map_err(|e| AnnotationError::io(&tmp, e))?;
-        let mut wtr = csv::Writer::from_writer(BufWriter::new(file));
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| AnnotationError::io(parent, e))?;
+    {
+        let mut wtr = csv::Writer::from_writer(BufWriter::new(tmp.as_file_mut()));
         wtr.write_record(["track_id", "t", "x", "y", "z", "parent_id", "name"])?;
         for p in &points {
-            let (name, parent) = track_meta
+            let (name, parent_str) = track_meta
                 .get(&p.track_id)
                 .map(|(n, pid)| (n.as_str(), pid.map(|v| v.to_string()).unwrap_or_default()))
                 .unwrap_or(("", String::new()));
@@ -171,26 +172,20 @@ pub fn export_tracks_csv(
                 format!("{:.6}", p.x),
                 format!("{:.6}", p.y),
                 format!("{:.6}", p.z),
-                parent,
+                parent_str,
                 name.to_string(),
             ])?;
         }
-        wtr.flush().map_err(|e| AnnotationError::io(&tmp, e))?;
-        Ok(points.len())
-    })();
-
-    let count = match res {
-        Ok(n) => n,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    };
-    fs::rename(&tmp, destination).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        AnnotationError::io(destination, e)
-    })?;
-    Ok(count)
+        wtr.flush()
+            .map_err(|e| AnnotationError::io(destination, e))?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| AnnotationError::io(tmp.path(), e))?;
+    tmp.persist(destination)
+        .map_err(|e| AnnotationError::io(destination, e.error))?;
+    let _ = sync_parent_dir(destination);
+    Ok(points.len())
 }
 
 fn find_col(headers: &[String], candidates: &[&str]) -> Option<usize> {

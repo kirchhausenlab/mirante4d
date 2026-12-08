@@ -23,8 +23,7 @@ impl AnnotationBridge {
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let loaded = tracks.import_sqlite(path)?;
         if let Some(first) = loaded.first() {
-            self.active_track_channel = Some(first.id);
-            self.active_track_id = tracks.list_tracks(first.id)?.first().map(|t| t.id);
+            self.select_track_channel(first.id);
         }
         Ok(loaded)
     }
@@ -35,8 +34,7 @@ impl AnnotationBridge {
             .as_mut()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let (ch, count) = import_tracks_csv(tracks, path, name)?;
-        self.active_track_channel = Some(ch.id);
-        self.active_track_id = tracks.list_tracks(ch.id)?.first().map(|t| t.id);
+        self.select_track_channel(ch.id);
         Ok(count)
     }
 
@@ -67,12 +65,16 @@ impl AnnotationBridge {
             .as_mut()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         tracks.delete_channel(ch_id)?;
-        let rem = tracks.list_channels()?;
-        self.active_track_channel = rem.first().map(|c| c.id);
-        self.active_track_id = self
-            .active_track_channel
-            .and_then(|c| tracks.list_tracks(c).ok())
-            .and_then(|v| v.first().map(|t| t.id));
+        if self.active_track_channel == Some(ch_id) {
+            let rem = tracks.list_channels()?;
+            self.active_track_channel = rem.first().map(|c| c.id);
+            self.active_track_id = self
+                .active_track_channel
+                .and_then(|c| tracks.list_tracks(c).ok())
+                .and_then(|v| v.first().map(|t| t.id));
+        }
+        self.hovered_track_id = None;
+        self.drag_track_override = None;
         Ok(())
     }
 
@@ -93,11 +95,15 @@ impl AnnotationBridge {
         desired_3d_lod: Option<u32>,
     ) -> bool {
         let (Some(seg), Some(ch_id)) = (self.seg.as_mut(), self.active_seg_channel) else {
+            let atlas = renderer.label_atlas_mut();
+            let changed = atlas.is_enabled()
+                || atlas.label_lod_2d().is_some()
+                || atlas.label_lod_3d().is_some();
             self.cached_ch_visible = false;
             self.synced_label_lods = None;
-            renderer.label_atlas_mut().set_display(false, 0, 0.0);
-            renderer.label_atlas_mut().set_display_lods(None, None);
-            return false;
+            atlas.set_display(false, 0, 0.0);
+            atlas.set_display_lods(None, None);
+            return changed;
         };
 
         let ch_info = seg
@@ -105,12 +111,23 @@ impl AnnotationBridge {
             .ok()
             .and_then(|list| list.into_iter().find(|c| c.id == ch_id));
         let (visible, opacity) = ch_info.map_or((false, 0.55), |c| (c.visible, c.opacity));
+        let clamped_opacity = opacity.clamp(0.0, 1.0);
+        let mut updated = {
+            let atlas = renderer.label_atlas();
+            atlas.is_enabled() != visible
+                || atlas.active_channel() != ch_id
+                || (atlas.active_opacity() - clamped_opacity).abs() > 1e-6
+        };
         self.cached_ch_visible = visible;
         renderer
             .label_atlas_mut()
-            .set_display(visible, ch_id, opacity);
+            .set_display(visible, ch_id, clamped_opacity);
 
-        let mut updated = false;
+        let atlas_gen = renderer.label_atlas().generation();
+        if self.last_label_atlas_gen != Some(atlas_gen) {
+            self.full_sync_needed = true;
+        }
+
         if self.palette_dirty {
             if let Ok(labels) = seg.list_labels(ch_id) {
                 self.cached_visible_labels.clear();
@@ -163,7 +180,7 @@ impl AnnotationBridge {
                 }
             }
             if let Some(stroke) = self.active_stroke.as_ref() {
-                for key in stroke.pending_gpu.keys() {
+                for key in stroke.touched_l0.keys().chain(stroke.coarse_preview.keys()) {
                     if key.t == t
                         && key.channel == ch_id
                         && let Some(slot) = counts.get_mut(key.lod as usize)
@@ -188,6 +205,11 @@ impl AnnotationBridge {
         }
 
         let (lod_2d, lod_3d) = self.synced_label_lods.unwrap_or(desired_pair);
+        if renderer.label_atlas().label_lod_2d() != lod_2d
+            || renderer.label_atlas().label_lod_3d() != lod_3d
+        {
+            updated = true;
+        }
         renderer.label_atlas_mut().set_display_lods(lod_2d, lod_3d);
 
         let mut active_lods = Vec::with_capacity(2);
@@ -214,6 +236,28 @@ impl AnnotationBridge {
                         }
                     }
                 }
+            }
+            if let Some(stroke) = self.active_stroke.as_mut() {
+                if active_lods.contains(&0) {
+                    for (key, vox) in &stroke.touched_l0 {
+                        if key.t == t && key.channel == ch_id {
+                            let _ = renderer.label_atlas_mut().upload_chunk(
+                                gpu,
+                                to_brick_key(*key),
+                                vox,
+                            );
+                        }
+                    }
+                }
+                for (key, vox) in &stroke.coarse_preview {
+                    if key.t == t && key.channel == ch_id && active_lods.contains(&key.lod) {
+                        let _ =
+                            renderer
+                                .label_atlas_mut()
+                                .upload_chunk(gpu, to_brick_key(*key), vox);
+                    }
+                }
+                stroke.pending_gpu.clear();
             }
             renderer.label_atlas_mut().rebuild_page_table(gpu, t, ch_id);
             self.dirty_chunks.clear();
@@ -261,6 +305,7 @@ impl AnnotationBridge {
             }
         }
 
+        self.last_label_atlas_gen = Some(renderer.label_atlas().generation());
         updated
     }
 

@@ -1,4 +1,5 @@
 use crate::error::AnnotationError;
+use crate::label_io::ensure_channel_writable;
 use crate::labels::{LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, SegmentationStore};
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +27,8 @@ pub fn apply_morphology(
     store: &mut SegmentationStore,
     params: &MorphologyParams,
 ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
-    if params.target_label == 0 || params.radius <= 0.0 {
+    ensure_channel_writable(&store.conn, params.channel_id)?;
+    if params.target_label == 0 || !params.radius.is_finite() || params.radius <= 0.0 {
         return Ok(Vec::new());
     }
     let locked = store.locked_label_ids(params.channel_id)?;
@@ -58,9 +60,9 @@ pub fn apply_morphology(
             params.overwrite_others,
             &locked,
         ),
-        MorphOp::Erode => run_erode(&base_chunks, dims, params.target_label, &offsets),
+        MorphOp::Erode => run_erode(&base_chunks, None, dims, params.target_label, &offsets),
         MorphOp::Open => {
-            let eroded = run_erode(&base_chunks, dims, params.target_label, &offsets);
+            let eroded = run_erode(&base_chunks, None, dims, params.target_label, &offsets);
             run_dilate(
                 &eroded,
                 dims,
@@ -79,7 +81,13 @@ pub fn apply_morphology(
                 params.overwrite_others,
                 &locked,
             );
-            run_erode(&dilated, dims, params.target_label, &offsets)
+            run_erode(
+                &dilated,
+                Some(&base_chunks),
+                dims,
+                params.target_label,
+                &offsets,
+            )
         }
     };
 
@@ -332,6 +340,7 @@ fn run_dilate(
 
 fn run_erode(
     src: &HashMap<[u32; 3], Vec<u16>>,
+    restore_on_erode: Option<&HashMap<[u32; 3], Vec<u16>>>,
     dims: [u32; 3],
     target_label: u16,
     offsets: &[[i32; 3]],
@@ -341,6 +350,7 @@ fn run_erode(
 
     for (&[bx, by, bz], chunk) in src {
         let hood = ChunkNeighborhood27::new(src, [bx, by, bz]);
+        let orig_chunk = restore_on_erode.and_then(|base| base.get(&[bx, by, bz]));
         let mut dst = chunk.clone();
         let x0 = bx * LABEL_CHUNK_DIM;
         let y0 = by * LABEL_CHUNK_DIM;
@@ -378,7 +388,11 @@ fn run_erode(
                         }
                     }
                     if !keep {
-                        dst[idx] = 0;
+                        let restored = orig_chunk.map_or(0, |orig| {
+                            let v = orig[idx];
+                            if v != target_label { v } else { 0 }
+                        });
+                        dst[idx] = restored;
                     }
                 }
             }

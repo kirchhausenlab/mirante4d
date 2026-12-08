@@ -19,7 +19,7 @@ pub use brush::{BrushParams, BrushShape, apply_brush_stroke, stamp_brush_into_ch
 pub use error::AnnotationError;
 pub use export_tiff::{TiffExportLayout, export_labels_tiff_16bit, export_labels_tiff_range};
 pub use fill::{
-    ConnectedFillParams, ConnectedRegion, FillCriterion, FillResult, FillScope,
+    ConnectedFillParams, ConnectedRegion, FillCriterion, FillLabelBarrier, FillResult, FillScope,
     find_connected_region,
 };
 pub use fill_erase::{apply_connected_region, connected_fill, erase_connected_component};

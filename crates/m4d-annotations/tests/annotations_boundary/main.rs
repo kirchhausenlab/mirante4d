@@ -1,3 +1,4 @@
+mod authoring_hardening;
 mod segmentation;
 mod session;
 mod store_integrity;

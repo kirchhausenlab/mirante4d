@@ -1,11 +1,63 @@
 use crate::error::AnnotationError;
 use crate::fill_seed::{BrickLru, IsoSeedQuery, find_iso_seed_forward_dda};
-use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey};
+use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey, SegmentationStore};
 use m4d_format::{BrickData, BrickKey, PackageReader};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CHUNK_WORDS: usize = (64 * 64 * 64) / 64;
+
+#[derive(Debug, Clone)]
+pub struct FillLabelBarrier {
+    chunks: HashMap<(u32, u32, u32), Vec<u16>>,
+    locked: HashSet<u16>,
+    only_unlabeled: bool,
+    target_label: u16,
+}
+
+impl FillLabelBarrier {
+    pub fn from_store(
+        store: &mut SegmentationStore,
+        params: &ConnectedFillParams,
+    ) -> Result<Self, AnnotationError> {
+        let locked = store.locked_label_ids(params.seg_channel_id)?;
+        let need_chunks = !locked.is_empty() || (params.only_unlabeled && params.label_id != 0);
+        let mut chunks = HashMap::new();
+        if need_chunks {
+            for key in store.list_occupied_l0_chunks(params.seg_channel_id, params.t)? {
+                let vox = store.read_chunk(key)?;
+                chunks.insert((key.bx, key.by, key.bz), vox);
+            }
+        }
+        Ok(Self {
+            chunks,
+            locked,
+            only_unlabeled: params.only_unlabeled,
+            target_label: params.label_id,
+        })
+    }
+
+    pub fn is_target_locked(&self) -> bool {
+        self.target_label != 0 && self.locked.contains(&self.target_label)
+    }
+
+    #[inline]
+    fn chunk_slice(&self, coord: (u32, u32, u32)) -> Option<&[u16]> {
+        self.chunks.get(&coord).map(Vec::as_slice)
+    }
+
+    #[inline]
+    fn is_voxel_blocked(&self, label_chunk: Option<&[u16]>, local_idx: usize) -> bool {
+        let Some(chunk) = label_chunk else {
+            return false;
+        };
+        let cur = chunk[local_idx];
+        if cur == 0 {
+            return false;
+        }
+        self.locked.contains(&cur) || (self.only_unlabeled && self.target_label != 0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FillCriterion {
@@ -111,9 +163,18 @@ fn within_radius(base: [u32; 3], local: [u32; 3], seed: [i64; 3], max_r2: Option
 pub fn find_connected_region(
     reader: &PackageReader,
     params: &ConnectedFillParams,
+    barrier: Option<&FillLabelBarrier>,
     cancel: Option<&AtomicBool>,
     progress: Option<&AtomicUsize>,
 ) -> Result<ConnectedRegion, AnnotationError> {
+    if barrier.is_some_and(FillLabelBarrier::is_target_locked) {
+        return Ok(ConnectedRegion {
+            reached_chunks: HashMap::new(),
+            voxel_count: 0,
+            canceled: false,
+            seed_rejected: false,
+        });
+    }
     let [nx, ny, nz] = reader.manifest().dimensions_xyz;
     let [mut sx, mut sy, mut sz] = params.seed_voxel;
     if sx >= nx || sy >= ny || sz >= nz {
@@ -235,6 +296,7 @@ pub fn find_connected_region(
     let mut local_queue: VecDeque<u32> = VecDeque::with_capacity(4096);
     let mut out_neighbors: Vec<((u32, u32, u32), u32)> = Vec::new();
     let mut voxel_count = 0usize;
+    let mut next_progress_check = 4096usize;
 
     pending_seeds.insert(seed_chunk, vec![seed_local]);
     chunk_queue.push_back(seed_chunk);
@@ -287,6 +349,7 @@ pub fn find_connected_region(
         let lim_z = (nz - z_base).min(LABEL_CHUNK_DIM);
 
         let base = [x_base, y_base, z_base];
+        let barrier_chunk = barrier.and_then(|b| b.chunk_slice(chunk_coord));
         local_queue.clear();
         out_neighbors.clear();
 
@@ -313,6 +376,9 @@ pub fn find_connected_region(
                     } else if let Some(b) = owned.as_deref()
                         && (b[w] & m) != 0
                     {
+                        return;
+                    }
+                    if barrier.is_some_and(|b| b.is_voxel_blocked(barrier_chunk, idx as usize)) {
                         return;
                     }
                     if !within_radius(base, [lx, ly, lz], seed_i64, max_r2) {
@@ -345,7 +411,8 @@ pub fn find_connected_region(
                 };
 
                 while let Some(cur) = local_queue.pop_front() {
-                    if (voxel_count & 65535) == 0 {
+                    if voxel_count >= next_progress_check {
+                        next_progress_check = voxel_count.saturating_add(4096);
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return Ok(ConnectedRegion {
                                 reached_chunks: HashMap::new(),
@@ -370,6 +437,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx - 1, ly, lz], seed_i64, max_r2)
                                 && test_brick_value(brick, lx - 1, ly, lz, lo, hi)
                             {
@@ -387,6 +457,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx + 1, ly, lz], seed_i64, max_r2)
                                 && test_brick_value(brick, lx + 1, ly, lz, lo, hi)
                             {
@@ -406,6 +479,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx, ly - 1, lz], seed_i64, max_r2)
                                 && test_brick_value(brick, lx, ly - 1, lz, lo, hi)
                             {
@@ -423,6 +499,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx, ly + 1, lz], seed_i64, max_r2)
                                 && test_brick_value(brick, lx, ly + 1, lz, lo, hi)
                             {
@@ -442,6 +521,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx, ly, lz - 1], seed_i64, max_r2)
                                 && test_brick_value(brick, lx, ly, lz - 1, lo, hi)
                             {
@@ -459,6 +541,9 @@ pub fn find_connected_region(
                             let m = 1u64 << (nidx & 63);
                             if (bits[w] & m) == 0
                                 && voxel_count < limit
+                                && !barrier.is_some_and(|b| {
+                                    b.is_voxel_blocked(barrier_chunk, nidx as usize)
+                                })
                                 && within_radius(base, [lx, ly, lz + 1], seed_i64, max_r2)
                                 && test_brick_value(brick, lx, ly, lz + 1, lo, hi)
                             {

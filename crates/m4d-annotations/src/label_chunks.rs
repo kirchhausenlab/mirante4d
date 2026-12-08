@@ -1,7 +1,7 @@
 use crate::error::AnnotationError;
 use crate::label_io::{
-    decode_label_chunk, downsample_foreground_into, encode_label_chunk, read_raw_blob_tx,
-    write_raw_blob_tx,
+    decode_label_chunk, downsample_foreground_into, encode_label_chunk, ensure_channel_writable_tx,
+    locked_label_ids_tx, read_raw_blob_tx, write_raw_blob_tx,
 };
 use crate::labels::{
     CachedLabelChunk, LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, SegmentationStore,
@@ -62,25 +62,38 @@ impl SegmentationStore {
     }
 
     pub fn peek_cached_voxel(&self, channel_id: u32, t: u32, voxel: [u32; 3]) -> u16 {
+        self.peek_cached_voxel_at_lod(channel_id, t, 0, voxel)
+            .unwrap_or(0)
+    }
+
+    pub fn peek_cached_voxel_at_lod(
+        &self,
+        channel_id: u32,
+        t: u32,
+        lod: u32,
+        full_voxel: [u32; 3],
+    ) -> Option<u16> {
         let [nx, ny, nz] = self.dimensions_xyz;
-        if voxel[0] >= nx || voxel[1] >= ny || voxel[2] >= nz {
-            return 0;
+        if full_voxel[0] >= nx || full_voxel[1] >= ny || full_voxel[2] >= nz {
+            return None;
         }
+        let level = self.levels.get(lod as usize)?;
+        let lx_full = full_voxel[0] / level.scale_xyz[0].max(1);
+        let ly_full = full_voxel[1] / level.scale_xyz[1].max(1);
+        let lz_full = full_voxel[2] / level.scale_xyz[2].max(1);
         let key = LabelChunkKey {
             channel: channel_id,
             t,
-            lod: 0,
-            bx: voxel[0] / LABEL_CHUNK_DIM,
-            by: voxel[1] / LABEL_CHUNK_DIM,
-            bz: voxel[2] / LABEL_CHUNK_DIM,
+            lod,
+            bx: lx_full / LABEL_CHUNK_DIM,
+            by: ly_full / LABEL_CHUNK_DIM,
+            bz: lz_full / LABEL_CHUNK_DIM,
         };
-        let Some(entry) = self.cache.get(&key) else {
-            return 0;
-        };
-        let lx = (voxel[0] % LABEL_CHUNK_DIM) as usize;
-        let ly = (voxel[1] % LABEL_CHUNK_DIM) as usize;
-        let lz = (voxel[2] % LABEL_CHUNK_DIM) as usize;
-        entry.voxels[(lz * 64 + ly) * 64 + lx]
+        let entry = self.cache.get(&key)?;
+        let lx = (lx_full % LABEL_CHUNK_DIM) as usize;
+        let ly = (ly_full % LABEL_CHUNK_DIM) as usize;
+        let lz = (lz_full % LABEL_CHUNK_DIM) as usize;
+        Some(entry.voxels[(lz * 64 + ly) * 64 + lx])
     }
 
     pub fn list_occupied_chunks(
@@ -202,19 +215,7 @@ impl SegmentationStore {
             let mut checked_channels = HashSet::new();
             for key in modified_chunks.keys() {
                 if checked_channels.insert(key.channel) {
-                    let exists: Option<i64> = tx
-                        .query_row(
-                            "SELECT 1 FROM channels WHERE id = ?1",
-                            params![key.channel],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if exists.is_none() {
-                        return Err(AnnotationError::InvalidInput(format!(
-                            "unknown segmentation channel {}",
-                            key.channel
-                        )));
-                    }
+                    ensure_channel_writable_tx(&tx, key.channel)?;
                 }
             }
             for (key, voxels) in modified_chunks {
@@ -268,6 +269,7 @@ impl SegmentationStore {
 
         let (all_dirty, staged, deleted_rows) = {
             let tx = self.conn.unchecked_transaction()?;
+            ensure_channel_writable_tx(&tx, channel_id)?;
             for (key, voxels) in modified_chunks {
                 let before = read_raw_blob_tx(&tx, key)?;
                 let is_empty = voxels.iter().all(|&v| v == 0);
@@ -367,6 +369,30 @@ impl SegmentationStore {
         let mut touched_channels = HashSet::new();
 
         let tx = self.conn.unchecked_transaction()?;
+        let mut locked_by_channel: HashMap<u32, HashSet<u16>> = HashMap::new();
+        for (key, _, voxels) in &decoded {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                locked_by_channel.entry(key.channel)
+            {
+                ensure_channel_writable_tx(&tx, key.channel)?;
+                let locked = locked_label_ids_tx(&tx, key.channel)?;
+                e.insert(locked);
+            }
+            let locked = &locked_by_channel[&key.channel];
+            if !locked.is_empty() {
+                let current_voxels = match read_raw_blob_tx(&tx, *key)? {
+                    Some(b) => decode_label_chunk(&b)?,
+                    None => vec![0u16; LABEL_CHUNK_VOXELS],
+                };
+                for (&cur, &next) in current_voxels.iter().zip(voxels.iter()) {
+                    if cur != next && (locked.contains(&cur) || locked.contains(&next)) {
+                        return Err(AnnotationError::InvalidInput(
+                            "cannot undo or redo edits affecting a locked label".into(),
+                        ));
+                    }
+                }
+            }
+        }
         for (key, blob, voxels) in decoded {
             write_raw_blob_tx(&tx, key, blob.as_deref())?;
             l0_keys.push(key);
@@ -396,7 +422,13 @@ impl SegmentationStore {
         if self.levels.len() <= 1 || l0_dirty.is_empty() {
             return Ok(preview);
         }
-        let mut prev_dirty: Vec<LabelChunkKey> = l0_dirty.to_vec();
+        let mut prev_dirty: Vec<LabelChunkKey> = if self.levels.len() > 2 {
+            let mut all_l0: HashSet<LabelChunkKey> = l0_overrides.keys().copied().collect();
+            all_l0.extend(l0_dirty.iter().copied());
+            all_l0.into_iter().collect()
+        } else {
+            l0_dirty.to_vec()
+        };
         for lod in 1..self.levels.len() {
             let prev_lvl = &self.levels[lod - 1];
             let cur_lvl = &self.levels[lod];
