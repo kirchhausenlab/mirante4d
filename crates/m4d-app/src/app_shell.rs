@@ -204,7 +204,7 @@ impl AppUi {
                     }
                 }
             }
-            self.needs_repaint =
+            self.needs_repaint |=
                 import_active || still_running || drop_handled || act_ran || self.session.is_some();
             return;
         }
@@ -402,7 +402,7 @@ impl AppUi {
                 }
             }
         }
-        self.needs_repaint = drop_handled || act_ran || self.session.is_some();
+        self.needs_repaint |= drop_handled || act_ran || self.session.is_some();
     }
 }
 

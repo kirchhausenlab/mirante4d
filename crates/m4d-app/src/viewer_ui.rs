@@ -130,6 +130,18 @@ pub fn show_viewports(
             session.mark_all_dirty();
         }
     }
+    if !primary_down {
+        if session.state().is_interacting {
+            session.dispatch(ViewerCommand::SetInteracting(false));
+        }
+        if let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
+        {
+            if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                let _ = tracks.set_point(tid, drag_t, [final_pos.x, final_pos.y, final_pos.z]);
+            }
+            session.mark_all_dirty();
+        }
+    }
 
     if !any_hovered && session.annotations().active_seg_stroke_panel().is_none() {
         session.set_hover(None);

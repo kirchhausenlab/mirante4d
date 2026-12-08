@@ -253,7 +253,7 @@ pub fn show_readouts_bar(
             )
             .clicked()
             {
-                session.playback_mut().toggle(cur_t, now);
+                session.toggle_playback(now);
             }
             if icon_button(ui, Icon::SkipForward, 24.0, false, !playing, "Next frame").clicked() {
                 session.dispatch(ViewerCommand::StepTimepoint(1));
@@ -317,7 +317,7 @@ pub fn show_readouts_bar(
             let vz = h.voxel_pos.z.floor() as i64;
             let lbl_tag = if vx >= 0 && vy >= 0 && vz >= 0 {
                 let lid = session.annotations().sample_visible_label_cached(
-                    session.state().timepoint,
+                    session.displayed_timepoint(),
                     [vx as u32, vy as u32, vz as u32],
                 );
                 if lid != 0 {

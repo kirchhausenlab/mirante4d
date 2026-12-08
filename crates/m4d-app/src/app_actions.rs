@@ -26,6 +26,13 @@ impl AppUi {
         tracks_action: Option<TracksUiAction>,
         settings_action: Option<SettingsAction>,
     ) {
+        if top_action.is_some()
+            || seg_action.is_some()
+            || tracks_action.is_some()
+            || settings_action.is_some()
+        {
+            self.needs_repaint = true;
+        }
         let ds = self
             .session
             .as_ref()
@@ -250,7 +257,10 @@ impl AppUi {
                     DialogResult::ExportSegTiffDir,
                 );
             }
-            ModalOutput::SelectDynamicTab => self.sidebar_tab = SidebarTab::Dynamic,
+            ModalOutput::SelectDynamicTab => {
+                self.sidebar_tab = SidebarTab::Dynamic;
+                self.needs_repaint = true;
+            }
         }
     }
 
@@ -330,7 +340,14 @@ impl AppUi {
             }
             session.annotations_mut().seg_tool = SegTool::Hand;
             session.annotations_mut().track_tool = TrackTool::Hand;
-            session.annotations_mut().drag_track_override = None;
+            if session
+                .annotations_mut()
+                .drag_track_override
+                .take()
+                .is_some()
+            {
+                session.mark_all_dirty();
+            }
             if session.state().focus_roi.editing {
                 session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
             }
@@ -382,8 +399,7 @@ impl AppUi {
                     }
                 }
             } else if space {
-                let cur = session.state().timepoint;
-                session.playback_mut().toggle(cur, now);
+                session.toggle_playback(now);
             } else if left {
                 session.dispatch(ViewerCommand::StepTimepoint(-1));
             } else if right {
@@ -449,6 +465,7 @@ impl AppUi {
 
     pub(crate) fn poll_dialogs(&mut self, gpu: &GpuContext) {
         while let Ok(res) = self.dialog_ch.rx.try_recv() {
+            self.needs_repaint = true;
             match res {
                 DialogResult::OpenPackage(Some(path)) => {
                     if self.session.is_none() {

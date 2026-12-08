@@ -130,7 +130,7 @@ pub fn draw_panel_overlays(
 
     let tracks_2d = session.annotations().build_2d_track_overlay(
         &plane,
-        state.timepoint,
+        session.displayed_timepoint(),
         session.pulse_phase_secs(now),
     );
     for tr in tracks_2d {

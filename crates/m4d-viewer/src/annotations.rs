@@ -94,7 +94,7 @@ pub struct AnnotationBridge {
     pub active_track_channel: Option<u32>,
     pub active_track_id: Option<u32>,
     pub hovered_track_id: Option<u32>,
-    pub drag_track_override: Option<(u32, DVec3)>,
+    pub drag_track_override: Option<(u32, u32, DVec3)>,
     pub seg_tool: SegTool,
     pub track_tool: TrackTool,
     pub brush_3d: bool,

@@ -32,7 +32,7 @@ pub fn build_track_geometry_3d(
     current_t: u32,
     selected_track_id: Option<u32>,
     pulse_phase_secs: f32,
-    drag_override: Option<(u32, DVec3)>,
+    drag_override: Option<(u32, u32, DVec3)>,
 ) -> (Vec<OverlayLine>, Vec<TrackSphereInstance>) {
     let Ok(channels) = tracks.list_channels() else {
         return (Vec::new(), Vec::new());
@@ -69,8 +69,8 @@ pub fn build_track_geometry_3d(
             if !tr.visible {
                 continue;
             }
-            let pos = if p.t == current_t
-                && let Some((dtid, dpos)) = drag_override
+            let pos = if let Some((dtid, drag_t, dpos)) = drag_override
+                && p.t == drag_t
                 && dtid == p.track_id
             {
                 dpos
@@ -129,7 +129,7 @@ pub fn build_track_overlay_2d(
     current_t: u32,
     selected_track_id: Option<u32>,
     pulse_phase_secs: f32,
-    drag_override: Option<(u32, DVec3)>,
+    drag_override: Option<(u32, u32, DVec3)>,
 ) -> Vec<TrackOverlay2D> {
     let Ok(channels) = tracks.list_channels() else {
         return Vec::new();
@@ -163,8 +163,8 @@ pub fn build_track_overlay_2d(
             if !track_map.get(&p.track_id).is_some_and(|tr| tr.visible) {
                 continue;
             }
-            let pos = if p.t == current_t
-                && let Some((dtid, dpos)) = drag_override
+            let pos = if let Some((dtid, drag_t, dpos)) = drag_override
+                && p.t == drag_t
                 && dtid == p.track_id
             {
                 dpos

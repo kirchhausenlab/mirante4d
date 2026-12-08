@@ -130,7 +130,7 @@ impl VrAuthoringState {
                 }
                 self.active_track_drag = None;
             } else {
-                session.annotations_mut().drag_track_override = Some((tid, tip_ds));
+                session.annotations_mut().drag_track_override = Some((tid, drag_t, tip_ds));
             }
         }
 
@@ -292,7 +292,7 @@ impl VrAuthoringState {
                 };
                 let ann = session.annotations_mut();
                 ann.active_track_id = Some(tid);
-                ann.drag_track_override = Some((tid, tip_ds));
+                ann.drag_track_override = Some((tid, t, tip_ds));
                 self.active_track_drag = Some((tid, t));
                 session.mark_all_dirty();
                 true

@@ -212,7 +212,11 @@ impl PlaybackController {
         horizon_ready: bool,
         next_ready: bool,
     ) -> Option<u32> {
-        if self.phase == PlaybackPhase::Stopped || timepoint_count <= 1 {
+        if self.phase == PlaybackPhase::Stopped {
+            return None;
+        }
+        if timepoint_count <= 1 {
+            self.pause();
             return None;
         }
         let interval = self.interval();

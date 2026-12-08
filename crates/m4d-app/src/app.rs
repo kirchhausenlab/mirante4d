@@ -128,8 +128,19 @@ impl AppUi {
         })
     }
 
-    pub fn new_native(gpu: &GpuContext) -> Result<Self, String> {
-        Self::new(gpu, AppConfig::load(), Arc::new(NativeDialogProvider))
+    pub fn new_native(
+        gpu: &GpuContext,
+        dialog_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        Self::new(
+            gpu,
+            AppConfig::load(),
+            Arc::new(NativeDialogProvider::new(dialog_wakeup)),
+        )
+    }
+
+    pub fn needs_repaint(&self) -> bool {
+        self.needs_repaint
     }
 
     pub fn session(&self) -> Option<&ViewerSession> {
@@ -227,10 +238,12 @@ impl AppUi {
             .as_ref()
             .map(|s| s.state().active_panel.index())
             .unwrap_or(PanelKind::Volume3D.index());
-        self.panels[idx]
-            .target
-            .export_png(gpu, dest)
-            .map_err(|e| e.to_string())
+        let target = if idx == PanelKind::Volume3D.index() && self.vol3d_showing_interactive {
+            &self.vol3d_interactive.target
+        } else {
+            &self.panels[idx].target
+        };
+        target.export_png(gpu, dest).map_err(|e| e.to_string())
     }
 
     pub fn next_repaint_wait(&self, now: Instant) -> Option<Duration> {
@@ -241,6 +254,10 @@ impl AppUi {
             .session
             .as_ref()
             .and_then(|s| s.playback().next_frame_wait(now));
+        let motion_wait = self
+            .session
+            .as_ref()
+            .and_then(|s| s.motion_settle_wait(now));
         let telemetry_wait = if self.telemetry_visible {
             if self.telemetry.snapshot().system_ram_total_bytes == 0 {
                 Some(Duration::from_millis(50))
@@ -250,10 +267,10 @@ impl AppUi {
         } else {
             None
         };
-        match (playback_wait, telemetry_wait) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [playback_wait, motion_wait, telemetry_wait]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(crate) fn resource_view_data(&self, gpu: &GpuContext) -> ResourceViewData {
@@ -302,6 +319,7 @@ impl AppUi {
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64().min(0.1))
             .unwrap_or(0.016);
         self.last_frame_instant = Some(now);
+        self.needs_repaint = false;
 
         let ctx = ui.ctx().clone();
         if !self.fonts_installed {
@@ -416,7 +434,6 @@ impl AppUi {
             let pal = UiPalette::for_mode(self.config.theme);
             let status = self.vr.status();
             let prefs = self.vr.preferences();
-            self.needs_repaint = false;
             match draw_vr_desktop_screen(ui, &status, prefs, &pal) {
                 VrDesktopAction::None => {}
                 VrDesktopAction::ReturnToDesktop => {
@@ -579,6 +596,10 @@ impl AppUi {
 
         self.apply_ui_actions(gpu, top_action, seg_action, tracks_action, settings_action);
 
+        if self.vr.is_active() {
+            return;
+        }
+
         let modal_output = if let Some(session) = self.session.as_mut() {
             show_modals(&ctx, &mut self.modals, session)
         } else {
@@ -660,7 +681,7 @@ impl AppUi {
                 ctx.request_repaint_after(rem);
             }
             let layout_changed = Some(session.state().layout) != layout_before;
-            self.needs_repaint = report.needs_repaint
+            self.needs_repaint |= report.needs_repaint
                 || any_resized
                 || switched_res
                 || continuous_keys

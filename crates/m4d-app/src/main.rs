@@ -14,6 +14,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     VrWake,
+    DialogWake,
 }
 
 struct WindowState {
@@ -79,7 +80,13 @@ impl WindowState {
         );
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
-        let mut app_ui = AppUi::new_native(&gpu)?;
+        let dialog_proxy = proxy.clone();
+        let mut app_ui = AppUi::new_native(
+            &gpu,
+            Some(Arc::new(move || {
+                let _ = dialog_proxy.send_event(UserEvent::DialogWake);
+            })),
+        )?;
         app_ui.set_vr_wakeup(Arc::new(move || {
             let _ = proxy.send_event(UserEvent::VrWake);
         }));
@@ -115,7 +122,7 @@ impl WindowState {
         }
     }
 
-    fn render(&mut self) {
+    fn render(&mut self) -> Option<Instant> {
         let now = Instant::now();
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let gpu = &self.gpu;
@@ -124,6 +131,12 @@ impl WindowState {
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             app_ui.draw_ui(ui, gpu, Some(egui_renderer), now);
         });
+        let egui_repaint_at = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .filter(|d| *d < Duration::from_secs(3600))
+            .map(|d| now + d);
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
 
@@ -151,13 +164,13 @@ impl WindowState {
                 for id in &free_ids {
                     self.egui_renderer.free_texture(id);
                 }
-                return;
+                return egui_repaint_at;
             }
             _ => {
                 for id in &free_ids {
                     self.egui_renderer.free_texture(id);
                 }
-                return;
+                return egui_repaint_at;
             }
         };
         let view = frame
@@ -208,6 +221,7 @@ impl WindowState {
         for id in &free_ids {
             self.egui_renderer.free_texture(id);
         }
+        egui_repaint_at
     }
 }
 
@@ -216,6 +230,7 @@ struct DesktopApp {
     proxy: EventLoopProxy<UserEvent>,
     state: Option<WindowState>,
     next_redraw: Option<Instant>,
+    egui_repaint_at: Option<Instant>,
 }
 
 impl ApplicationHandler<UserEvent> for DesktopApp {
@@ -252,6 +267,9 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                     state.window.request_redraw();
                 }
             }
+            UserEvent::DialogWake => {
+                state.window.request_redraw();
+            }
         }
     }
 
@@ -280,7 +298,7 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             }
             WindowEvent::RedrawRequested => {
                 self.next_redraw = None;
-                state.render();
+                self.egui_repaint_at = state.render();
                 if state.app_ui.quit_requested {
                     state.app_ui.close_all_tabs();
                     state.app_ui.config.save();
@@ -297,7 +315,8 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
         };
         let now = Instant::now();
         if state.app_ui.is_vr_active() {
-            if state.app_ui.tick_vr(&state.gpu, now) {
+            let vr_changed = state.app_ui.tick_vr(&state.gpu, now);
+            if vr_changed || state.app_ui.needs_repaint() {
                 state.window.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(8)));
@@ -310,9 +329,17 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             state.window.request_redraw();
             return;
         }
-        if let Some(wait) = state.app_ui.next_repaint_wait(now) {
+        let egui_wait = self
+            .egui_repaint_at
+            .map(|at| at.saturating_duration_since(now));
+        let wait = match (state.app_ui.next_repaint_wait(now), egui_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(wait) = wait {
             if wait <= std::time::Duration::from_millis(2) {
                 self.next_redraw = None;
+                self.egui_repaint_at = None;
                 event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
                 state.window.request_redraw();
             } else {
@@ -340,6 +367,7 @@ fn main() {
         proxy,
         state: None,
         next_redraw: None,
+        egui_repaint_at: None,
     };
     event_loop.run_app(&mut app).expect("run event loop");
 }

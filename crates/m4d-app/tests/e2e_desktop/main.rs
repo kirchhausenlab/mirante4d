@@ -5,5 +5,6 @@ mod appearance_and_inspection;
 mod navigation_and_layouts;
 mod opening_and_packaging;
 mod segmentation;
+mod state_hardening;
 mod tabs_focus_and_resources;
 mod tracks_and_playback;

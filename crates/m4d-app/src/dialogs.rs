@@ -1,5 +1,6 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum DialogResult {
@@ -70,11 +71,30 @@ pub trait DialogProvider: Send + Sync {
     );
 }
 
-pub struct NativeDialogProvider;
+pub struct NativeDialogProvider {
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl NativeDialogProvider {
+    pub fn new(wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { wakeup }
+    }
+
+    fn clone_wakeup(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wakeup.clone()
+    }
+}
+
+fn notify_wakeup(wakeup: Option<&Arc<dyn Fn() + Send + Sync>>) {
+    if let Some(w) = wakeup {
+        w();
+    }
+}
 
 impl DialogProvider for NativeDialogProvider {
     fn open_package(&self, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let dir = start_dir.map(Path::to_path_buf);
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("Open .m4d Package");
             if let Some(d) = dir {
@@ -82,6 +102,7 @@ impl DialogProvider for NativeDialogProvider {
             }
             let picked = dialog.pick_folder();
             let _ = tx.send(DialogResult::OpenPackage(picked));
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -93,6 +114,7 @@ impl DialogProvider for NativeDialogProvider {
     ) {
         let dir = start_dir.map(Path::to_path_buf);
         let name = default_name.to_string();
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Save Screenshot")
@@ -103,6 +125,7 @@ impl DialogProvider for NativeDialogProvider {
             }
             let picked = dialog.save_file();
             let _ = tx.send(DialogResult::SaveScreenshot(picked));
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -113,6 +136,7 @@ impl DialogProvider for NativeDialogProvider {
         tx: Sender<DialogResult>,
     ) {
         let dir = start_dir.map(Path::to_path_buf);
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("Select Source Folder");
             if let Some(d) = dir {
@@ -123,6 +147,7 @@ impl DialogProvider for NativeDialogProvider {
                 channel_idx,
                 path: picked,
             });
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -133,6 +158,7 @@ impl DialogProvider for NativeDialogProvider {
         tx: Sender<DialogResult>,
     ) {
         let dir = start_dir.map(Path::to_path_buf);
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Select TIFF or MRC File")
@@ -145,6 +171,7 @@ impl DialogProvider for NativeDialogProvider {
                 channel_idx,
                 path: picked,
             });
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -157,12 +184,14 @@ impl DialogProvider for NativeDialogProvider {
     ) {
         let title = title.to_string();
         let dir = start_dir.map(Path::to_path_buf);
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title(&title);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
             let _ = tx.send(map(dialog.pick_folder()));
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -179,6 +208,7 @@ impl DialogProvider for NativeDialogProvider {
         let ext = ext.to_string();
         let dir = start_dir.map(Path::to_path_buf);
         let name = default_name.to_string();
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title(&title)
@@ -188,6 +218,7 @@ impl DialogProvider for NativeDialogProvider {
                 dialog = dialog.set_directory(d);
             }
             let _ = tx.send(map(dialog.save_file()));
+            notify_wakeup(wakeup.as_ref());
         });
     }
 
@@ -202,6 +233,7 @@ impl DialogProvider for NativeDialogProvider {
         let title = title.to_string();
         let ext = ext.to_string();
         let dir = start_dir.map(Path::to_path_buf);
+        let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title(&title)
@@ -210,6 +242,7 @@ impl DialogProvider for NativeDialogProvider {
                 dialog = dialog.set_directory(d);
             }
             let _ = tx.send(map(dialog.pick_file()));
+            notify_wakeup(wakeup.as_ref());
         });
     }
 }

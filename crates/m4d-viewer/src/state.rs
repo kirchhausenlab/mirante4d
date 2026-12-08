@@ -98,6 +98,20 @@ impl LayoutMode {
             PanelKind::Volume3D => LayoutMode::FourPanelRight,
         }
     }
+
+    pub fn first_visible_panel(self) -> PanelKind {
+        for panel in [
+            PanelKind::Volume3D,
+            PanelKind::Xy,
+            PanelKind::Xz,
+            PanelKind::Yz,
+        ] {
+            if self.shows(panel) {
+                return panel;
+            }
+        }
+        PanelKind::Volume3D
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

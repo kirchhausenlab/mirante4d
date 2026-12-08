@@ -186,6 +186,9 @@ pub fn apply_command(
                     state.previous_multi_layout = layout;
                 }
                 state.layout = layout;
+                if !layout.shows(state.active_panel) {
+                    state.active_panel = layout.first_visible_panel();
+                }
                 state.mark_all_dirty();
             }
         }
@@ -199,7 +202,11 @@ pub fn apply_command(
                 }
                 state.layout = single;
             }
-            state.active_panel = panel;
+            state.active_panel = if state.layout.shows(panel) {
+                panel
+            } else {
+                state.layout.first_visible_panel()
+            };
             state.mark_all_dirty();
         }
         ViewerCommand::PairPanelWith3D(panel) => {
@@ -222,7 +229,9 @@ pub fn apply_command(
             state.mark_all_dirty();
         }
         ViewerCommand::SetActivePanel(p) => {
-            state.active_panel = p;
+            if state.layout.shows(p) {
+                state.active_panel = p;
+            }
         }
         ViewerCommand::SetTimepoint(t) => {
             let clamped = t.min(state.timepoint_count.saturating_sub(1));
@@ -368,11 +377,15 @@ pub fn apply_command(
             dy_px,
             viewport,
         } => {
+            let prev_target = state.camera.target_world;
             state.slices.pan(kind, dx_px, dy_px, viewport, manifest);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
-            if state.show_slice_planes_3d || state.volume_params.show_axes {
+            if state.show_slice_planes_3d
+                || state.volume_params.show_axes
+                || state.camera.target_world != prev_target
+            {
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
         }
@@ -397,22 +410,30 @@ pub fn apply_command(
             anchor_px,
             viewport,
         } => {
+            let prev_target = state.camera.target_world;
             state
                 .slices
                 .zoom(kind, factor, anchor_px, viewport, manifest);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
-            if state.show_slice_planes_3d || state.volume_params.show_axes {
+            if state.show_slice_planes_3d
+                || state.volume_params.show_axes
+                || state.camera.target_world != prev_target
+            {
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
         }
         ViewerCommand::ScrollSliceDepth { kind, delta_voxels } => {
+            let prev_target = state.camera.target_world;
             state.slices.scroll_depth(kind, delta_voxels, manifest);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
-            if state.show_slice_planes_3d || state.volume_params.show_axes {
+            if state.show_slice_planes_3d
+                || state.volume_params.show_axes
+                || state.camera.target_world != prev_target
+            {
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
         }
@@ -432,18 +453,20 @@ pub fn apply_command(
         }
         ViewerCommand::CenterSlicesOn(world) => {
             state.slices.center_on(world, manifest);
-            state.camera.center_on(world);
+            state.camera.center_on(state.slices.cursor_world);
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_all_dirty();
         }
         ViewerCommand::SetSliceCursor(world) => {
             state.slices.set_cursor_world(world, manifest);
+            state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetSlices => {
             state.slices = crate::state::SliceGroupState::for_manifest(manifest);
+            state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
             state.mark_panel_dirty(PanelKind::Volume3D);

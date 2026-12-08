@@ -35,6 +35,11 @@ impl ViewerSession {
                 [0, 0]
             },
         ];
+        if self.playback.is_playing()
+            && (self.state.timepoint_count <= 1 || self.state.channels.iter().all(|c| !c.visible))
+        {
+            self.playback.pause();
+        }
         let is_playing = self.playback.is_playing();
         let quality_pref = self.playback.preference() == PlaybackPreference::Quality;
         let atlas_capacity = renderer.atlas().layout().capacity();

@@ -266,7 +266,7 @@ pub fn draw_vr_in_headset_menu(
         let playing = session.playback().is_playing();
         ui.horizontal(|ui| {
             if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
-                session.playback_mut().toggle(cur_t, now);
+                session.toggle_playback(now);
             }
             let mut t_val = cur_t;
             if ui

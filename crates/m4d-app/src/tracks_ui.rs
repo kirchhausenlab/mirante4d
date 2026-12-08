@@ -148,7 +148,7 @@ pub fn show_tracks_panel(
                 if ann.hovered_track_id == Some(id) {
                     ann.hovered_track_id = None;
                 }
-                if ann.drag_track_override.is_some_and(|(tid, _)| tid == id) {
+                if ann.drag_track_override.is_some_and(|(tid, _, _)| tid == id) {
                     ann.drag_track_override = None;
                 }
                 session.mark_all_dirty();

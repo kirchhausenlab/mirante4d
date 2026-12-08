@@ -122,6 +122,41 @@ impl ViewerSession {
         }
     }
 
+    pub fn motion_settle_wait(&self, now: Instant) -> Option<Duration> {
+        if self.state.is_interacting {
+            return None;
+        }
+        let until = self.motion_3d_until?;
+        Some(
+            until
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)),
+        )
+    }
+
+    pub fn displayed_timepoint(&self) -> u32 {
+        self.residency
+            .published()
+            .map_or(self.state.timepoint, |p| p.timepoint)
+    }
+
+    pub fn start_playback(&mut self, now: Instant) -> bool {
+        if self.state.timepoint_count <= 1 || self.state.channels.iter().all(|c| !c.visible) {
+            self.playback.pause();
+            return false;
+        }
+        self.playback.play(self.state.timepoint, now);
+        true
+    }
+
+    pub fn toggle_playback(&mut self, now: Instant) {
+        if self.playback.is_playing() {
+            self.playback.pause();
+        } else {
+            self.start_playback(now);
+        }
+    }
+
     pub fn close_clean(&mut self) {
         self.annotations.mark_clean_close();
     }
@@ -299,6 +334,28 @@ impl ViewerSession {
                 ViewerCommand::SetChannelVisible { .. }
                     | ViewerCommand::SetFocusRoiActive(_)
                     | ViewerCommand::ClearFocusRoi
+                    | ViewerCommand::PanSlice { .. }
+                    | ViewerCommand::RotateSliceOblique { .. }
+                    | ViewerCommand::ZoomSlice { .. }
+                    | ViewerCommand::ScrollSliceDepth { .. }
+                    | ViewerCommand::MoveSliceLocal { .. }
+                    | ViewerCommand::CenterSlicesOn(_)
+                    | ViewerCommand::SetSliceCursor(_)
+                    | ViewerCommand::ResetSlices
+                    | ViewerCommand::Orbit3D { .. }
+                    | ViewerCommand::Roll3D(_)
+                    | ViewerCommand::Pan3D { .. }
+                    | ViewerCommand::Zoom3D { .. }
+                    | ViewerCommand::MoveCameraLocal { .. }
+                    | ViewerCommand::Center3DOn(_)
+                    | ViewerCommand::Snap3DAxis(_)
+                    | ViewerCommand::ResetCamera
+                    | ViewerCommand::ResetViewAll
+                    | ViewerCommand::SetProjectionOrtho(_)
+                    | ViewerCommand::SetClipBounds(_)
+                    | ViewerCommand::ResetClipBounds
+                    | ViewerCommand::SetShowSlicePlanes3D(_)
+                    | ViewerCommand::SetResolutionScale(_)
             )
             || (self.state.focus_roi.active
                 && (matches!(
@@ -339,7 +396,7 @@ impl ViewerSession {
         if effects.timepoint_changed {
             self.residency.cancel_stale_requests();
             self.playback.reprepare();
-        } else if demand_changing {
+        } else if demand_changing || effects.vram_budget_changed || effects.ram_budget_changed {
             self.playback.reprepare();
         }
         if effects.ram_budget_changed {
@@ -379,20 +436,20 @@ impl ViewerSession {
     }
 
     pub fn pick_panel(&self, kind: PanelKind, px: f64, py: f64, viewport: [u32; 2]) -> PickResult {
+        let t = self.displayed_timepoint();
         if kind.is_slice() {
             let plane = self.state.slices.to_slice_plane(kind, viewport);
             pick_slice_voxel_cached(
                 self.reader.manifest(),
                 &plane,
                 [px, py],
-                self.state.timepoint,
+                t,
                 &self.state.channels,
-                |t, c, xyz| self.residency.sample_cached_voxel(t, c, 0, xyz),
+                |tp, c, xyz| self.residency.sample_cached_voxel(tp, c, 0, xyz),
             )
         } else {
             let view = self.state.camera.to_camera_view(viewport);
             let lod = self.last_published_volume_lod;
-            let t = self.state.timepoint;
             let any_visible_intensity = self.state.channels.iter().any(|c| c.visible);
             let pick_labels = self.is_label_targeting_tool() || !any_visible_intensity;
             let mut section_planes = Vec::new();

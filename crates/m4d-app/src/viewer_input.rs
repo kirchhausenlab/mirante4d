@@ -97,7 +97,7 @@ pub(crate) fn handle_panel_input(
                     d.insert_temp(time_id, now);
                 }
             });
-            let cur_t = session.state().timepoint;
+            let cur_t = session.displayed_timepoint();
             let hovered_tr = if kind.is_slice() {
                 let plane = session.state().slices.to_slice_plane(kind, vp);
                 session.annotations().pick_track_2d(&plane, px, py, cur_t)
@@ -136,7 +136,7 @@ pub(crate) fn handle_panel_input(
                 session.dispatch(ViewerCommand::SetMeasurementPoint(pick.world_pos));
             }
         } else {
-            let cur_t = session.state().timepoint;
+            let cur_t = session.displayed_timepoint();
             let picked_tr = if kind.is_slice() {
                 let plane = session.state().slices.to_slice_plane(kind, vp);
                 session.annotations().pick_track_2d(&plane, px, py, cur_t)
@@ -239,17 +239,20 @@ pub(crate) fn handle_panel_input(
                 .track_record(tid)
                 .is_some_and(|r| r.channel_id == ch_id)
         {
-            session.annotations_mut().drag_track_override = Some((tid, pick.world_pos));
+            let drag_t = session
+                .annotations()
+                .drag_track_override
+                .map_or(session.displayed_timepoint(), |(_, t, _)| t);
+            session.annotations_mut().drag_track_override = Some((tid, drag_t, pick.world_pos));
             session.mark_all_dirty();
         }
     }
 
     if resp.drag_stopped()
-        && let Some((tid, final_pos)) = session.annotations_mut().drag_track_override.take()
+        && let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
     {
-        let t = session.state().timepoint;
         if let Some(tracks) = session.annotations_mut().tracks_mut() {
-            let _ = tracks.set_point(tid, t, [final_pos.x, final_pos.y, final_pos.z]);
+            let _ = tracks.set_point(tid, drag_t, [final_pos.x, final_pos.y, final_pos.z]);
         }
         session.mark_all_dirty();
     }
@@ -342,7 +345,7 @@ fn execute_active_tool_press(
     click_px: [f64; 2],
     vp: [u32; 2],
 ) {
-    let t = session.state().timepoint;
+    let t = session.displayed_timepoint();
     let dims = session.manifest().dimensions_xyz;
     let v_ijk = [
         (pick.voxel_pos.x.floor() as i64).clamp(0, i64::from(dims[0].saturating_sub(1))) as u32,
