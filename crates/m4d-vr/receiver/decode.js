@@ -167,24 +167,70 @@ export class FramePipelineDecoder {
     this.decoder = null;
     this.activeCodec = null;
     this.awaitingKeyframe = true;
+    this.awaitingOutput = false;
     this.lastSubmitMs = 0;
-    this.lastOutputMs = performance.now();
+    this.lastIdrReqMs = -Infinity;
+    this.videoEpoch = 1;
+    this.menuEpoch = 1;
+    this.lastEmittedSeq = 0;
+    this.lastEmittedMenuSeq = 0;
 
     this.worker.onmessage = (ev) => {
       const m = ev.data;
-      if (m.error) return;
+      if (m.kind === "menu") {
+        if (m.epoch !== this.menuEpoch || m.error) return;
+        if (m.seq <= this.lastEmittedMenuSeq) return;
+        this.lastEmittedMenuSeq = m.seq;
+        this.onMenuReady({ seq: m.seq, width: m.width, height: m.height, rgba: new Uint8Array(m.data) });
+        return;
+      }
+      if (m.epoch !== this.videoEpoch) return;
+      if (m.error) {
+        this.dropSeq(m.seq);
+        return;
+      }
       if (m.kind === "rgba") {
         const meta = this.ring.get(m.seq);
         if (!meta) return;
         meta.rgba = new Uint8Array(m.data);
         this.tryEmit(m.seq);
       } else if (m.kind === "alpha") {
+        if (!this.ring.has(m.seq)) return;
         this.alphaBySeq.set(m.seq, new Uint8Array(m.data));
         this.tryEmit(m.seq);
-      } else if (m.kind === "menu") {
-        this.onMenuReady({ seq: m.seq, width: m.width, height: m.height, rgba: new Uint8Array(m.data) });
       }
     };
+  }
+
+  requestIdrThrottled(reason) {
+    const now = performance.now();
+    if (now - this.lastIdrReqMs >= 250) {
+      this.lastIdrReqMs = now;
+      this.onNeedIdr(reason);
+    }
+  }
+
+  emitFrame(seq, meta, rgba, videoFrame, alpha) {
+    if (seq <= this.lastEmittedSeq) {
+      if (videoFrame) { try { videoFrame.close(); } catch (_) {} }
+      return;
+    }
+    this.lastEmittedSeq = seq;
+    for (const oldSeq of Array.from(this.ring.keys())) {
+      if (oldSeq < seq) this.dropSeq(oldSeq);
+    }
+    for (const oldSeq of Array.from(this.alphaBySeq.keys())) {
+      if (oldSeq < seq) this.alphaBySeq.delete(oldSeq);
+    }
+    for (const oldSeq of Array.from(this.pendingVideo.keys())) {
+      if (oldSeq < seq) this.dropSeq(oldSeq);
+    }
+    this.awaitingOutput = this.decoder !== null && this.ring.size > 0;
+    try {
+      this.onStereoReady({ meta, rgba, videoFrame, alpha });
+    } finally {
+      if (videoFrame) { try { videoFrame.close(); } catch (_) {} }
+    }
   }
 
   tryEmit(seq) {
@@ -198,12 +244,7 @@ export class FramePipelineDecoder {
     this.ring.delete(seq);
     this.alphaBySeq.delete(seq);
     this.pendingVideo.delete(seq);
-    this.lastOutputMs = performance.now();
-    try {
-      this.onStereoReady({ meta, rgba: meta.rgba, videoFrame: vf, alpha });
-    } finally {
-      if (vf) vf.close();
-    }
+    this.emitFrame(seq, meta, meta.rgba, vf, alpha);
   }
 
   dropSeq(seq) {
@@ -216,66 +257,118 @@ export class FramePipelineDecoder {
     }
   }
 
+  closeVideoDecoder() {
+    if (this.decoder) {
+      const old = this.decoder;
+      this.decoder = null;
+      try { old.close(); } catch (_) {}
+    }
+    this.activeCodec = null;
+    this.awaitingOutput = false;
+    this.lastSubmitMs = 0;
+  }
+
   ensureVideoDecoder(codec) {
-    if (this.decoder && this.activeCodec === codec && this.decoder.state === "configured") return;
+    if (this.decoder && this.activeCodec === codec && this.decoder.state === "configured") return true;
     this.resetDecoder();
     this.activeCodec = codec;
     this.awaitingKeyframe = true;
-    this.decoder = new VideoDecoder({
-      output: (frame) => {
-        const seq = frame.timestamp;
-        const meta = this.ring.get(seq);
-        if (!meta) { frame.close(); return; }
-        if (!meta.hasAlpha || this.alphaBySeq.has(seq)) {
-          const alpha = meta.hasAlpha ? this.alphaBySeq.get(seq) : null;
-          this.ring.delete(seq);
-          this.alphaBySeq.delete(seq);
-          this.lastOutputMs = performance.now();
-          try {
-            this.onStereoReady({ meta, rgba: null, videoFrame: frame, alpha });
-          } finally {
-            frame.close();
+    try {
+      const dec = new VideoDecoder({
+        output: (frame) => {
+          if (this.decoder !== dec) {
+            try { frame.close(); } catch (_) {}
+            return;
           }
-        } else {
-          while (this.pendingVideo.size >= 4) {
-            this.dropSeq(this.pendingVideo.keys().next().value);
+          const seq = frame.timestamp;
+          const meta = this.ring.get(seq);
+          if (!meta) {
+            try { frame.close(); } catch (_) {}
+            return;
           }
-          this.pendingVideo.set(seq, frame);
-        }
-      },
-      error: () => {
-        this.resetDecoder();
-        this.onNeedIdr(1);
-      },
-    });
-    this.decoder.configure({
-      codec: codec === CODEC_HEVC ? HEVC_CODEC : H264_CODEC,
-      optimizeForLatency: true,
-      hardwareAcceleration: "prefer-hardware",
-    });
+          if (!meta.hasAlpha || this.alphaBySeq.has(seq)) {
+            const alpha = meta.hasAlpha ? this.alphaBySeq.get(seq) : null;
+            this.ring.delete(seq);
+            this.alphaBySeq.delete(seq);
+            this.emitFrame(seq, meta, null, frame, alpha);
+          } else {
+            while (this.pendingVideo.size >= 4) {
+              this.dropSeq(this.pendingVideo.keys().next().value);
+            }
+            this.pendingVideo.set(seq, frame);
+          }
+        },
+        error: () => {
+          if (this.decoder !== dec) return;
+          this.resetDecoder();
+          this.requestIdrThrottled(1);
+        },
+      });
+      this.decoder = dec;
+      dec.configure({
+        codec: codec === CODEC_HEVC ? HEVC_CODEC : H264_CODEC,
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      return true;
+    } catch (_) {
+      this.resetDecoder();
+      this.requestIdrThrottled(1);
+      return false;
+    }
   }
 
   resetDecoder() {
-    if (this.decoder) {
-      try { this.decoder.close(); } catch (_) {}
-      this.decoder = null;
-    }
+    this.videoEpoch += 1;
+    this.closeVideoDecoder();
     for (const seq of Array.from(this.pendingVideo.keys())) this.dropSeq(seq);
-    this.activeCodec = null;
+    this.ring.clear();
+    this.alphaBySeq.clear();
+    this.pendingVideo.clear();
     this.awaitingKeyframe = true;
   }
 
+  resetSession() {
+    this.menuEpoch += 1;
+    this.lastEmittedSeq = 0;
+    this.lastEmittedMenuSeq = 0;
+    this.lastIdrReqMs = -Infinity;
+    this.resetDecoder();
+  }
+
   checkWatchdog() {
-    if (this.decoder && this.lastSubmitMs > this.lastOutputMs && performance.now() - this.lastSubmitMs > 1200) {
+    if (
+      this.decoder &&
+      this.awaitingOutput &&
+      performance.now() - this.lastSubmitMs > 1200
+    ) {
       this.resetDecoder();
-      this.onNeedIdr(2);
+      this.requestIdrThrottled(2);
     }
   }
 
   submitStereo(msg) {
-    while (this.ring.size > 12) this.dropSeq(this.ring.keys().next().value);
+    if (msg.frameSeq <= this.lastEmittedSeq || this.ring.has(msg.frameSeq)) return;
     const totalW = msg.eyeWidth * 2;
     const hasAlpha = Boolean(msg.alphaPayload && msg.alphaPayload.byteLength > 0);
+    const isKey = (msg.flags & 1) !== 0;
+
+    if (msg.codec === CODEC_ZSTD_RGBA8) {
+      if (this.decoder) {
+        this.closeVideoDecoder();
+        this.awaitingKeyframe = true;
+      }
+    } else {
+      if (typeof VideoDecoder === "undefined") return;
+      const needsInit = !this.decoder || this.activeCodec !== msg.codec || this.decoder.state !== "configured";
+      if ((needsInit || this.awaitingKeyframe) && !isKey) {
+        this.requestIdrThrottled(3);
+        return;
+      }
+      if (needsInit && !this.ensureVideoDecoder(msg.codec)) return;
+    }
+
+    while (this.ring.size >= 12) this.dropSeq(this.ring.keys().next().value);
     const meta = {
       frameSeq: msg.frameSeq, timepoint: msg.timepoint, placementSeq: msg.placementSeq,
       codec: msg.codec, passthrough: (msg.flags & 2) !== 0, foveated: (msg.flags & 4) !== 0,
@@ -284,36 +377,42 @@ export class FramePipelineDecoder {
       hasAlpha, rgba: null,
     };
     this.ring.set(msg.frameSeq, meta);
+    const epoch = this.videoEpoch;
+
+    if (msg.codec !== CODEC_ZSTD_RGBA8) {
+      try {
+        this.decoder.decode(new EncodedVideoChunk({
+          type: isKey ? "key" : "delta", timestamp: msg.frameSeq, data: msg.videoPayload,
+        }));
+      } catch (_) {
+        this.dropSeq(msg.frameSeq);
+        this.resetDecoder();
+        this.requestIdrThrottled(1);
+        return;
+      }
+      this.awaitingKeyframe = false;
+      this.awaitingOutput = true;
+      this.lastSubmitMs = performance.now();
+    }
+
     if (hasAlpha) {
       this.worker.postMessage(
-        { kind: "alpha", seq: msg.frameSeq, width: totalW, height: msg.eyeHeight, expectedLen: totalW * msg.eyeHeight, compressed: msg.alphaPayload },
+        { kind: "alpha", epoch, seq: msg.frameSeq, width: totalW, height: msg.eyeHeight, expectedLen: totalW * msg.eyeHeight, compressed: msg.alphaPayload },
         [msg.alphaPayload]
       );
     }
     if (msg.codec === CODEC_ZSTD_RGBA8) {
       this.worker.postMessage(
-        { kind: "rgba", seq: msg.frameSeq, width: totalW, height: msg.eyeHeight, expectedLen: totalW * msg.eyeHeight * 4, compressed: msg.videoPayload },
+        { kind: "rgba", epoch, seq: msg.frameSeq, width: totalW, height: msg.eyeHeight, expectedLen: totalW * msg.eyeHeight * 4, compressed: msg.videoPayload },
         [msg.videoPayload]
       );
-    } else if (typeof VideoDecoder !== "undefined") {
-      this.ensureVideoDecoder(msg.codec);
-      const isKey = (msg.flags & 1) !== 0;
-      if (this.awaitingKeyframe && !isKey) {
-        this.dropSeq(msg.frameSeq);
-        this.onNeedIdr(3);
-        return;
-      }
-      this.awaitingKeyframe = false;
-      this.lastSubmitMs = performance.now();
-      this.decoder.decode(new EncodedVideoChunk({
-        type: isKey ? "key" : "delta", timestamp: msg.frameSeq, data: msg.videoPayload,
-      }));
     }
   }
 
   submitMenu(msg) {
+    if (msg.menuSeq <= this.lastEmittedMenuSeq) return;
     this.worker.postMessage(
-      { kind: "menu", seq: msg.menuSeq, width: msg.width, height: msg.height, expectedLen: msg.width * msg.height * 4, compressed: msg.payload },
+      { kind: "menu", epoch: this.menuEpoch, seq: msg.menuSeq, width: msg.width, height: msg.height, expectedLen: msg.width * msg.height * 4, compressed: msg.payload },
       [msg.payload]
     );
   }

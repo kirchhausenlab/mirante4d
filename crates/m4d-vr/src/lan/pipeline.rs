@@ -11,6 +11,7 @@ pub struct CreditPipeline {
     generation: u32,
     next_frame_seq: u32,
     next_menu_seq: u32,
+    min_valid_frame_seq: u32,
     in_flight_frames: VecDeque<(u32, Instant)>,
     in_flight_menu: Option<(u32, Instant)>,
     last_menu_send: Option<Instant>,
@@ -33,6 +34,7 @@ impl CreditPipeline {
             generation,
             next_frame_seq: 1,
             next_menu_seq: 1,
+            min_valid_frame_seq: 1,
             in_flight_frames: VecDeque::with_capacity(MAX_IN_FLIGHT_FRAMES),
             in_flight_menu: None,
             last_menu_send: None,
@@ -46,6 +48,15 @@ impl CreditPipeline {
 
     pub fn reset_generation(&mut self, generation: u32) {
         *self = Self::new(generation);
+    }
+
+    pub fn reset_in_flight(&mut self) {
+        self.min_valid_frame_seq = self.next_frame_seq;
+        self.in_flight_frames.clear();
+        self.in_flight_menu = None;
+        self.last_menu_send = None;
+        self.shown_timepoint = None;
+        self.pending_idr = true;
     }
 
     pub fn generation(&self) -> u32 {
@@ -93,6 +104,15 @@ impl CreditPipeline {
         Some(seq)
     }
 
+    pub fn release_menu_seq(&mut self, seq: u32) {
+        if let Some((pending_m, _)) = self.in_flight_menu
+            && pending_m == seq
+        {
+            self.in_flight_menu = None;
+            self.last_menu_send = None;
+        }
+    }
+
     pub fn on_ack(
         &mut self,
         generation: u32,
@@ -101,11 +121,15 @@ impl CreditPipeline {
         shown_placement_seq: u32,
         menu_seq: u32,
     ) {
-        if generation != self.generation {
+        if generation == 0 || generation != self.generation {
             return;
         }
-        if frame_seq > 0 {
-            self.last_acked_frame = self.last_acked_frame.max(frame_seq);
+        if frame_seq >= self.min_valid_frame_seq
+            && frame_seq < self.next_frame_seq
+            && frame_seq >= self.last_acked_frame
+        {
+            let is_newer = frame_seq > self.last_acked_frame;
+            self.last_acked_frame = frame_seq;
             while let Some(&(seq, _)) = self.in_flight_frames.front() {
                 if seq <= frame_seq {
                     self.in_flight_frames.pop_front();
@@ -113,11 +137,14 @@ impl CreditPipeline {
                     break;
                 }
             }
-            self.shown_timepoint = Some(shown_timepoint);
-            self.shown_placement_seq = shown_placement_seq;
+            if is_newer || self.shown_timepoint.is_none() {
+                self.shown_timepoint = Some(shown_timepoint);
+                self.shown_placement_seq = shown_placement_seq;
+            }
         }
         if let Some((pending_m, _)) = self.in_flight_menu
             && menu_seq >= pending_m
+            && menu_seq < self.next_menu_seq
         {
             self.in_flight_menu = None;
         }

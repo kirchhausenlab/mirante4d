@@ -72,12 +72,24 @@ impl<S: Write> Write for PrefixedStream<S> {
     }
 }
 
+struct ActiveSession {
+    generation: u32,
+    stop: Arc<AtomicBool>,
+    out_tx: Sender<Vec<u8>>,
+    ctrl_tx: Sender<Vec<u8>>,
+}
+
+struct SessionSlot {
+    next_gen: u32,
+    current: Option<ActiveSession>,
+}
+
 struct ServerShared {
     tls_cfg: Arc<ServerConfig>,
     expected_pin: String,
     shutdown: Arc<AtomicBool>,
     event_tx: Sender<LanEvent>,
-    outbound_slot: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
+    session_slot: Arc<Mutex<SessionSlot>>,
     active_gen: Arc<AtomicU32>,
     active_conns: Arc<AtomicUsize>,
     wakeup: Option<WakeupCallback>,
@@ -106,7 +118,7 @@ pub struct LanServer {
     pairing: PairingInfo,
     shutdown: Arc<AtomicBool>,
     event_rx: Receiver<LanEvent>,
-    outbound_slot: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
+    session_slot: Arc<Mutex<SessionSlot>>,
     active_generation: Arc<AtomicU32>,
     accept_handle: Option<JoinHandle<()>>,
 }
@@ -145,7 +157,10 @@ impl LanServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = unbounded();
-        let outbound_slot: Arc<Mutex<Option<Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        let session_slot = Arc::new(Mutex::new(SessionSlot {
+            next_gen: 0,
+            current: None,
+        }));
         let active_generation = Arc::new(AtomicU32::new(0));
 
         let shared = Arc::new(ServerShared {
@@ -153,7 +168,7 @@ impl LanServer {
             expected_pin: pin,
             shutdown: Arc::clone(&shutdown),
             event_tx,
-            outbound_slot: Arc::clone(&outbound_slot),
+            session_slot: Arc::clone(&session_slot),
             active_gen: Arc::clone(&active_generation),
             active_conns: Arc::new(AtomicUsize::new(0)),
             wakeup,
@@ -169,7 +184,7 @@ impl LanServer {
             pairing,
             shutdown,
             event_rx,
-            outbound_slot,
+            session_slot,
             active_generation,
             accept_handle: Some(accept_handle),
         })
@@ -191,12 +206,38 @@ impl LanServer {
         out
     }
 
-    pub fn send(&self, msg: &ServerMessage) -> bool {
+    pub fn send_for_generation(&self, generation: u32, msg: &ServerMessage) -> bool {
+        if generation == 0 {
+            return false;
+        }
         let bytes = encode_server_message(msg);
-        if let Ok(guard) = self.outbound_slot.lock()
-            && let Some(tx) = guard.as_ref()
+        if let Ok(guard) = self.session_slot.lock()
+            && let Some(active) = guard.current.as_ref()
+            && active.generation == generation
         {
+            let tx = match msg {
+                ServerMessage::ControlCommand { .. } => &active.ctrl_tx,
+                _ => &active.out_tx,
+            };
             return tx.try_send(bytes).is_ok();
+        }
+        false
+    }
+
+    pub fn send(&self, msg: &ServerMessage) -> bool {
+        let gen_id = self.active_generation();
+        self.send_for_generation(gen_id, msg)
+    }
+
+    pub fn send_control_to_active(&self, kind: u8) -> bool {
+        if let Ok(guard) = self.session_slot.lock()
+            && let Some(active) = guard.current.as_ref()
+        {
+            let bytes = encode_server_message(&ServerMessage::ControlCommand {
+                generation: active.generation,
+                kind,
+            });
+            return active.ctrl_tx.try_send(bytes).is_ok();
         }
         false
     }
@@ -205,8 +246,11 @@ impl LanServer {
 impl Drop for LanServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.outbound_slot.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.session_slot.lock()
+            && let Some(active) = guard.current.take()
+        {
+            self.active_generation.store(0, Ordering::Release);
+            active.stop.store(true, Ordering::Release);
         }
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
@@ -228,11 +272,7 @@ fn build_qr_matrix(text: &str) -> Vec<Vec<bool>> {
     rows
 }
 
-type ActiveWsSlot = Arc<Mutex<Option<Arc<AtomicBool>>>>;
-
 fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
-    let active_ws: ActiveWsSlot = Arc::new(Mutex::new(None));
-
     while !shared.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -244,12 +284,11 @@ fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
                 }
                 let guard = ConnGuard(Arc::clone(&shared.active_conns));
                 let shared_c = Arc::clone(&shared);
-                let active_c = Arc::clone(&active_ws);
                 if thread::Builder::new()
                     .name("m4d-vr-conn".to_string())
                     .spawn(move || {
                         let _guard = guard;
-                        handle_accepted_stream(stream, shared_c, active_c);
+                        handle_accepted_stream(stream, shared_c);
                     })
                     .is_err()
                 {
@@ -265,46 +304,61 @@ fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
         }
     }
 
-    if let Ok(mut guard) = active_ws.lock()
-        && let Some(stop) = guard.take()
+    if let Ok(mut guard) = shared.session_slot.lock()
+        && let Some(active) = guard.current.take()
     {
-        stop.store(true, Ordering::Release);
-        if let Ok(mut g) = shared.outbound_slot.lock() {
-            *g = None;
-        }
+        shared.active_gen.store(0, Ordering::Release);
+        active.stop.store(true, Ordering::Release);
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while shared.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
-fn handle_accepted_stream(stream: TcpStream, shared: Arc<ServerShared>, active_ws: ActiveWsSlot) {
+fn handle_accepted_stream(stream: TcpStream, shared: Arc<ServerShared>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let Ok(conn) = ServerConnection::new(Arc::clone(&shared.tls_cfg)) else {
         return;
     };
     let mut tls = StreamOwned::new(conn, stream);
-    let Ok(head) = read_http_head(&mut tls) else {
+    let Ok(head) = read_http_head(&mut tls, &shared.shutdown) else {
         return;
     };
     if is_websocket_upgrade(&head) {
-        run_ws_session(tls, head, active_ws, shared);
+        run_ws_session(tls, head, shared);
     } else {
         serve_http_asset(&mut tls, &head);
     }
 }
 
-fn read_http_head(stream: &mut impl Read) -> io::Result<Vec<u8>> {
+fn read_http_head(stream: &mut impl Read, shutdown: &AtomicBool) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 512];
     while buf.len() < 8192 {
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "header timeout"));
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(buf);
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    return Ok(buf);
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(
@@ -348,7 +402,6 @@ fn serve_http_asset(stream: &mut impl Write, head: &[u8]) {
 fn run_ws_session(
     tls: StreamOwned<ServerConnection, TcpStream>,
     head: Vec<u8>,
-    active_ws: ActiveWsSlot,
     shared: Arc<ServerShared>,
 ) {
     let prefixed = PrefixedStream {
@@ -368,19 +421,38 @@ fn run_ws_session(
     let session_stop = Arc::new(AtomicBool::new(false));
     let connected_at = Instant::now();
     let mut paired_gen: Option<u32> = None;
+    let mut ws_broken = false;
     let (out_tx, out_rx) = bounded::<Vec<u8>>(8);
+    let (ctrl_tx, ctrl_rx) = bounded::<Vec<u8>>(16);
 
     while !shared.shutdown.load(Ordering::Acquire) && !session_stop.load(Ordering::Acquire) {
         if paired_gen.is_none() && connected_at.elapsed() >= PAIR_TIMEOUT {
             break;
         }
-        while let Ok(payload) = out_rx.try_recv() {
+        while let Ok(payload) = ctrl_rx.try_recv() {
             if ws.send(Message::Binary(payload.into())).is_err() {
+                ws_broken = true;
                 session_stop.store(true, Ordering::Release);
                 break;
             }
         }
-        if session_stop.load(Ordering::Acquire) {
+        if ws_broken || session_stop.load(Ordering::Acquire) {
+            break;
+        }
+        while let Ok(payload) = out_rx.try_recv() {
+            if shared.shutdown.load(Ordering::Acquire) || session_stop.load(Ordering::Acquire) {
+                break;
+            }
+            if ws.send(Message::Binary(payload.into())).is_err() {
+                ws_broken = true;
+                session_stop.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if ws_broken
+            || shared.shutdown.load(Ordering::Acquire)
+            || session_stop.load(Ordering::Acquire)
+        {
             break;
         }
         match ws.read() {
@@ -397,44 +469,84 @@ fn run_ws_session(
                                 constant_time_eq(pin.as_slice(), shared.expected_pin.as_bytes());
                             if !accepted {
                                 thread::sleep(BAD_PIN_DELAY);
+                                let resp = ServerMessage::PairResponse {
+                                    accepted: false,
+                                    generation: 0,
+                                    config_json: "{}".to_string(),
+                                };
+                                let _ =
+                                    ws.send(Message::Binary(encode_server_message(&resp).into()));
+                                break;
                             }
-                            let gen_id = if accepted {
-                                if let Ok(mut active) = active_ws.lock()
-                                    && let Some(prev_stop) =
-                                        active.replace(Arc::clone(&session_stop))
+                            if let Some(existing_gen) = paired_gen {
+                                if shared.shutdown.load(Ordering::Acquire)
+                                    || session_stop.load(Ordering::Acquire)
                                 {
-                                    prev_stop.store(true, Ordering::Release);
+                                    break;
                                 }
-                                shared.active_gen.fetch_add(1, Ordering::AcqRel) + 1
-                            } else {
-                                0
-                            };
-                            let resp = ServerMessage::PairResponse {
-                                accepted,
-                                generation: gen_id,
-                                config_json: "{}".to_string(),
-                            };
-                            let _ = ws.send(Message::Binary(encode_server_message(&resp).into()));
-                            if accepted {
-                                paired_gen = Some(gen_id);
-                                if let Ok(mut g) = shared.outbound_slot.lock() {
-                                    *g = Some(out_tx.clone());
+                                let resp = ServerMessage::PairResponse {
+                                    accepted: true,
+                                    generation: existing_gen,
+                                    config_json: "{}".to_string(),
+                                };
+                                if ws
+                                    .send(Message::Binary(encode_server_message(&resp).into()))
+                                    .is_err()
+                                {
+                                    ws_broken = true;
+                                    break;
                                 }
+                                continue;
+                            }
+                            let gen_id = {
+                                let Ok(mut slot) = shared.session_slot.lock() else {
+                                    break;
+                                };
+                                if shared.shutdown.load(Ordering::Acquire)
+                                    || session_stop.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                slot.next_gen = slot.next_gen.wrapping_add(1).max(1);
+                                let gen_id = slot.next_gen;
+                                if let Some(prev) = slot.current.replace(ActiveSession {
+                                    generation: gen_id,
+                                    stop: Arc::clone(&session_stop),
+                                    out_tx: out_tx.clone(),
+                                    ctrl_tx: ctrl_tx.clone(),
+                                }) {
+                                    prev.stop.store(true, Ordering::Release);
+                                }
+                                shared.active_gen.store(gen_id, Ordering::Release);
                                 let _ = shared.event_tx.send(LanEvent::ClientPaired {
                                     generation: gen_id,
                                     supports_h264,
                                     supports_hevc,
                                     supports_ar,
                                 });
-                                if let Some(ref w) = shared.wakeup {
-                                    w();
-                                }
-                            } else {
+                                gen_id
+                            };
+                            paired_gen = Some(gen_id);
+                            if let Some(ref w) = shared.wakeup {
+                                w();
+                            }
+                            let resp = ServerMessage::PairResponse {
+                                accepted: true,
+                                generation: gen_id,
+                                config_json: "{}".to_string(),
+                            };
+                            if ws
+                                .send(Message::Binary(encode_server_message(&resp).into()))
+                                .is_err()
+                            {
+                                ws_broken = true;
                                 break;
                             }
                         }
                         other => {
-                            if paired_gen.is_some() {
+                            if let Some(gen_id) = paired_gen
+                                && client_message_generation(&other) == Some(gen_id)
+                            {
                                 let _ = shared.event_tx.send(LanEvent::Message(other));
                                 if let Some(ref w) = shared.wakeup {
                                     w();
@@ -444,29 +556,65 @@ fn run_ws_session(
                     }
                 }
             }
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => {
+                ws_broken = true;
+                break;
+            }
             Ok(Message::Ping(p)) => {
-                let _ = ws.send(Message::Pong(p));
+                if ws.send(Message::Pong(p)).is_err() {
+                    ws_broken = true;
+                    break;
+                }
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(ref e))
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
             }
-            Err(_) => break,
+            Err(_) => {
+                ws_broken = true;
+                break;
+            }
         }
     }
 
-    if let Some(gen_id) = paired_gen {
-        if shared.active_gen.load(Ordering::Acquire) == gen_id
-            && let Ok(mut g) = shared.outbound_slot.lock()
-        {
-            *g = None;
+    if !ws_broken {
+        if shared.shutdown.load(Ordering::Acquire) {
+            while let Ok(payload) = ctrl_rx.try_recv() {
+                if ws.send(Message::Binary(payload.into())).is_err() {
+                    break;
+                }
+            }
         }
-        let _ = shared
-            .event_tx
-            .send(LanEvent::ClientDisconnected { generation: gen_id });
+        let _ = ws.close(None);
+        let _ = ws.flush();
+    }
+
+    if let Some(gen_id) = paired_gen {
+        if let Ok(mut slot) = shared.session_slot.lock() {
+            if slot
+                .current
+                .as_ref()
+                .is_some_and(|active| active.generation == gen_id)
+            {
+                slot.current = None;
+                shared.active_gen.store(0, Ordering::Release);
+            }
+            let _ = shared
+                .event_tx
+                .send(LanEvent::ClientDisconnected { generation: gen_id });
+        }
         if let Some(ref w) = shared.wakeup {
             w();
         }
+    }
+}
+
+fn client_message_generation(msg: &ClientMessage) -> Option<u32> {
+    match msg {
+        ClientMessage::PoseInput(p) => Some(p.generation),
+        ClientMessage::FrameAck { generation, .. }
+        | ClientMessage::RequestIdr { generation, .. }
+        | ClientMessage::SessionEvent { generation, .. } => Some(*generation),
+        ClientMessage::PairRequest { .. } => None,
     }
 }

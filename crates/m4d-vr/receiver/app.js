@@ -15,15 +15,27 @@ const canvas = document.getElementById("xrCanvas");
 const params = new URLSearchParams(location.search);
 if (params.get("pin")) pinInput.value = params.get("pin").slice(0, 6);
 
-let ws = null, generation = 0, xrSession = null, xrRefSpace = null, isArMode = false;
+let ws = null, connectSeq = 0, generation = 0, xrSession = null, xrRefSpace = null, isArMode = false;
+let startingXr = false, xrHidden = false;
 let renderer = null, overlay = null, poseSeq = 0, refResetSeq = 0;
 let shownFrameSeq = 0, shownTimepoint = 0, shownPlacementSeq = 0, shownMenuSeq = 0, ackDirty = false;
 
 const sendWs = (buf) => { if (ws && ws.readyState === WebSocket.OPEN && generation) ws.send(buf); };
 const setStatus = (t) => { statusEl.textContent = t; };
 
+function resetSessionTracking() {
+  shownFrameSeq = 0;
+  shownTimepoint = 0;
+  shownPlacementSeq = 0;
+  shownMenuSeq = 0;
+  ackDirty = false;
+  overlay = null;
+  decoder.resetSession();
+}
+
 const decoder = new FramePipelineDecoder(
   (frame) => {
+    if (frame.meta.frameSeq <= shownFrameSeq) return;
     if (renderer) renderer.uploadStereo(frame);
     shownFrameSeq = frame.meta.frameSeq;
     shownTimepoint = frame.meta.timepoint;
@@ -31,6 +43,7 @@ const decoder = new FramePipelineDecoder(
     ackDirty = true;
   },
   (menu) => {
+    if (menu.seq <= shownMenuSeq) return;
     if (renderer) renderer.uploadMenu(menu);
     shownMenuSeq = menu.seq;
     ackDirty = true;
@@ -53,33 +66,85 @@ async function detectCaps() {
 async function connectWs() {
   const pin = pinInput.value.trim();
   if (pin.length !== 6) { setStatus("Enter the 6-digit PIN."); return; }
+  const attempt = ++connectSeq;
+  if (ws) {
+    const prev = ws;
+    ws = null;
+    prev.onopen = null;
+    prev.onmessage = null;
+    prev.onerror = null;
+    prev.onclose = null;
+    try { prev.close(); } catch (_) {}
+  }
+  generation = 0;
+  enterVrBtn.disabled = true;
+  enterArBtn.disabled = true;
+  resetSessionTracking();
+  if (xrSession) {
+    const s = xrSession;
+    xrSession = null;
+    xrRefSpace = null;
+    xrHidden = false;
+    s.onend = null;
+    s.onvisibilitychange = null;
+    s.end().catch(() => {});
+  }
+
   const caps = await detectCaps();
+  if (attempt !== connectSeq) return;
   setStatus("Connecting...");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
-  ws.binaryType = "arraybuffer";
-  ws.onopen = () => ws.send(encodePairRequest(pin, caps));
-  ws.onerror = () => setStatus("Connection error. Verify TLS certificate and LAN.");
-  ws.onclose = () => {
-    generation = 0; enterVrBtn.disabled = true; enterArBtn.disabled = true;
+  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = sock;
+  sock.binaryType = "arraybuffer";
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    sock.send(encodePairRequest(pin, caps));
+  };
+  sock.onerror = () => {
+    if (ws !== sock) return;
+    setStatus("Connection error. Verify TLS certificate and LAN.");
+  };
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ws = null;
+    generation = 0;
+    enterVrBtn.disabled = true;
+    enterArBtn.disabled = true;
+    resetSessionTracking();
+    if (xrSession) {
+      const s = xrSession;
+      xrSession = null;
+      s.end().catch(() => {});
+    }
     setStatus("Disconnected.");
   };
-  ws.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
     const msg = decodeServerMessage(ev.data);
     if (!msg) return;
     if (msg.tag === MSG_PAIR_RESP) {
       if (msg.accepted) {
         generation = msg.generation;
-        enterVrBtn.disabled = false; enterArBtn.disabled = !caps.ar;
+        poseSeq = 0;
+        resetSessionTracking();
+        enterVrBtn.disabled = false;
+        enterArBtn.disabled = !caps.ar;
         setStatus("Paired! Ready to enter VR.");
-      } else setStatus("PIN rejected.");
-    } else if (msg.tag === MSG_STEREO_FRAME) decoder.submitStereo(msg);
+      } else {
+        generation = 0;
+        setStatus("PIN rejected.");
+      }
+      return;
+    }
+    if (!generation || msg.generation !== generation) return;
+    if (msg.tag === MSG_STEREO_FRAME) decoder.submitStereo(msg);
     else if (msg.tag === MSG_MENU_TEX) decoder.submitMenu(msg);
     else if (msg.tag === MSG_SCENE_OVERLAY) overlay = msg;
     else if (msg.tag === MSG_CTRL_CMD) {
       if (msg.kind === 1 && !isArMode) requestModeSwitch("immersive-ar");
       else if (msg.kind === 2 && isArMode) requestModeSwitch("immersive-vr");
-      else if (msg.kind === 3 && xrSession) xrSession.end();
+      else if (msg.kind === 3 && xrSession) xrSession.end().catch(() => {});
     }
   };
 }
@@ -139,34 +204,111 @@ function readHand(frame, refSpace, handedness) {
 
 async function startXrSession(mode) {
   if (!navigator.xr) { setStatus("WebXR unavailable in this browser."); return; }
-  if (xrSession) { try { await xrSession.end(); } catch (_) {} }
-  const session = await navigator.xr.requestSession(mode, { optionalFeatures: ["local-floor"] });
-  isArMode = mode === "immersive-ar";
-  xrSession = session;
-  const gl = canvas.getContext("webgl2", { xrCompatible: true, alpha: true, antialias: false });
-  await gl.makeXRCompatible();
-  if (renderer) renderer.dispose();
-  renderer = new XrGlRenderer(gl);
-  decoder.resetDecoder();
-  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
-  xrRefSpace = await session.requestReferenceSpace("local-floor");
-  xrRefSpace.onreset = () => { refResetSeq += 1; };
-  sendWs(encodeSessionEvent(generation, isArMode ? 2 : 1));
-  session.onend = () => {
-    if (xrSession === session) {
-      xrSession = null;
-      sendWs(encodeSessionEvent(generation, 5));
+  if (startingXr) throw new Error("XR session transition already in progress");
+  const startWs = ws;
+  const startGen = generation;
+  if (!startWs || startWs.readyState !== WebSocket.OPEN || !startGen) {
+    throw new Error("Not paired with host");
+  }
+  const ensurePaired = (activeSession) => {
+    if (ws !== startWs || generation !== startGen || !generation) {
+      throw new Error("Disconnected during XR startup");
+    }
+    if (activeSession && xrSession !== activeSession) {
+      throw new Error("XR session superseded during startup");
     }
   };
-  session.requestAnimationFrame(onXrFrame);
+  startingXr = true;
+  let session = null;
+  let createdRenderer = null;
+  try {
+    if (xrSession) { try { await xrSession.end(); } catch (_) {} }
+    ensurePaired(null);
+    session = await navigator.xr.requestSession(mode, { optionalFeatures: ["local-floor"] });
+    ensurePaired(null);
+    isArMode = mode === "immersive-ar";
+    xrHidden = false;
+    xrSession = session;
+    session.onend = () => {
+      if (xrSession === session) {
+        xrSession = null;
+        xrRefSpace = null;
+        xrHidden = false;
+        sendWs(encodeSessionEvent(generation, 5));
+      }
+    };
+    session.onvisibilitychange = () => {
+      if (xrSession !== session) return;
+      if (session.visibilityState === "hidden") {
+        if (!xrHidden) {
+          xrHidden = true;
+          sendWs(encodeSessionEvent(generation, 3));
+        }
+      } else if (xrHidden) {
+        xrHidden = false;
+        sendWs(encodeSessionEvent(generation, 4));
+      }
+    };
+    const gl = canvas.getContext("webgl2", { xrCompatible: true, alpha: true, antialias: false });
+    if (!gl) throw new Error("WebGL2 unavailable");
+    await gl.makeXRCompatible();
+    ensurePaired(session);
+    if (renderer) {
+      renderer.dispose();
+      renderer = null;
+    }
+    createdRenderer = new XrGlRenderer(gl);
+    renderer = createdRenderer;
+    resetSessionTracking();
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+    try {
+      xrRefSpace = await session.requestReferenceSpace("local-floor");
+    } catch (_) {
+      ensurePaired(session);
+      xrRefSpace = await session.requestReferenceSpace("local");
+    }
+    ensurePaired(session);
+    xrRefSpace.onreset = () => { refResetSeq += 1; };
+    sendWs(encodeSessionEvent(generation, isArMode ? 2 : 1));
+    session.requestAnimationFrame(onXrFrame);
+  } catch (err) {
+    if (createdRenderer) {
+      createdRenderer.dispose();
+      if (renderer === createdRenderer) renderer = null;
+    }
+    if (session) {
+      if (xrSession === session) {
+        xrSession = null;
+        xrRefSpace = null;
+        xrHidden = false;
+      }
+      session.onend = null;
+      session.onvisibilitychange = null;
+      try { await session.end(); } catch (_) {}
+    }
+    throw err;
+  } finally {
+    startingXr = false;
+  }
+}
+
+function flushAckIfDirty() {
+  if (ackDirty) {
+    ackDirty = false;
+    sendWs(encodeFrameAck(generation, shownFrameSeq, shownTimepoint, shownPlacementSeq, shownMenuSeq));
+  }
 }
 
 function onXrFrame(timeMs, frame) {
   const session = frame.session;
+  if (xrSession !== session) return;
   session.requestAnimationFrame(onXrFrame);
-  const pose = frame.getViewerPose(xrRefSpace);
-  if (!pose || pose.views.length < 2) return;
   decoder.checkWatchdog();
+  const pose = xrRefSpace ? frame.getViewerPose(xrRefSpace) : null;
+  if (!pose || pose.views.length < 2) {
+    flushAckIfDirty();
+    return;
+  }
   const hands = [readHand(frame, xrRefSpace, "left"), readHand(frame, xrRefSpace, "right")];
   const eyes = [0, 1].map((i) => {
     const v = pose.views[i], t = v.transform;
@@ -193,10 +335,7 @@ function onXrFrame(timeMs, frame) {
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
     renderer.renderEye(i, eyes[i], v.transform.inverse.matrix, v.projectionMatrix, hands, overlay, isArMode);
   }
-  if (ackDirty) {
-    ackDirty = false;
-    sendWs(encodeFrameAck(generation, shownFrameSeq, shownTimepoint, shownPlacementSeq, shownMenuSeq));
-  }
+  flushAckIfDirty();
 }
 
 connectBtn.onclick = () => connectWs();

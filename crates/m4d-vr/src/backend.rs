@@ -48,6 +48,8 @@ pub trait VrBackend {
     fn send_stereo_frame(&mut self, packet: StereoFramePacket) -> bool;
     fn can_send_menu(&mut self, now: Instant) -> bool;
     fn acquire_menu_seq(&mut self, now: Instant) -> Option<u32>;
+    fn release_menu_seq(&mut self, seq: u32);
+    fn reset_in_flight(&mut self);
     fn send_menu_texture(
         &mut self,
         menu_seq: u32,
@@ -82,14 +84,11 @@ impl VrBackend for LanVrBackend {
     }
 
     fn active_generation(&self) -> u32 {
-        self.server.active_generation()
+        self.pipeline.generation()
     }
 
     fn poll(&mut self, now: Instant) -> Vec<VrBackendEvent> {
         let mut out = Vec::new();
-        if self.pipeline.check_watchdog(now) {
-            out.push(VrBackendEvent::IdrRequested);
-        }
         for ev in self.server.drain_events() {
             match ev {
                 LanEvent::ClientPaired {
@@ -98,6 +97,9 @@ impl VrBackend for LanVrBackend {
                     supports_hevc,
                     supports_ar,
                 } => {
+                    if generation == 0 || generation == self.pipeline.generation() {
+                        continue;
+                    }
                     self.pipeline.reset_generation(generation);
                     out.push(VrBackendEvent::Paired {
                         generation,
@@ -109,20 +111,25 @@ impl VrBackend for LanVrBackend {
                     });
                 }
                 LanEvent::ClientDisconnected { generation } => {
-                    out.push(VrBackendEvent::Disconnected { generation });
+                    if generation != 0 && generation == self.pipeline.generation() {
+                        self.pipeline.reset_generation(0);
+                        out.push(VrBackendEvent::Disconnected { generation });
+                    }
                 }
                 LanEvent::Message(ClientMessage::PoseInput(p)) => {
-                    out.push(VrBackendEvent::Pose(Box::new(VrPoseSnapshot {
-                        generation: p.generation,
-                        pose_seq: p.pose_seq,
-                        timestamp_us: p.timestamp_us,
-                        mode_ar: p.mode_ar,
-                        head_pos: p.head_pos,
-                        head_rot: p.head_rot,
-                        eyes: p.eyes,
-                        hands: p.hands,
-                        reference_reset_seq: p.reference_reset_seq,
-                    })));
+                    if p.generation != 0 && p.generation == self.pipeline.generation() {
+                        out.push(VrBackendEvent::Pose(Box::new(VrPoseSnapshot {
+                            generation: p.generation,
+                            pose_seq: p.pose_seq,
+                            timestamp_us: p.timestamp_us,
+                            mode_ar: p.mode_ar,
+                            head_pos: p.head_pos,
+                            head_rot: p.head_rot,
+                            eyes: p.eyes,
+                            hands: p.hands,
+                            reference_reset_seq: p.reference_reset_seq,
+                        })));
+                    }
                 }
                 LanEvent::Message(ClientMessage::FrameAck {
                     generation,
@@ -140,16 +147,21 @@ impl VrBackend for LanVrBackend {
                     );
                 }
                 LanEvent::Message(ClientMessage::RequestIdr { generation, .. }) => {
-                    if generation == self.pipeline.generation() {
+                    if generation != 0 && generation == self.pipeline.generation() {
                         self.pipeline.request_idr();
                         out.push(VrBackendEvent::IdrRequested);
                     }
                 }
                 LanEvent::Message(ClientMessage::SessionEvent { generation, kind }) => {
-                    out.push(VrBackendEvent::SessionEvent { generation, kind });
+                    if generation != 0 && generation == self.pipeline.generation() {
+                        out.push(VrBackendEvent::SessionEvent { generation, kind });
+                    }
                 }
                 LanEvent::Message(ClientMessage::PairRequest { .. }) => {}
             }
+        }
+        if self.pipeline.generation() != 0 && self.pipeline.check_watchdog(now) {
+            out.push(VrBackendEvent::IdrRequested);
         }
         out
     }
@@ -175,7 +187,12 @@ impl VrBackend for LanVrBackend {
     }
 
     fn send_stereo_frame(&mut self, packet: StereoFramePacket) -> bool {
-        self.server.send(&ServerMessage::StereoFrame(packet))
+        let gen_id = self.pipeline.generation();
+        if gen_id == 0 || packet.generation != gen_id {
+            return false;
+        }
+        self.server
+            .send_for_generation(gen_id, &ServerMessage::StereoFrame(packet))
     }
 
     fn can_send_menu(&mut self, now: Instant) -> bool {
@@ -186,6 +203,14 @@ impl VrBackend for LanVrBackend {
         self.pipeline.acquire_menu_seq(now)
     }
 
+    fn release_menu_seq(&mut self, seq: u32) {
+        self.pipeline.release_menu_seq(seq);
+    }
+
+    fn reset_in_flight(&mut self) {
+        self.pipeline.reset_in_flight();
+    }
+
     fn send_menu_texture(
         &mut self,
         menu_seq: u32,
@@ -193,24 +218,40 @@ impl VrBackend for LanVrBackend {
         height: u16,
         zstd_rgba8: Vec<u8>,
     ) -> bool {
-        self.server.send(&ServerMessage::MenuTexture {
-            generation: self.pipeline.generation(),
-            menu_seq,
-            width,
-            height,
-            zstd_rgba8,
-        })
+        let gen_id = self.pipeline.generation();
+        self.server.send_for_generation(
+            gen_id,
+            &ServerMessage::MenuTexture {
+                generation: gen_id,
+                menu_seq,
+                width,
+                height,
+                zstd_rgba8,
+            },
+        )
     }
 
     fn send_overlay(&mut self, overlay: SceneOverlayPacket) -> bool {
-        self.server.send(&ServerMessage::SceneOverlay(overlay))
+        let gen_id = self.pipeline.generation();
+        if gen_id == 0 || overlay.generation != gen_id {
+            return false;
+        }
+        self.server
+            .send_for_generation(gen_id, &ServerMessage::SceneOverlay(overlay))
     }
 
     fn send_control(&mut self, kind: u8) -> bool {
-        self.server.send(&ServerMessage::ControlCommand {
-            generation: self.pipeline.generation(),
-            kind,
-        })
+        if kind == crate::lan::protocol::CTRL_DISCONNECT {
+            return self.server.send_control_to_active(kind);
+        }
+        let gen_id = self.pipeline.generation();
+        self.server.send_for_generation(
+            gen_id,
+            &ServerMessage::ControlCommand {
+                generation: gen_id,
+                kind,
+            },
+        )
     }
 
     fn shown_timepoint(&self) -> Option<u32> {

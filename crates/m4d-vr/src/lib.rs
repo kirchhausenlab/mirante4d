@@ -1,5 +1,6 @@
 pub mod authoring;
 pub mod backend;
+mod controller_frame;
 pub mod input;
 pub mod lan;
 pub mod menu;
@@ -37,11 +38,12 @@ pub use session::{FoveationMode, VrCompression, VrPreferences, VrSessionState, V
 pub use slice::{VR_SLICE_ANTI_FLICKER_M, VR_SLICE_TEX_DIM, VrSliceMode, VrSliceRig};
 pub use stereo::{StereoEncodedOutput, StereoFrameRequest, StereoPipeline};
 
+use controller_frame::{StereoDispatchContext, render_and_send_stereo};
 use glam::{DQuat, DVec3, Vec3};
 use m4d_render::{GpuContext, VolumeRenderer};
-use m4d_viewer::{StereoResidencyInput, ViewerSession};
+use m4d_viewer::ViewerSession;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct VrMenuActions {
@@ -59,23 +61,24 @@ pub struct VrTickOutcome {
     pub needs_settle: bool,
 }
 
-struct ActiveVr {
-    backend: Box<dyn VrBackend>,
-    stereo: StereoPipeline,
-    menu: VrMenuSurface,
-    slice: VrSliceRig,
-    input: VrInputRouter,
-    authoring: VrAuthoringState,
-    rig: Option<DatasetRig>,
-    state: VrSessionState,
-    latest_pose: Option<VrPoseSnapshot>,
-    prev_left_menu_btn: bool,
-    last_volume_lod: u32,
-    frame_count: u64,
-    fps_window_start: Instant,
-    fps_window_frames: u32,
-    fps: f32,
-    passthrough_active: bool,
+pub(crate) struct ActiveVr {
+    pub(crate) backend: Box<dyn VrBackend>,
+    pub(crate) stereo: StereoPipeline,
+    pub(crate) menu: VrMenuSurface,
+    pub(crate) slice: VrSliceRig,
+    pub(crate) input: VrInputRouter,
+    pub(crate) authoring: VrAuthoringState,
+    pub(crate) rig: Option<DatasetRig>,
+    pub(crate) state: VrSessionState,
+    pub(crate) latest_pose: Option<VrPoseSnapshot>,
+    pub(crate) prev_left_menu_btn: bool,
+    pub(crate) last_volume_lod: u32,
+    pub(crate) frame_count: u64,
+    pub(crate) fps_window_start: Instant,
+    pub(crate) fps_window_frames: u32,
+    pub(crate) fps: f32,
+    pub(crate) passthrough_active: bool,
+    pub(crate) paired_generation: u32,
 }
 
 pub struct VrController {
@@ -172,6 +175,7 @@ impl VrController {
             fps_window_frames: 0,
             fps: 0.0,
             passthrough_active: false,
+            paired_generation: 0,
         });
         Ok(pairing)
     }
@@ -202,6 +206,7 @@ impl VrController {
             fps_window_frames: 0,
             fps: 0.0,
             passthrough_active: false,
+            paired_generation: 0,
         });
         Ok(())
     }
@@ -257,7 +262,12 @@ impl VrController {
         let events = act.backend.poll(now);
         for ev in events {
             match ev {
-                VrBackendEvent::Paired { caps, .. } => {
+                VrBackendEvent::Paired { generation, caps } => {
+                    act.authoring.cancel_active(session);
+                    act.paired_generation = generation;
+                    act.latest_pose = None;
+                    act.passthrough_active = false;
+                    act.prev_left_menu_btn = false;
                     act.stereo
                         .set_client_caps(caps.supports_h264, caps.supports_hevc);
                     act.state = VrSessionState::Connecting;
@@ -266,14 +276,25 @@ impl VrController {
                     act.stereo.force_idr();
                     status_changed = true;
                 }
-                VrBackendEvent::Disconnected { .. } => {
+                VrBackendEvent::Disconnected { generation } => {
+                    if generation != 0
+                        && act.paired_generation != 0
+                        && generation != act.paired_generation
+                    {
+                        continue;
+                    }
                     act.authoring.cancel_active(session);
+                    act.paired_generation = 0;
                     act.state = VrSessionState::Pairing;
                     act.latest_pose = None;
                     act.passthrough_active = false;
+                    act.prev_left_menu_btn = false;
                     status_changed = true;
                 }
                 VrBackendEvent::Pose(pose) => {
+                    if act.paired_generation != 0 && pose.generation != act.paired_generation {
+                        continue;
+                    }
                     if act.state != VrSessionState::Active {
                         act.state = VrSessionState::Active;
                         status_changed = true;
@@ -281,45 +302,65 @@ impl VrController {
                     act.passthrough_active = pose.mode_ar;
                     act.latest_pose = Some(*pose);
                 }
-                VrBackendEvent::SessionEvent { kind, .. } => match kind {
-                    1 => {
-                        act.state = VrSessionState::Active;
-                        act.passthrough_active = false;
-                        act.menu.force_reupload();
-                        act.backend.request_idr();
-                        act.stereo.force_idr();
-                        status_changed = true;
+                VrBackendEvent::SessionEvent { generation, kind } => {
+                    if act.paired_generation != 0 && generation != act.paired_generation {
+                        continue;
                     }
-                    2 => {
-                        act.state = VrSessionState::Active;
-                        act.passthrough_active = true;
-                        act.menu.force_reupload();
-                        act.backend.request_idr();
-                        act.stereo.force_idr();
-                        status_changed = true;
+                    match kind {
+                        1 => {
+                            act.authoring.cancel_active(session);
+                            act.state = VrSessionState::Active;
+                            act.passthrough_active = false;
+                            act.backend.reset_in_flight();
+                            act.menu.force_reupload();
+                            act.stereo.force_idr();
+                            status_changed = true;
+                        }
+                        2 => {
+                            act.authoring.cancel_active(session);
+                            act.state = VrSessionState::Active;
+                            act.passthrough_active = true;
+                            act.backend.reset_in_flight();
+                            act.menu.force_reupload();
+                            act.stereo.force_idr();
+                            status_changed = true;
+                        }
+                        3 => {
+                            act.authoring.cancel_active(session);
+                            act.state = VrSessionState::Suspended;
+                            act.latest_pose = None;
+                            act.backend.reset_in_flight();
+                            status_changed = true;
+                        }
+                        4 => {
+                            act.state = VrSessionState::Active;
+                            act.backend.reset_in_flight();
+                            act.menu.force_reupload();
+                            act.stereo.force_idr();
+                            status_changed = true;
+                        }
+                        5 => {
+                            act.authoring.cancel_active(session);
+                            act.state = VrSessionState::Connecting;
+                            act.latest_pose = None;
+                            act.backend.reset_in_flight();
+                            status_changed = true;
+                        }
+                        _ => {}
                     }
-                    3 => {
-                        act.state = VrSessionState::Suspended;
-                        status_changed = true;
-                    }
-                    4 => {
-                        act.state = VrSessionState::Active;
-                        act.menu.force_reupload();
-                        act.backend.request_idr();
-                        act.stereo.force_idr();
-                        status_changed = true;
-                    }
-                    5 => {
-                        act.state = VrSessionState::Connecting;
-                        act.latest_pose = None;
-                        status_changed = true;
-                    }
-                    _ => {}
-                },
+                }
                 VrBackendEvent::IdrRequested => {
                     act.stereo.force_idr();
                 }
             }
+        }
+
+        if matches!(act.state, VrSessionState::Suspended) {
+            return VrTickOutcome {
+                status_changed,
+                return_to_desktop_requested: false,
+                needs_settle: false,
+            };
         }
 
         let Some(pose) = act.latest_pose.clone() else {
@@ -400,8 +441,13 @@ impl VrController {
             && let Some(menu_seq) = act.backend.acquire_menu_seq(now)
         {
             let sz = act.menu.size();
-            act.backend
-                .send_menu_texture(menu_seq, sz[0] as u16, sz[1] as u16, zstd_rgba8);
+            if !act
+                .backend
+                .send_menu_texture(menu_seq, sz[0] as u16, sz[1] as u16, zstd_rgba8)
+            {
+                act.backend.release_menu_seq(menu_seq);
+                act.menu.force_reupload();
+            }
         }
 
         if actions.reset_placement {
@@ -475,188 +521,20 @@ impl VrController {
         });
         act.backend.send_overlay(overlay);
 
-        if !act.backend.can_send_stereo(now) {
-            return VrTickOutcome {
-                status_changed,
-                return_to_desktop_requested: false,
-                needs_settle: act.stereo.needs_settle_redraw(now),
-            };
-        }
-
-        let (fov_strength, fov_overscan) = match self.prefs.foveation {
-            FoveationMode::Strong => (FOVEATION_STRONG_STRENGTH, FOVEATION_STRONG_OVERSCAN),
-            FoveationMode::Off => (0.0, 1.0),
-        };
-        let fov_centers = [
-            project_head_forward_ndc(head_rot, &pose.eyes[0], f64::from(fov_overscan)),
-            project_head_forward_ndc(head_rot, &pose.eyes[1], f64::from(fov_overscan)),
-        ];
-        let eye_foveation = [
-            m4d_render::FoveationParams {
-                strength: fov_strength,
-                center_ndc: fov_centers[0],
-            },
-            m4d_render::FoveationParams {
-                strength: fov_strength,
-                center_ndc: fov_centers[1],
-            },
-        ];
-
-        let eye_size = act.stereo.desired_eye_size(motion_active, now);
-        let eye_views = [
-            rig.eye_to_camera_view(&pose.eyes[0], eye_size, f64::from(fov_overscan)),
-            rig.eye_to_camera_view(&pose.eyes[1], eye_size, f64::from(fov_overscan)),
-        ];
-
-        let vr_slice_plane = if act.slice.mode().shows_slice_quad() {
-            Some(act.slice.to_slice_plane(rig))
-        } else {
-            None
-        };
-
-        let res_report = session.step_stereo_residency(
-            gpu,
-            renderer,
-            &StereoResidencyInput {
-                eye_views: [&eye_views[0], &eye_views[1]],
-                vr_slice_plane: vr_slice_plane.as_ref(),
-                defer_tail_upload: motion_active,
-                now,
-                upload_budget: Duration::from_millis(3),
-            },
-        );
-        act.last_volume_lod = res_report.volume_lod;
-
-        let Some(frame_seq) = act.backend.acquire_stereo_seq(now) else {
-            return VrTickOutcome {
-                status_changed,
-                return_to_desktop_requested: false,
-                needs_settle: act.stereo.needs_settle_redraw(now),
-            };
-        };
-        let force_idr = act.backend.take_pending_idr();
-        let mut vparams = session.state().volume_params;
-        vparams.clip = session.state().effective_3d_clip();
-        vparams.focus_box = session.state().visible_focus_box();
-        vparams.clip_plane = act.slice.clip_plane_world(rig);
-        if vparams.lighting.tied_to_camera {
-            let head_fwd_ds = rig.room_dir_to_dataset(head_rot * DVec3::NEG_Z);
-            vparams.lighting.world_direction_override = Some([
-                (-head_fwd_ds.x) as f32,
-                (-head_fwd_ds.y) as f32,
-                (-head_fwd_ds.z) as f32,
-            ]);
-        } else {
-            let room_light = DVec3::new(0.25, 0.90, 0.35).normalize();
-            let ds_light = rig.room_dir_to_dataset(room_light);
-            vparams.lighting.world_direction_override =
-                Some([ds_light.x as f32, ds_light.y as f32, ds_light.z as f32]);
-        }
-
-        let ch_count = session.state().channels.len() as u32;
-        let mut slice_planes_3d = Vec::new();
-        if let Some(sp) = vr_slice_plane {
-            let slice_lod = res_report.slice_lod.unwrap_or(res_report.volume_lod);
-            act.slice.render_slice_texture(
+        render_and_send_stereo(
+            act,
+            StereoDispatchContext {
                 gpu,
+                session,
                 renderer,
-                &m4d_render::SliceRenderArgs {
-                    manifest: session.manifest(),
-                    plane: &sp,
-                    lod: slice_lod,
-                    channel_count: ch_count,
-                    filtering: session.state().slice_filtering,
-                    bg_srgb: [0.02, 0.025, 0.03],
-                },
-            );
-            slice_planes_3d.push(act.slice.slice_plane_3d(sp));
-        }
-        let frame_tris_l = act.slice.build_frame_triangles(rig, &eye_views[0]);
-        let frame_tris_r = act.slice.build_frame_triangles(rig, &eye_views[1]);
-        let (track_lines, track_spheres) = session.annotations().build_track_geometry(
-            res_report.displayed_timepoint,
-            session.pulse_phase_secs(now),
-        );
-        let mut extra_lines = session.overlay_lines_for_3d();
-        extra_lines.extend(track_lines);
-
-        let encoded = match act.stereo.render_and_encode(
-            gpu,
-            renderer,
-            &StereoFrameRequest {
-                manifest: session.manifest(),
-                eye_views: [&eye_views[0], &eye_views[1]],
-                eye_foveation,
-                lod: res_report.volume_lod,
-                channel_count: ch_count,
-                params: &vparams,
-                extra_lines: &extra_lines,
-                eye_opaque_triangles: [&frame_tris_l, &frame_tris_r],
-                track_spheres: &track_spheres,
-                slice_planes_3d: &slice_planes_3d,
-                hover: authoring_outcome.hover.as_ref(),
-                passthrough: act.passthrough_active,
-                force_idr,
+                pose: &pose,
+                head_rot,
+                prefs: self.prefs,
+                authoring_outcome: &authoring_outcome,
                 motion_active,
                 now,
+                status_changed,
             },
-        ) {
-            Ok(enc) => enc,
-            Err(err) => {
-                act.backend.release_stereo_seq(frame_seq);
-                act.state = VrSessionState::Fault(err.to_string());
-                return VrTickOutcome {
-                    status_changed: true,
-                    return_to_desktop_requested: false,
-                    needs_settle: false,
-                };
-            }
-        };
-
-        let mut flags = 0u8;
-        if encoded.is_keyframe {
-            flags |= FRAME_FLAG_KEYFRAME;
-        }
-        if act.passthrough_active {
-            flags |= FRAME_FLAG_PASSTHROUGH;
-        }
-        if fov_strength > 0.001 {
-            flags |= FRAME_FLAG_FOVEATED;
-        }
-        let packet = StereoFramePacket {
-            generation: act.backend.active_generation(),
-            frame_seq,
-            timepoint: res_report.displayed_timepoint,
-            placement_seq: rig.placement_seq(),
-            codec: encoded.codec_tag,
-            flags,
-            eye_width: encoded.eye_width as u16,
-            eye_height: encoded.eye_height as u16,
-            foveation_strength: fov_strength,
-            foveation_overscan: fov_overscan,
-            foveation_centers: fov_centers,
-            source_eyes: pose.eyes,
-            video_payload: encoded.video_payload,
-            alpha_payload: encoded.alpha_payload,
-        };
-        if !act.backend.send_stereo_frame(packet) {
-            act.backend.release_stereo_seq(frame_seq);
-        }
-        act.frame_count += 1;
-        act.fps_window_frames += 1;
-        let dt = now
-            .saturating_duration_since(act.fps_window_start)
-            .as_secs_f32();
-        if dt >= 0.5 {
-            act.fps = (act.fps_window_frames as f32) / dt;
-            act.fps_window_frames = 0;
-            act.fps_window_start = now;
-            status_changed = true;
-        }
-        VrTickOutcome {
-            status_changed,
-            return_to_desktop_requested: false,
-            needs_settle: act.stereo.needs_settle_redraw(now),
-        }
+        )
     }
 }

@@ -188,10 +188,13 @@ export class XrGlRenderer {
     }
     this.hasStereo = false; this.hasAlphaTex = false; this.hasMenu = false;
     this.stereoMeta = null; this.visScale = [1, 1];
+    this.disposed = false;
     this.loadControllerMeshes();
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
     const gl = this.gl;
     for (const p of [this.reprojProg, this.meshProg, this.quadProg]) gl.deleteProgram(p);
     for (const t of [this.stereoTex, this.alphaTex, this.menuTex]) gl.deleteTexture(t);
@@ -213,9 +216,12 @@ export class XrGlRenderer {
 
   async loadControllerMeshes() {
     try {
-      const buf = await (await fetch("/controllers.bin")).arrayBuffer();
+      const resp = await fetch("/controllers.bin");
+      if (!resp.ok || this.disposed) return;
+      const buf = await resp.arrayBuffer();
+      if (this.disposed) return;
       const dv = new DataView(buf);
-      if (dv.getUint32(0, true) !== 0x4d43344d) return;
+      if (buf.byteLength < 24 || dv.getUint32(0, true) !== 0x4d43344d) return;
       const lv = dv.getUint32(8, true), li = dv.getUint32(12, true);
       const rv = dv.getUint32(16, true), ri = dv.getUint32(20, true);
       let o = 24;
@@ -224,12 +230,14 @@ export class XrGlRenderer {
       if (o % 4) o += 4 - (o % 4);
       const rV = new Float32Array(buf, o, rv * 6); o += rv * 24;
       const rI = new Uint16Array(buf, o, ri);
+      if (this.disposed) return;
       this.ctrlMeshes[0] = uploadIndexedMesh(this.gl, lV, lI);
       this.ctrlMeshes[1] = uploadIndexedMesh(this.gl, rV, rI);
     } catch (_) {}
   }
 
   uploadStereo({ meta, rgba, videoFrame, alpha }) {
+    if (this.disposed) return;
     const gl = this.gl, w = meta.eyeWidth * 2, h = meta.eyeHeight;
     gl.bindTexture(gl.TEXTURE_2D, this.stereoTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -253,6 +261,7 @@ export class XrGlRenderer {
   }
 
   uploadMenu({ width, height, rgba }) {
+    if (this.disposed) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.menuTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -262,6 +271,7 @@ export class XrGlRenderer {
   }
 
   renderEye(eyeIdx, curEye, viewMat, projMat, hands, overlay, isAr) {
+    if (this.disposed) return;
     const gl = this.gl, vp = mat4Mul(projMat, viewMat);
     if (this.hasStereo && this.stereoMeta) {
       const m = this.stereoMeta, srcEye = m.sourceEyes[eyeIdx], ur = this.uReproj;
