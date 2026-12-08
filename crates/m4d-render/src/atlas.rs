@@ -399,18 +399,20 @@ impl ScalarAtlas {
         Ok(slot)
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, gpu: &GpuContext) {
         self.resident.clear();
         self.lru.clear();
         self.clock = 0;
         self.pinned.clear();
         self.free_slots.clear();
+        self.mask_pool.clear_all_headers(gpu);
         self.mask_pool.reset_free_slots();
         for page in (0..self.pages.len() as u32).rev() {
             for slot in (0..self.layout.slots_per_page).rev() {
                 self.free_slots.push((page, slot));
             }
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn release_evicted_mask(&mut self, gpu: &GpuContext, evicted: ResidentSlot) {

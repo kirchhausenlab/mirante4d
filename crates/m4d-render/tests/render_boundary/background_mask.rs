@@ -680,6 +680,6 @@ fn mask_pool_grows_and_reclaims_slots_across_eviction_and_resize() {
         assert!(s.mask_slot.is_some());
     }
     assert!(atlas.resident_count() <= cap);
-    atlas.clear();
+    atlas.clear(gpu);
     assert_eq!(atlas.resident_count(), 0);
 }

@@ -2,6 +2,7 @@ use crate::context::{GpuContext, RenderError};
 use crate::nv12::read_staging_buffer;
 use crate::profiler::GpuPassTimer;
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -55,7 +56,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub struct R8AlphaPackPass {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    uniform_buf: wgpu::Buffer,
 }
 
 impl R8AlphaPackPass {
@@ -130,17 +130,7 @@ impl R8AlphaPackPass {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("r8-alpha-pack-u"),
-            size: std::mem::size_of::<AlphaPackParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            bgl,
-            pipeline,
-            uniform_buf,
-        }
+        Self { bgl, pipeline }
     }
 
     pub fn byte_size(total_width: u32, height: u32) -> u64 {
@@ -183,15 +173,20 @@ impl R8AlphaPackPass {
             total_width: total_w,
             stereo_sbs: 1,
         };
-        gpu.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&params));
+        let uniform_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("r8-alpha-pack-u"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("r8-alpha-pack-bg"),
             layout: &self.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

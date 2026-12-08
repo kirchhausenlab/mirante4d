@@ -2,6 +2,7 @@ mod background_mask;
 mod goldens;
 mod pipelines;
 mod precision_and_atlas;
+mod resource_lifecycle;
 mod stereo_and_clip;
 
 use m4d_format::{BrickKey, PackageReader};

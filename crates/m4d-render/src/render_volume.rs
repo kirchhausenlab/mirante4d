@@ -142,7 +142,7 @@ impl VolumeRenderer {
             });
             pass2.set_pipeline(vol_pipeline);
             pass2.set_bind_group(0, cache.atlas_bg.as_ref().unwrap(), &[]);
-            pass2.set_bind_group(1, &cache.volume_bgs[vol_bg_idx].1, &[]);
+            pass2.set_bind_group(1, &cache.volume_bgs[vol_bg_idx].bg, &[]);
             pass2.set_bind_group(2, cache.label_bg.as_ref().unwrap(), &[]);
             pass2.dispatch_workgroups(sz[0].div_ceil(8), sz[1].div_ceil(8), 1);
         }
@@ -249,13 +249,16 @@ impl VolumeRenderer {
         geom_color_view: &wgpu::TextureView,
         geom_depth_view: &wgpu::TextureView,
     ) -> usize {
+        let scalar_gen = cache.scalar_dir.generation();
+        let label_gen = cache.label_dir.generation();
+        cache.volume_bgs.retain(|entry| {
+            entry.alive.load(std::sync::atomic::Ordering::Acquire)
+                && entry.key.1 == scalar_gen
+                && entry.key.2 == label_gen
+        });
         let vol_out_view = target.volume_cache_view().unwrap_or(target.color_view());
-        let vol_bg_key = (
-            target.unique_id(),
-            cache.scalar_dir.generation(),
-            cache.label_dir.generation(),
-        );
-        if let Some(pos) = cache.volume_bgs.iter().position(|(k, _)| *k == vol_bg_key) {
+        let vol_bg_key = (target.unique_id(), scalar_gen, label_gen);
+        if let Some(pos) = cache.volume_bgs.iter().position(|e| e.key == vol_bg_key) {
             return pos;
         }
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -291,7 +294,11 @@ impl VolumeRenderer {
         if cache.volume_bgs.len() >= 8 {
             cache.volume_bgs.remove(0);
         }
-        cache.volume_bgs.push((vol_bg_key, bg));
+        cache.volume_bgs.push(crate::renderer::VolumeBgEntry {
+            key: vol_bg_key,
+            alive: target.alive_flag(),
+            bg,
+        });
         cache.volume_bgs.len() - 1
     }
 
@@ -350,6 +357,10 @@ impl VolumeRenderer {
                 }));
                 slot.bg_key = sp.texture_id;
             }
+        }
+        for slot in &mut cache.sp3d_slots[sp3d_count..] {
+            slot.bg = None;
+            slot.bg_key = 0;
         }
 
         let line_bytes = cache.line_vbuf.upload(gpu, "geom-lines", &line_verts);

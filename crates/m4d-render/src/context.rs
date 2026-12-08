@@ -114,6 +114,18 @@ impl GpuContext {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
         let adapter_limits = adapter.limits();
+        if adapter_limits.max_storage_buffers_per_shader_stage < 8 {
+            return Err(RenderError::DeviceCreation(format!(
+                "adapter '{}' supports only {} storage buffers per shader stage (need at least 8)",
+                info.name, adapter_limits.max_storage_buffers_per_shader_stage
+            )));
+        }
+        if adapter_limits.max_sampled_textures_per_shader_stage < 14 {
+            return Err(RenderError::DeviceCreation(format!(
+                "adapter '{}' supports only {} sampled textures per shader stage (need at least 14)",
+                info.name, adapter_limits.max_sampled_textures_per_shader_stage
+            )));
+        }
         let limits = wgpu::Limits {
             max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(16384),
             max_texture_dimension_3d: adapter_limits.max_texture_dimension_3d.min(2048),
@@ -192,7 +204,23 @@ impl GpuContext {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let unpadded_bytes_per_row = width * 4;
+        if width == 0 || height == 0 {
+            return Err(RenderError::Readback(
+                "cannot readback zero-sized texture".to_string(),
+            ));
+        }
+        if width > texture.width() || height > texture.height() {
+            return Err(RenderError::Readback(format!(
+                "readback dimensions {}x{} exceed texture {}x{}",
+                width,
+                height,
+                texture.width(),
+                texture.height()
+            )));
+        }
+        let unpadded_bytes_per_row = width
+            .checked_mul(4)
+            .ok_or_else(|| RenderError::Readback("readback row stride overflow".to_string()))?;
         let padded_bytes_per_row = align_bytes_per_row(unpadded_bytes_per_row);
         let buffer_size = u64::from(padded_bytes_per_row) * u64::from(height);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -235,17 +263,32 @@ impl GpuContext {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::Wait {
+        if let Err(e) = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
-        });
-        rx.recv()
-            .map_err(|e| RenderError::Readback(e.to_string()))?
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        }) {
+            staging.unmap();
+            return Err(RenderError::Readback(e.to_string()));
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                staging.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+            Err(e) => {
+                staging.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+        }
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mapped = match slice.get_mapped_range() {
+            Ok(m) => m,
+            Err(e) => {
+                staging.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+        };
         let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
         for row in 0..height as usize {
             let start = row * padded_bytes_per_row as usize;
@@ -307,6 +350,12 @@ fn request_best_adapter(
         }
         if let Some(surface) = compatible_surface
             && !adapter.is_surface_supported(surface)
+        {
+            continue;
+        }
+        let lim = adapter.limits();
+        if lim.max_storage_buffers_per_shader_stage < 8
+            || lim.max_sampled_textures_per_shader_stage < 14
         {
             continue;
         }

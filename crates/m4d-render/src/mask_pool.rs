@@ -141,6 +141,14 @@ impl MaskPool {
         }
     }
 
+    pub(crate) fn clear_all_headers(&self, gpu: &GpuContext) {
+        if self.initialized {
+            let zero_header = vec![0u32; self.header_words as usize];
+            gpu.queue
+                .write_buffer(&self.buffer, 0, bytemuck::cast_slice(&zero_header));
+        }
+    }
+
     pub(crate) fn reset_free_slots(&mut self) {
         self.free_slots.clear();
         for s in (0..self.capacity_slots).rev() {

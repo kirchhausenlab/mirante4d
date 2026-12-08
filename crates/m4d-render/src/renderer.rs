@@ -17,6 +17,8 @@ use bytemuck::{Pod, Zeroable};
 use m4d_format::{IntensityType, Manifest};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub struct SliceRenderArgs<'a> {
     pub manifest: &'a Manifest,
@@ -76,12 +78,18 @@ pub(crate) struct Sp3dSlot {
     pub bg: Option<wgpu::BindGroup>,
 }
 
+pub(crate) struct VolumeBgEntry {
+    pub key: (u64, u64, u64),
+    pub alive: Arc<AtomicBool>,
+    pub bg: wgpu::BindGroup,
+}
+
 pub(crate) struct RenderCache {
     atlas_key: (u64, u64, u64),
     pub atlas_bg: Option<wgpu::BindGroup>,
     label_key: u64,
     pub label_bg: Option<wgpu::BindGroup>,
-    pub volume_bgs: Vec<((u64, u64, u64), wgpu::BindGroup)>,
+    pub volume_bgs: Vec<VolumeBgEntry>,
     pub sp3d_slots: Vec<Sp3dSlot>,
     pub scalar_dir: DirectBrickDir,
     pub label_dir: DirectLabelDir,
@@ -288,7 +296,28 @@ impl VolumeRenderer {
         gpu: &GpuContext,
         new_budget_bytes: u64,
     ) -> Result<bool, RenderError> {
-        self.atlas.resize_budget(gpu, new_budget_bytes)
+        let rebuilt = self.atlas.resize_budget(gpu, new_budget_bytes)?;
+        if rebuilt {
+            self.page_table.rebuild(gpu, &[]);
+            let cache = self.cache.get_mut();
+            cache.atlas_bg = None;
+            cache.atlas_key = (0, 0, 0);
+            cache
+                .volume_bgs
+                .retain(|e| e.alive.load(std::sync::atomic::Ordering::Acquire));
+        }
+        Ok(rebuilt)
+    }
+
+    pub fn has_atlas_bind_group(&self) -> bool {
+        self.cache.borrow().atlas_bg.is_some()
+    }
+
+    pub fn cached_bind_group_counts(&self) -> (usize, usize) {
+        let cache = self.cache.borrow();
+        let vol = cache.volume_bgs.len();
+        let sp3d = cache.sp3d_slots.iter().filter(|s| s.bg.is_some()).count();
+        (vol, sp3d)
     }
 
     pub fn update_page_table(&mut self, gpu: &GpuContext, entries: &[PageTableEntry]) {
@@ -364,6 +393,9 @@ impl VolumeRenderer {
         self.write_label_uniforms(gpu, label_lod);
 
         let mut cache = self.cache.borrow_mut();
+        cache
+            .volume_bgs
+            .retain(|e| e.alive.load(std::sync::atomic::Ordering::Acquire));
         self.ensure_atlas_bg(gpu, &mut cache);
         self.ensure_label_bg(gpu, &mut cache);
 

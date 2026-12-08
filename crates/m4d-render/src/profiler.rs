@@ -75,7 +75,8 @@ impl GpuPassTimer {
         &mut self,
         gpu: &GpuContext,
     ) -> Result<Vec<(&'static str, f64)>, RenderError> {
-        let pass_count = self.passes.len() as u32;
+        let passes = std::mem::take(&mut self.passes);
+        let pass_count = passes.len() as u32;
         if pass_count == 0 {
             return Ok(Vec::new());
         }
@@ -95,37 +96,49 @@ impl GpuPassTimer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = gpu.device.poll(wgpu::PollType::Wait {
+        if let Err(e) = gpu.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
-        });
-        rx.recv()
-            .map_err(|e| RenderError::Readback(e.to_string()))?
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        }) {
+            self.staging_buf.unmap();
+            return Err(RenderError::Readback(e.to_string()));
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.staging_buf.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+            Err(e) => {
+                self.staging_buf.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+        }
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mapped = match slice.get_mapped_range() {
+            Ok(m) => m,
+            Err(e) => {
+                self.staging_buf.unmap();
+                return Err(RenderError::Readback(e.to_string()));
+            }
+        };
         let timestamps: &[u64] = bytemuck::cast_slice(&mapped);
-        let mut out = Vec::with_capacity(self.passes.len());
-        for &(label, s, e) in &self.passes {
+        let mut out = Vec::with_capacity(passes.len());
+        for &(label, s, e) in &passes {
             let ticks = timestamps[e as usize].saturating_sub(timestamps[s as usize]);
             let ms = (ticks as f64) * self.timestamp_period_ns / 1_000_000.0;
             out.push((label, ms));
         }
         drop(mapped);
         self.staging_buf.unmap();
-        self.passes.clear();
         Ok(out)
     }
 
     fn alloc_pair(&mut self, label: &'static str) -> Option<(u32, u32)> {
         let idx = self.passes.len() as u32;
-        assert!(
-            idx < self.max_passes,
-            "GpuPassTimer capacity ({}) exceeded while recording pass `{label}`",
-            self.max_passes
-        );
+        if idx >= self.max_passes {
+            return None;
+        }
         let begin = idx * 2;
         let end = begin + 1;
         self.passes.push((label, begin, end));

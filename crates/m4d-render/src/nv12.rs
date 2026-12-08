@@ -1,6 +1,7 @@
 use crate::context::{GpuContext, RenderError};
 use crate::profiler::GpuPassTimer;
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
 struct Nv12Dispatch<'a> {
     left_view: &'a wgpu::TextureView,
@@ -128,7 +129,6 @@ impl Nv12OutputBuffer {
 pub struct RgbaToNv12Pass {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    uniform_buf: wgpu::Buffer,
 }
 
 impl RgbaToNv12Pass {
@@ -203,17 +203,7 @@ impl RgbaToNv12Pass {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rgba-to-nv12-u"),
-            size: std::mem::size_of::<Nv12Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            bgl,
-            pipeline,
-            uniform_buf,
-        }
+        Self { bgl, pipeline }
     }
 
     pub fn nv12_byte_size(total_width: u32, height: u32) -> u64 {
@@ -305,15 +295,20 @@ impl RgbaToNv12Pass {
             total_width: d.total_width,
             stereo_sbs: u32::from(d.stereo_sbs),
         };
-        gpu.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&params));
+        let uniform_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rgba-to-nv12-u"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rgba-to-nv12-bg"),
             layout: &self.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -456,13 +451,28 @@ pub fn read_staging_buffer(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .map_err(|e| RenderError::Readback(e.to_string()))?
-        .map_err(|e| RenderError::Readback(e.to_string()))?;
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|e| RenderError::Readback(e.to_string()))?;
+    if let Err(e) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+        staging_buf.unmap();
+        return Err(RenderError::Readback(e.to_string()));
+    }
+    match rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            staging_buf.unmap();
+            return Err(RenderError::Readback(e.to_string()));
+        }
+        Err(e) => {
+            staging_buf.unmap();
+            return Err(RenderError::Readback(e.to_string()));
+        }
+    }
+    let mapped = match slice.get_mapped_range() {
+        Ok(m) => m,
+        Err(e) => {
+            staging_buf.unmap();
+            return Err(RenderError::Readback(e.to_string()));
+        }
+    };
     let out = mapped.to_vec();
     drop(mapped);
     staging_buf.unmap();

@@ -2,12 +2,14 @@ use crate::context::{GpuContext, RenderError};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_TARGET_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct OffscreenTarget {
     id: u64,
+    alive: Arc<AtomicBool>,
     width: u32,
     height: u32,
     color_texture: wgpu::Texture,
@@ -39,8 +41,9 @@ impl OffscreenTarget {
         with_geom_buffers: bool,
         with_hover_cache: bool,
     ) -> Result<Self, RenderError> {
-        let w = width.max(1);
-        let h = height.max(1);
+        let max_dim = gpu.capabilities.max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
         let color_texture = create_color_texture(gpu, w, h)?;
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let (volume_cache_texture, volume_cache_view) = if with_geom_buffers && with_hover_cache {
@@ -62,6 +65,7 @@ impl OffscreenTarget {
             };
         Ok(Self {
             id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
+            alive: Arc::new(AtomicBool::new(true)),
             width: w,
             height: h,
             color_texture,
@@ -81,14 +85,19 @@ impl OffscreenTarget {
         self.id
     }
 
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
+    }
+
     pub fn ensure_size(
         &mut self,
         gpu: &GpuContext,
         width: u32,
         height: u32,
     ) -> Result<bool, RenderError> {
-        let w = width.max(1);
-        let h = height.max(1);
+        let max_dim = gpu.capabilities.max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
         if self.width == w && self.height == h {
             return Ok(false);
         }
@@ -197,6 +206,12 @@ fn create_geom_color_texture(
             view_formats: &[],
         })
     })
+}
+
+impl Drop for OffscreenTarget {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
 }
 
 fn create_geom_depth_texture(

@@ -77,8 +77,9 @@ pub struct LabelAtlas {
     pages: Vec<(wgpu::Texture, wgpu::TextureView)>,
     dummy_view: wgpu::TextureView,
     free_slots: Vec<(u32, u32)>,
-    resident: HashMap<BrickKey, (u32, u32)>,
-    lru: VecDeque<BrickKey>,
+    resident: HashMap<BrickKey, ((u32, u32), u64)>,
+    lru: VecDeque<(BrickKey, u64)>,
+    clock: u64,
     page_table: GpuPageTable,
     palette_buffer: wgpu::Buffer,
     active_channel: u32,
@@ -124,6 +125,7 @@ impl LabelAtlas {
             free_slots: Vec::new(),
             resident: HashMap::new(),
             lru: VecDeque::new(),
+            clock: 0,
             page_table,
             palette_buffer,
             active_channel: 0,
@@ -216,6 +218,10 @@ impl LabelAtlas {
             .write_buffer(&self.palette_buffer, 0, bytemuck::cast_slice(&table));
     }
 
+    pub fn is_resident(&self, key: BrickKey) -> bool {
+        self.resident.contains_key(&key)
+    }
+
     pub fn upload_chunk(
         &mut self,
         gpu: &GpuContext,
@@ -226,20 +232,27 @@ impl LabelAtlas {
         assert_eq!(voxels_u16.len(), expected);
         let is_empty = voxels_u16.iter().all(|&v| v == 0);
         if is_empty {
-            if let Some(slot) = self.resident.remove(&key) {
+            if let Some((slot, _)) = self.resident.remove(&key) {
                 self.free_slots.push(slot);
             }
             return Ok(());
         }
 
-        let (page, local_slot) = if let Some(&slot) = self.resident.get(&key) {
-            slot
-        } else {
-            let slot = self.acquire_slot(gpu)?;
-            self.resident.insert(key, slot);
-            self.lru.push_back(key);
-            slot
-        };
+        let (page, local_slot) =
+            if let Some(&mut (slot, ref mut stamp)) = self.resident.get_mut(&key) {
+                self.clock = self.clock.wrapping_add(1);
+                *stamp = self.clock;
+                self.lru.push_back((key, self.clock));
+                self.maybe_compact_lru();
+                slot
+            } else {
+                let slot = self.acquire_slot(gpu)?;
+                self.clock = self.clock.wrapping_add(1);
+                self.resident.insert(key, (slot, self.clock));
+                self.lru.push_back((key, self.clock));
+                self.maybe_compact_lru();
+                slot
+            };
 
         let origin = self.layout.slot_origin_texels(local_slot);
         let bytes: &[u8] = bytemuck::cast_slice(voxels_u16);
@@ -271,7 +284,7 @@ impl LabelAtlas {
 
     pub fn rebuild_page_table(&mut self, gpu: &GpuContext, t: u32, channel: u32) {
         let mut entries = Vec::new();
-        for (&key, &(page, slot)) in &self.resident {
+        for (&key, &((page, slot), _)) in &self.resident {
             if key.t == t && key.c == channel {
                 entries.push(PageTableEntry {
                     bx: key.bx,
@@ -291,6 +304,7 @@ impl LabelAtlas {
     pub fn clear(&mut self, gpu: &GpuContext) {
         self.resident.clear();
         self.lru.clear();
+        self.clock = 0;
         self.free_slots.clear();
         for p in 0..self.pages.len() {
             for s in (0..self.layout.slots_per_page).rev() {
@@ -301,13 +315,23 @@ impl LabelAtlas {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    fn maybe_compact_lru(&mut self) {
+        let threshold = self.resident.len().saturating_mul(4).max(1024);
+        if self.lru.len() <= threshold {
+            return;
+        }
+        let resident = &self.resident;
+        self.lru
+            .retain(|(k, stamp)| resident.get(k).is_some_and(|&(_, cur)| cur == *stamp));
+    }
+
     fn acquire_slot(&mut self, gpu: &GpuContext) -> Result<(u32, u32), RenderError> {
         if let Some(slot) = self.free_slots.pop() {
             return Ok(slot);
         }
         if self.pages.len() < self.layout.max_pages {
             let page_idx = self.pages.len() as u32;
-            let tex = gpu.try_allocate("label-atlas-page", || {
+            let alloc = gpu.try_allocate("label-atlas-page", || {
                 gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("label-atlas-page"),
                     size: wgpu::Extent3d {
@@ -322,17 +346,30 @@ impl LabelAtlas {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 })
-            })?;
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.pages.push((tex, view));
-            self.generation = self.generation.wrapping_add(1);
-            for s in (1..self.layout.slots_per_page).rev() {
-                self.free_slots.push((page_idx, s));
+            });
+            match alloc {
+                Ok(tex) => {
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.pages.push((tex, view));
+                    self.generation = self.generation.wrapping_add(1);
+                    for s in (1..self.layout.slots_per_page).rev() {
+                        self.free_slots.push((page_idx, s));
+                    }
+                    return Ok((page_idx, 0));
+                }
+                Err(_) if !self.pages.is_empty() => {
+                    self.layout.max_pages = self.pages.len();
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                Err(err) => return Err(err),
             }
-            return Ok((page_idx, 0));
         }
-        while let Some(evict) = self.lru.pop_front() {
-            if let Some(slot) = self.resident.remove(&evict) {
+        while let Some((evict, stamp)) = self.lru.pop_front() {
+            let matches_current = self
+                .resident
+                .get(&evict)
+                .is_some_and(|&(_, cur)| cur == stamp);
+            if matches_current && let Some((slot, _)) = self.resident.remove(&evict) {
                 return Ok(slot);
             }
         }
