@@ -359,7 +359,7 @@ impl ViewerSession {
 
         let has_pending_work = self.playback.is_playing()
             || self.residency.has_pending_work()
-            || pub_report.stats.missing_active > 0
+            || (pub_report.stats.missing_active > 0 && !pub_report.target_stalled)
             || pub_report.tail_warming
             || self.annotations.is_fill_running();
 

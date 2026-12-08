@@ -1,5 +1,5 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use m4d_format::{BRICK_CORE_DIM, BrickKey, IntensityType, PackageReader};
+use m4d_format::{BRICK_CORE_DIM, BrickKey, IntensityType, Manifest, PackageReader};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,18 +13,27 @@ struct DecodeRequest {
 pub(crate) enum CachedPayload {
     Void,
     Constant(u16),
+    Failed,
     RawBytes {
         scalar: Arc<[u8]>,
         valid_mask: Option<Arc<[u32]>>,
     },
 }
 
+enum DecodeOutcome {
+    Ok {
+        payload: CachedPayload,
+        min_val: u16,
+        max_val: u16,
+        byte_size: usize,
+    },
+    Failed(String),
+}
+
 struct DecodeResult {
+    generation: u64,
     key: BrickKey,
-    payload: CachedPayload,
-    min_val: u16,
-    max_val: u16,
-    byte_size: usize,
+    outcome: DecodeOutcome,
 }
 
 pub(crate) struct CachedBrick {
@@ -43,6 +52,7 @@ pub(crate) struct BrickCache {
     lru: VecDeque<(BrickKey, u64)>,
     tick: u64,
     in_flight: HashSet<BrickKey>,
+    last_error: Option<String>,
     generation: Arc<AtomicU64>,
     req_tx: Option<Sender<DecodeRequest>>,
     res_rx: Receiver<DecodeResult>,
@@ -69,58 +79,55 @@ impl BrickCache {
                     if req.generation < epoch.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let Ok(rec) = rdr.lookup_brick(req.key) else {
-                        continue;
-                    };
-                    if rec.is_void() {
-                        if tx
-                            .send(DecodeResult {
-                                key: req.key,
-                                payload: CachedPayload::Void,
-                                min_val: 0,
-                                max_val: 0,
-                                byte_size: 16,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    if rec.is_constant() {
-                        let v = rec.min_val;
-                        if tx
-                            .send(DecodeResult {
-                                key: req.key,
+                    let outcome = match rdr.lookup_brick(req.key) {
+                        Err(err) => DecodeOutcome::Failed(err.to_string()),
+                        Ok(rec) if rec.is_void() => DecodeOutcome::Ok {
+                            payload: CachedPayload::Void,
+                            min_val: 0,
+                            max_val: 0,
+                            byte_size: 16,
+                        },
+                        Ok(rec) if rec.is_constant() => {
+                            let v = rec.min_val;
+                            DecodeOutcome::Ok {
                                 payload: CachedPayload::Constant(v),
                                 min_val: v,
                                 max_val: v,
                                 byte_size: 16,
-                            })
-                            .is_err()
-                        {
-                            break;
+                            }
                         }
-                        continue;
-                    }
-                    if let Ok(Some(raw)) = rdr.read_brick_raw_bytes(req.key) {
-                        let mask_bytes = raw.valid_mask.as_ref().map_or(0, |m| m.len() * 4);
-                        let byte_size = raw.scalar.len() + mask_bytes;
-                        if tx
-                            .send(DecodeResult {
-                                key: req.key,
-                                payload: CachedPayload::RawBytes {
-                                    scalar: raw.scalar.into(),
-                                    valid_mask: raw.valid_mask.map(Into::into),
-                                },
-                                min_val: rec.min_val,
-                                max_val: rec.max_val,
-                                byte_size,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+                        Ok(rec) => match rdr.read_brick_raw_bytes(req.key) {
+                            Ok(Some(raw)) => {
+                                let mask_bytes = raw.valid_mask.as_ref().map_or(0, |m| m.len() * 4);
+                                let byte_size = raw.scalar.len() + mask_bytes;
+                                DecodeOutcome::Ok {
+                                    payload: CachedPayload::RawBytes {
+                                        scalar: raw.scalar.into(),
+                                        valid_mask: raw.valid_mask.map(Into::into),
+                                    },
+                                    min_val: rec.min_val,
+                                    max_val: rec.max_val,
+                                    byte_size,
+                                }
+                            }
+                            Ok(None) => DecodeOutcome::Ok {
+                                payload: CachedPayload::Void,
+                                min_val: 0,
+                                max_val: 0,
+                                byte_size: 16,
+                            },
+                            Err(err) => DecodeOutcome::Failed(err.to_string()),
+                        },
+                    };
+                    if tx
+                        .send(DecodeResult {
+                            generation: req.generation,
+                            key: req.key,
+                            outcome,
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             }));
@@ -134,6 +141,7 @@ impl BrickCache {
             lru: VecDeque::new(),
             tick: 0,
             in_flight: HashSet::new(),
+            last_error: None,
             generation,
             req_tx: Some(req_tx),
             res_rx,
@@ -141,28 +149,71 @@ impl BrickCache {
         }
     }
 
-    pub(crate) fn resize_ram_budget(&mut self, new_ram_bytes: u64) {
+    pub(crate) fn manifest(&self) -> &Manifest {
+        self.reader.manifest()
+    }
+
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) fn is_failed(&self, key: BrickKey) -> bool {
+        self.cache
+            .get(&key)
+            .is_some_and(|c| matches!(c.payload, CachedPayload::Failed))
+    }
+
+    pub(crate) fn resize_ram_budget(&mut self, new_ram_bytes: u64, pinned: &HashSet<BrickKey>) {
         self.ram_budget_bytes = new_ram_bytes.max(64 * 1024 * 1024);
-        self.evict_ram_to_budget(&HashSet::new());
+        self.evict_ram_to_budget(pinned);
     }
 
     pub(crate) fn cancel_stale_requests(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.in_flight.clear();
+        let mut reclaimed = 0u64;
+        self.cache.retain(|_, brick| {
+            if matches!(brick.payload, CachedPayload::Failed) {
+                reclaimed += brick.byte_size as u64;
+                false
+            } else {
+                true
+            }
+        });
+        self.ram_used_bytes = self.ram_used_bytes.saturating_sub(reclaimed);
     }
 
     pub(crate) fn drain_decoded(&mut self) -> usize {
+        let current_epoch = self.generation.load(Ordering::Relaxed);
         let mut count = 0usize;
         while let Ok(res) = self.res_rx.try_recv() {
-            self.in_flight.remove(&res.key);
-            self.insert_cached(
-                res.key,
-                res.payload,
-                res.min_val,
-                res.max_val,
-                res.byte_size,
-            );
-            count += 1;
+            match res.outcome {
+                DecodeOutcome::Ok {
+                    payload,
+                    min_val,
+                    max_val,
+                    byte_size,
+                } => {
+                    self.in_flight.remove(&res.key);
+                    self.insert_cached(res.key, payload, min_val, max_val, byte_size);
+                    count += 1;
+                }
+                DecodeOutcome::Failed(err) => {
+                    if res.generation != current_epoch {
+                        continue;
+                    }
+                    self.in_flight.remove(&res.key);
+                    self.last_error = Some(err);
+                    let already_valid = self
+                        .cache
+                        .get(&res.key)
+                        .is_some_and(|c| !matches!(c.payload, CachedPayload::Failed));
+                    if !already_valid {
+                        self.insert_cached(res.key, CachedPayload::Failed, 0, 0, 16);
+                    }
+                    count += 1;
+                }
+            }
         }
         count
     }
@@ -176,23 +227,36 @@ impl BrickCache {
             if self.cache.contains_key(&key) || self.in_flight.contains(&key) {
                 continue;
             }
-            if let Ok(rec) = self.reader.lookup_brick(key) {
-                if rec.is_void() {
+            match self.reader.lookup_brick(key) {
+                Ok(rec) if rec.is_void() => {
                     self.insert_cached(key, CachedPayload::Void, 0, 0, 16);
                     continue;
                 }
-                if rec.is_constant() {
+                Ok(rec) if rec.is_constant() => {
                     let v = rec.min_val;
                     self.insert_cached(key, CachedPayload::Constant(v), v, v, 16);
                     continue;
                 }
+                Ok(_) => {}
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    self.insert_cached(key, CachedPayload::Failed, 0, 0, 16);
+                    continue;
+                }
             }
             if self.in_flight.len() < 1024 {
-                self.in_flight.insert(key);
-                let _ = tx.send(DecodeRequest {
-                    generation: epoch,
-                    key,
-                });
+                if tx
+                    .send(DecodeRequest {
+                        generation: epoch,
+                        key,
+                    })
+                    .is_ok()
+                {
+                    self.in_flight.insert(key);
+                } else {
+                    self.last_error = Some("brick decode worker channel closed".into());
+                    self.insert_cached(key, CachedPayload::Failed, 0, 0, 16);
+                }
             }
         }
     }
@@ -279,7 +343,7 @@ impl BrickCache {
                 continue;
             };
             match &cached.payload {
-                CachedPayload::Void => return None,
+                CachedPayload::Void | CachedPayload::Failed => return None,
                 CachedPayload::Constant(v) => return Some(f32::from(*v)),
                 CachedPayload::RawBytes { scalar, valid_mask } => {
                     let cx = (lvx % BRICK_CORE_DIM) as usize;

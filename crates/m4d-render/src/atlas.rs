@@ -461,6 +461,7 @@ impl ScalarAtlas {
         if let Some((candidate, _)) = fallback
             && let Some((evicted, _)) = self.resident.remove(&candidate)
         {
+            self.generation = self.generation.wrapping_add(1);
             self.release_evicted_mask(gpu, evicted);
             self.free_slots.push((evicted.page, evicted.local_slot));
             return Ok(());
@@ -529,6 +530,7 @@ impl ScalarAtlas {
                 }
                 Err(_) if !self.pages.is_empty() => {
                     self.layout.max_pages = self.pages.len();
+                    self.generation = self.generation.wrapping_add(1);
                 }
                 Err(err) => return Err(err),
             }
@@ -559,6 +561,7 @@ impl ScalarAtlas {
                 self.lru.push_back(item);
             }
             if let Some((evicted, _)) = self.resident.remove(&candidate) {
+                self.generation = self.generation.wrapping_add(1);
                 self.release_evicted_mask(gpu, evicted);
                 return Ok((evicted.page, evicted.local_slot));
             }

@@ -483,3 +483,48 @@ fn categorical_labels_tracks_and_3d_slice_planes_depth_occlusion() {
 fn vol_target_read(t: &OffscreenTarget, gpu: &m4d_render::GpuContext) -> Vec<u8> {
     t.read_rgba8(gpu).unwrap()
 }
+
+#[test]
+fn scalar_atlas_pinned_eviction_bumps_generation() {
+    let gpu = shared_gpu();
+    let payload_len = IntensityType::U8.payload_bytes();
+    let mut renderer = VolumeRenderer::new(gpu, IntensityType::U8, payload_len as u64 * 2).unwrap();
+    let cap = renderer.atlas().layout().capacity();
+    assert!((1..=8).contains(&cap));
+
+    let data = vec![42u8; payload_len];
+    let mut keys = Vec::new();
+    for bx in 0..cap as u32 {
+        let key = BrickKey {
+            t: 0,
+            c: 0,
+            lod: 0,
+            bx,
+            by: 0,
+            bz: 0,
+        };
+        renderer
+            .atlas_mut()
+            .upload_brick(gpu, key, &data, None, 42, 42)
+            .unwrap();
+        keys.push(key);
+    }
+    renderer.atlas_mut().set_pinned(keys.iter().copied());
+    let gen_before = renderer.atlas().generation();
+
+    let overflow_key = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 0,
+        bx: cap as u32 + 1,
+        by: 0,
+        bz: 0,
+    };
+    renderer
+        .atlas_mut()
+        .upload_brick(gpu, overflow_key, &data, None, 42, 42)
+        .unwrap();
+    assert!(renderer.atlas().generation() > gen_before);
+    assert!(renderer.atlas().get(overflow_key).is_some());
+    assert!(keys.iter().any(|&k| renderer.atlas().get(k).is_none()));
+}

@@ -11,6 +11,7 @@ mod focus;
 mod playback;
 mod residency;
 mod residency_gpu;
+mod residency_present;
 mod seg_stroke;
 mod session;
 mod session_lifecycle;

@@ -170,6 +170,10 @@ impl ViewerSession {
         self.residency.ram_used_bytes()
     }
 
+    pub fn last_decode_error(&self) -> Option<&str> {
+        self.residency.last_decode_error()
+    }
+
     pub fn histogram(&self, ch: usize) -> &[u64] {
         self.histograms.get(ch).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -739,7 +743,7 @@ impl ViewerSession {
 
         let needs_repaint = self.playback.is_playing()
             || self.residency.has_pending_work()
-            || pub_report.stats.missing_active > 0
+            || (pub_report.stats.missing_active > 0 && !pub_report.target_stalled)
             || pub_report.tail_warming
             || any_visible_dirty
             || (show_3d && (self.state.hover_dirty_3d || has_selected_track))

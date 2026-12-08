@@ -222,14 +222,12 @@ impl FrameBrickPlan {
         self.slice_lods.hash(&mut h);
         for (vis, bricks) in self.slice_visible.iter().zip(self.slice_bricks.iter()) {
             if *vis {
-                bricks.len().hash(&mut h);
-                bricks.first().hash(&mut h);
-                bricks.last().hash(&mut h);
+                bricks.hash(&mut h);
             }
         }
         self.show_3d.hash(&mut h);
         self.volume_lod.hash(&mut h);
-        self.volume_bricks.len().hash(&mut h);
+        self.volume_bricks.hash(&mut h);
         h.finish()
     }
 
