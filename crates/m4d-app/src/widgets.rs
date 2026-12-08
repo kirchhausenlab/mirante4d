@@ -291,7 +291,7 @@ pub fn show_dual_range_slider(
             }
         }
     }
-    if resp.drag_stopped() {
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
         ui.data_mut(|d| d.remove::<u8>(state_id));
         active = None;
     }

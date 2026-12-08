@@ -135,6 +135,9 @@ pub fn show_viewports(
         if session.state().is_interacting {
             session.dispatch(ViewerCommand::SetInteracting(false));
         }
+        if session.state().focus_roi.draft_bounds.is_some() {
+            session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+        }
         if let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
         {
             if let Some(tracks) = session.annotations_mut().tracks_mut() {

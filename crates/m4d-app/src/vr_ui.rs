@@ -19,6 +19,28 @@ use m4d_vr::{
 };
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VrClearConfirm {
+    Seg(u32),
+    Tracks(u32),
+}
+
+fn confirm_matches_state(
+    confirm: Option<VrClearConfirm>,
+    tab: SidebarTab,
+    selection: ChannelSelection,
+) -> bool {
+    match (confirm, tab, selection) {
+        (Some(VrClearConfirm::Seg(id)), SidebarTab::Dynamic, ChannelSelection::Segmentation(c)) => {
+            id == c
+        }
+        (Some(VrClearConfirm::Tracks(id)), SidebarTab::Dynamic, ChannelSelection::Tracks(c)) => {
+            id == c
+        }
+        _ => false,
+    }
+}
+
 pub enum VrDesktopAction {
     None,
     ReturnToDesktop,
@@ -233,7 +255,7 @@ pub fn draw_vr_in_headset_menu(
         apply_theme(&ctx, config.theme);
         ctx.data_mut(|d| d.insert_temp(theme_key, config.theme));
     }
-    let pal = UiPalette::for_mode(config.theme);
+    let mut pal = UiPalette::for_mode(config.theme);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -249,6 +271,9 @@ pub fn draw_vr_in_headset_menu(
                 ThemeMode::Dark => ThemeMode::Light,
                 ThemeMode::Light => ThemeMode::Dark,
             };
+            apply_theme(&ctx, config.theme);
+            ctx.data_mut(|d| d.insert_temp(theme_key, config.theme));
+            pal = UiPalette::for_mode(config.theme);
             config.save();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -257,6 +282,12 @@ pub fn draw_vr_in_headset_menu(
             }
         });
     });
+
+    let confirm_key = ui.make_persistent_id("vr_clear_confirm");
+    let mut pending_clear = ctx.data_mut(|d| d.get_temp::<VrClearConfirm>(confirm_key));
+    if actions.return_to_desktop {
+        pending_clear = None;
+    }
 
     ui.separator();
 
@@ -283,6 +314,7 @@ pub fn draw_vr_in_headset_menu(
         ui.separator();
     }
 
+    let prev_tab = *tab;
     if let Some(top_act) = show_channels_bar(ui, session, UiSurface::Vr) {
         match top_act {
             TopBarAction::SelectDynamicTab => *tab = SidebarTab::Dynamic,
@@ -312,6 +344,59 @@ pub fn draw_vr_in_headset_menu(
         ChannelSelection::Tracks(_) => "Tracks",
     };
     draw_sidebar_tabs(ui, tab, dyn_lbl, &pal);
+    if prev_tab == SidebarTab::Render
+        && *tab != SidebarTab::Render
+        && session.state().focus_roi.draft_bounds.is_some()
+    {
+        session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+    }
+    if !confirm_matches_state(pending_clear, *tab, session.state().selection) {
+        pending_clear = None;
+    }
+
+    if let Some(confirm) = pending_clear {
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0, pal.warn))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let prompt = match confirm {
+                    VrClearConfirm::Seg(_) => "Clear all labels in this channel?",
+                    VrClearConfirm::Tracks(_) => "Clear all tracks in this channel?",
+                };
+                ui.colored_label(pal.warn, prompt);
+                ui.horizontal(|ui| {
+                    if ui.button("Confirm Clear").clicked() {
+                        match confirm {
+                            VrClearConfirm::Seg(ch_id) => {
+                                let _ = session
+                                    .annotations_mut()
+                                    .clear_all_labels_for_channel(ch_id);
+                                session.mark_all_dirty();
+                            }
+                            VrClearConfirm::Tracks(ch_id) => {
+                                if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                                    let _ = tracks.clear_all_tracks(ch_id);
+                                }
+                                let ann = session.annotations_mut();
+                                if ann.active_track_channel == Some(ch_id) {
+                                    ann.active_track_id = None;
+                                    ann.hovered_track_id = None;
+                                }
+                                ann.drag_track_override = None;
+                                session.mark_all_dirty();
+                            }
+                        }
+                        pending_clear = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        pending_clear = None;
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
 
     egui::ScrollArea::vertical()
         .max_height(390.0)
@@ -339,10 +424,7 @@ pub fn draw_vr_in_headset_menu(
                                 }
                             }
                             SegUiAction::ConfirmClearAll(ch_id) => {
-                                let _ = session
-                                    .annotations_mut()
-                                    .clear_all_labels_for_channel(ch_id);
-                                session.mark_all_dirty();
+                                pending_clear = Some(VrClearConfirm::Seg(ch_id));
                             }
                         }
                     }
@@ -350,16 +432,8 @@ pub fn draw_vr_in_headset_menu(
                 ChannelSelection::Tracks(_) => {
                     if let Some(TracksUiAction::ConfirmClearAll(ch_id)) =
                         show_tracks_panel(ui, session, UiSurface::Vr)
-                        && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
-                        let _ = tracks.clear_all_tracks(ch_id);
-                        let ann = session.annotations_mut();
-                        if ann.active_track_channel == Some(ch_id) {
-                            ann.active_track_id = None;
-                            ann.hovered_track_id = None;
-                        }
-                        ann.drag_track_override = None;
-                        session.mark_all_dirty();
+                        pending_clear = Some(VrClearConfirm::Tracks(ch_id));
                     }
                 }
             },
@@ -451,6 +525,15 @@ pub fn draw_vr_in_headset_menu(
                 let _ = show_settings_tab(ui, session, config, now, UiSurface::Vr, None);
             }
         });
+
+    if !confirm_matches_state(pending_clear, *tab, session.state().selection) {
+        pending_clear = None;
+    }
+    if let Some(confirm) = pending_clear {
+        ctx.data_mut(|d| d.insert_temp(confirm_key, confirm));
+    } else {
+        ctx.data_mut(|d| d.remove::<VrClearConfirm>(confirm_key));
+    }
 }
 
 fn draw_qr_matrix(ui: &mut egui::Ui, matrix: &[Vec<bool>], size_px: f32) {

@@ -109,17 +109,56 @@ pub(crate) fn find_iso_seed_forward_dda(
     reader: &PackageReader,
     query: &IsoSeedQuery,
 ) -> Result<Option<[u32; 3]>, AnnotationError> {
-    let dir = query.dir;
-    let origin = query.origin;
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if !len.is_finite() || len <= 1e-12 || !query.max_dist.is_finite() || query.max_dist < 0.0 {
+    if query.dims[0] == 0 || query.dims[1] == 0 || query.dims[2] == 0 {
         return Ok(None);
     }
-    let u = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let dir = query.dir;
+    let origin = query.origin;
+    if !origin.iter().all(|v| v.is_finite()) || !dir.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+    let max_dir = dir[0].abs().max(dir[1].abs()).max(dir[2].abs());
+    if max_dir <= 1e-12 || !query.max_dist.is_finite() || query.max_dist < 0.0 {
+        return Ok(None);
+    }
+    let sd = [dir[0] / max_dir, dir[1] / max_dir, dir[2] / max_dir];
+    let len = (sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]).sqrt();
+    let u = [sd[0] / len, sd[1] / len, sd[2] / len];
+
+    let mut t_enter = 0.0_f64;
+    let mut t_exit = query.max_dist;
+    for a in 0..3 {
+        let hi = f64::from(query.dims[a]);
+        if u[a].abs() <= 1e-12 {
+            if origin[a] < 0.0 || origin[a] >= hi {
+                return Ok(None);
+            }
+        } else {
+            let t0 = -origin[a] / u[a];
+            let t1 = (hi - origin[a]) / u[a];
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
+        }
+    }
+    if !t_enter.is_finite() || !t_exit.is_finite() || t_enter > t_exit {
+        return Ok(None);
+    }
+
+    let start = [
+        origin[0] + u[0] * t_enter,
+        origin[1] + u[1] * t_enter,
+        origin[2] + u[2] * t_enter,
+    ];
+    let remaining = t_exit - t_enter;
+    let [nx, ny, nz] = [
+        i64::from(query.dims[0]),
+        i64::from(query.dims[1]),
+        i64::from(query.dims[2]),
+    ];
     let mut cell = [
-        origin[0].floor() as i64,
-        origin[1].floor() as i64,
-        origin[2].floor() as i64,
+        (start[0].floor() as i64).clamp(0, nx - 1),
+        (start[1].floor() as i64).clamp(0, ny - 1),
+        (start[2].floor() as i64).clamp(0, nz - 1),
     ];
     let mut step = [0i64; 3];
     let mut t_delta = [f64::INFINITY; 3];
@@ -128,35 +167,32 @@ pub(crate) fn find_iso_seed_forward_dda(
         if u[a] > 1e-12 {
             step[a] = 1;
             t_delta[a] = 1.0 / u[a];
-            t_max[a] = ((cell[a] as f64 + 1.0) - origin[a]) / u[a];
+            t_max[a] = ((cell[a] as f64 + 1.0) - start[a]) / u[a];
         } else if u[a] < -1e-12 {
             step[a] = -1;
             t_delta[a] = -1.0 / u[a];
-            t_max[a] = (origin[a] - cell[a] as f64) / (-u[a]);
+            t_max[a] = (start[a] - cell[a] as f64) / (-u[a]);
         }
     }
 
-    let [nx, ny, nz] = [
-        i64::from(query.dims[0]),
-        i64::from(query.dims[1]),
-        i64::from(query.dims[2]),
-    ];
     loop {
-        if cell[0] >= 0
-            && cell[1] >= 0
-            && cell[2] >= 0
-            && cell[0] < nx
-            && cell[1] < ny
-            && cell[2] < nz
-            && let Some(v) = brick_cache.sample_u16(
-                reader,
-                query.t,
-                query.source_channel,
-                cell[0] as u32,
-                cell[1] as u32,
-                cell[2] as u32,
-            )?
-            && v >= query.lo
+        if cell[0] < 0
+            || cell[1] < 0
+            || cell[2] < 0
+            || cell[0] >= nx
+            || cell[1] >= ny
+            || cell[2] >= nz
+        {
+            break;
+        }
+        if let Some(v) = brick_cache.sample_u16(
+            reader,
+            query.t,
+            query.source_channel,
+            cell[0] as u32,
+            cell[1] as u32,
+            cell[2] as u32,
+        )? && v >= query.lo
             && v <= query.hi
         {
             return Ok(Some([cell[0] as u32, cell[1] as u32, cell[2] as u32]));
@@ -169,7 +205,7 @@ pub(crate) fn find_iso_seed_forward_dda(
             2
         };
         let next_t = t_max[axis];
-        if !next_t.is_finite() || next_t > query.max_dist {
+        if !next_t.is_finite() || next_t > remaining {
             break;
         }
         cell[axis] += step[axis];

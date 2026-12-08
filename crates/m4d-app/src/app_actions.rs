@@ -167,7 +167,7 @@ impl AppUi {
                     });
                 }
                 TopBarAction::SelectDynamicTab => {
-                    self.sidebar_tab = SidebarTab::Dynamic;
+                    self.set_sidebar_tab(SidebarTab::Dynamic);
                 }
                 TopBarAction::EnterVr => {
                     if let Err(err) = self.enter_vr(gpu) {
@@ -280,7 +280,7 @@ impl AppUi {
                 );
             }
             ModalOutput::SelectDynamicTab => {
-                self.sidebar_tab = SidebarTab::Dynamic;
+                self.set_sidebar_tab(SidebarTab::Dynamic);
                 self.needs_repaint = true;
             }
         }
@@ -387,6 +387,11 @@ impl AppUi {
             && d < session.state().channels.len()
         {
             session.dispatch(ViewerCommand::SelectChannel(d));
+            if self.sidebar_tab == SidebarTab::Render
+                && session.state().focus_roi.draft_bounds.is_some()
+            {
+                session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+            }
             self.sidebar_tab = SidebarTab::Dynamic;
         }
         if !stroke_active {
@@ -599,6 +604,11 @@ impl AppUi {
                                     session.dispatch(ViewerCommand::SetSelection(
                                         ChannelSelection::Segmentation(first.id),
                                     ));
+                                    if self.sidebar_tab == SidebarTab::Render
+                                        && session.state().focus_roi.draft_bounds.is_some()
+                                    {
+                                        session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                                    }
                                     self.sidebar_tab = SidebarTab::Dynamic;
                                 }
                                 session.mark_all_dirty();
@@ -622,6 +632,11 @@ impl AppUi {
                                     session.dispatch(ViewerCommand::SetSelection(
                                         ChannelSelection::Tracks(first.id),
                                     ));
+                                    if self.sidebar_tab == SidebarTab::Render
+                                        && session.state().focus_roi.draft_bounds.is_some()
+                                    {
+                                        session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                                    }
                                     self.sidebar_tab = SidebarTab::Dynamic;
                                 }
                                 session.mark_all_dirty();
@@ -642,6 +657,11 @@ impl AppUi {
                                     session.dispatch(ViewerCommand::SetSelection(
                                         ChannelSelection::Tracks(ch_id),
                                     ));
+                                    if self.sidebar_tab == SidebarTab::Render
+                                        && session.state().focus_roi.draft_bounds.is_some()
+                                    {
+                                        session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                                    }
                                     self.sidebar_tab = SidebarTab::Dynamic;
                                 }
                                 session.mark_all_dirty();

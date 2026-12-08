@@ -202,10 +202,12 @@ impl AppUi {
         self.dialog_ch = DialogChannel::default();
         self.modals = ModalState::default();
         self.duplicate_notice = None;
-        if let Some(session) = self.session.as_mut()
-            && session.state().focus_roi.editing
-        {
-            session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
+        if let Some(session) = self.session.as_mut() {
+            if session.state().focus_roi.editing {
+                session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
+            } else if session.state().focus_roi.draft_bounds.is_some() {
+                session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+            }
         }
         self.needs_repaint = true;
         Ok(())
@@ -270,6 +272,7 @@ impl AppUi {
             .session
             .as_ref()
             .and_then(|s| s.motion_settle_wait(now));
+        let track_pulse_wait = self.session.as_ref().and_then(|s| s.track_pulse_wait(now));
         let telemetry_wait = if self.telemetry_visible {
             if self.telemetry.snapshot().system_ram_total_bytes == 0 {
                 Some(Duration::from_millis(50))
@@ -279,7 +282,7 @@ impl AppUi {
         } else {
             None
         };
-        [playback_wait, motion_wait, telemetry_wait]
+        [playback_wait, motion_wait, track_pulse_wait, telemetry_wait]
             .into_iter()
             .flatten()
             .min()
@@ -317,6 +320,17 @@ impl AppUi {
             ThemeMode::Light => ThemeMode::Dark,
         };
         self.config.save();
+    }
+
+    pub(crate) fn set_sidebar_tab(&mut self, next: SidebarTab) {
+        if self.sidebar_tab == SidebarTab::Render
+            && next != SidebarTab::Render
+            && let Some(session) = self.session.as_mut()
+            && session.state().focus_roi.draft_bounds.is_some()
+        {
+            session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+        }
+        self.sidebar_tab = next;
     }
 
     pub fn draw_ui(
@@ -557,7 +571,14 @@ impl AppUi {
                 .max_size(480.0)
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!blocking_overlay, |ui| {
+                        let tab_before = self.sidebar_tab;
                         draw_sidebar_tabs(ui, &mut self.sidebar_tab, dyn_tab_label, &pal);
+                        if tab_before == SidebarTab::Render
+                            && self.sidebar_tab != SidebarTab::Render
+                            && session.state().focus_roi.draft_bounds.is_some()
+                        {
+                            session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                        }
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {

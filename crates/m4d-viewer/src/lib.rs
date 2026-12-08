@@ -5,6 +5,7 @@ mod annotations_gpu;
 mod brick_cache;
 mod camera_state;
 mod commands;
+mod commands_params;
 mod compile;
 mod compile_lod;
 mod focus;

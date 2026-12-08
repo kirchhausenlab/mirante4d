@@ -312,7 +312,7 @@ impl ViewerSession {
             || (pub_report.stats.missing_active > 0 && !pub_report.target_stalled)
             || pub_report.tail_warming
             || any_visible_dirty
-            || (show_3d && (self.state.hover_dirty_3d || has_selected_track))
+            || (show_3d && self.state.hover_dirty_3d)
             || self.annotations.is_fill_running()
             || fill_finished;
 

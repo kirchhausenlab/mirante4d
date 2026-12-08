@@ -156,8 +156,16 @@ impl ClipBounds {
         let mut min_norm = [0.0; 3];
         let mut max_norm = [1.0; 3];
         for i in 0..3 {
-            let lo = self.min_norm[i].clamp(0.0, 1.0);
-            let hi = self.max_norm[i].clamp(lo, 1.0);
+            let lo = if self.min_norm[i].is_finite() {
+                self.min_norm[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let hi = if self.max_norm[i].is_finite() {
+                self.max_norm[i].clamp(lo, 1.0)
+            } else {
+                1.0
+            };
             min_norm[i] = lo;
             max_norm[i] = hi;
         }

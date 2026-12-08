@@ -117,6 +117,9 @@ pub struct ConnectedRegion {
 }
 
 fn integer_bounds(min_val: f32, max_val: f32) -> Option<(u16, u16)> {
+    if !min_val.is_finite() || !max_val.is_finite() {
+        return None;
+    }
     let lo_f = min_val.min(max_val).ceil();
     let hi_f = min_val.max(max_val).floor();
     if lo_f > hi_f || hi_f < 0.0 || lo_f > f32::from(u16::MAX) {
@@ -150,13 +153,13 @@ fn test_brick_value(brick: &BrickData, lx: u32, ly: u32, lz: u32, lo: u16, hi: u
 }
 
 #[inline]
-fn within_radius(base: [u32; 3], local: [u32; 3], seed: [i64; 3], max_r2: Option<i64>) -> bool {
+fn within_radius(base: [u32; 3], local: [u32; 3], seed: [i64; 3], max_r2: Option<u128>) -> bool {
     let Some(r2) = max_r2 else {
         return true;
     };
-    let dx = i64::from(base[0] + local[0]) - seed[0];
-    let dy = i64::from(base[1] + local[1]) - seed[1];
-    let dz = i64::from(base[2] + local[2]) - seed[2];
+    let dx = u128::from((i64::from(base[0] + local[0]) - seed[0]).unsigned_abs());
+    let dy = u128::from((i64::from(base[1] + local[1]) - seed[1]).unsigned_abs());
+    let dz = u128::from((i64::from(base[2] + local[2]) - seed[2]).unsigned_abs());
     dx * dx + dy * dy + dz * dz <= r2
 }
 
@@ -193,6 +196,14 @@ pub fn find_connected_region(
             stored_max,
             invert,
         } => {
+            if !percent.is_finite() || !stored_min.is_finite() || !stored_max.is_finite() {
+                return Ok(ConnectedRegion {
+                    reached_chunks: HashMap::new(),
+                    voxel_count: 0,
+                    canceled: false,
+                    seed_rejected: true,
+                });
+            }
             let Some(sv) = seed_u16 else {
                 return Ok(ConnectedRegion {
                     reached_chunks: HashMap::new(),
@@ -211,12 +222,32 @@ pub fn find_connected_region(
                 (seed_val, hi.max(seed_val), None)
             }
         }
-        FillCriterion::RawRange { min, max } => (min.min(max), min.max(max), None),
+        FillCriterion::RawRange { min, max } => {
+            if !min.is_finite() || !max.is_finite() {
+                return Ok(ConnectedRegion {
+                    reached_chunks: HashMap::new(),
+                    voxel_count: 0,
+                    canceled: false,
+                    seed_rejected: true,
+                });
+            }
+            (min.min(max), min.max(max), None)
+        }
         FillCriterion::Iso {
             min,
             max,
             max_seed_search_voxels,
-        } => (min.min(max), min.max(max), Some(max_seed_search_voxels)),
+        } => {
+            if !min.is_finite() || !max.is_finite() {
+                return Ok(ConnectedRegion {
+                    reached_chunks: HashMap::new(),
+                    voxel_count: 0,
+                    canceled: false,
+                    seed_rejected: true,
+                });
+            }
+            (min.min(max), min.max(max), Some(max_seed_search_voxels))
+        }
     };
 
     let Some((lo, hi)) = integer_bounds(min_val, max_val) else {
@@ -264,9 +295,10 @@ pub fn find_connected_region(
     }
 
     let seed_i64 = [i64::from(sx), i64::from(sy), i64::from(sz)];
-    let max_r2 = params
-        .max_radius_voxels
-        .map(|r| i64::from(r) * i64::from(r));
+    let max_r2 = params.max_radius_voxels.map(|r| {
+        let r = u128::from(r);
+        r * r
+    });
     let limit = params.max_voxels.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok(ConnectedRegion {

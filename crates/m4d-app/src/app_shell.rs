@@ -36,6 +36,7 @@ impl PanelTargetSlot {
         let w = size[0].max(1);
         let h = size[1].max(1);
         let resized = self.target.ensure_size(gpu, w, h).unwrap_or(false);
+        let mut newly_registered = false;
         if let Some(renderer) = egui_renderer {
             if !self.registered {
                 self.tex_id = renderer.register_native_texture(
@@ -44,6 +45,7 @@ impl PanelTargetSlot {
                     wgpu::FilterMode::Linear,
                 );
                 self.registered = true;
+                newly_registered = true;
             } else if resized {
                 renderer.update_egui_texture_from_wgpu_texture(
                     &gpu.device,
@@ -53,7 +55,7 @@ impl PanelTargetSlot {
                 );
             }
         }
-        resized
+        resized || newly_registered
     }
 }
 
@@ -394,12 +396,15 @@ impl AppUi {
                     if let Some(TabContent::Start {
                         open_dataset,
                         import_wizard,
+                        settings_open,
                         ..
                     }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
                         *open_dataset = None;
+                        *settings_open = false;
                         import_wizard.open = true;
                     }
+                    egui::Popup::close_all(ctx);
                     self.dialog_ch = DialogChannel::default();
                     self.status_error = None;
                     self.duplicate_notice = None;

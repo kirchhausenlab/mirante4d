@@ -32,13 +32,19 @@ pub fn stamp_brush_into_chunks(
     locked: &HashSet<u16>,
     touched: &mut HashMap<LabelChunkKey, Vec<u16>>,
 ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
-    if points_voxel.is_empty() || params.radius_voxels <= 0.0 {
+    if points_voxel.is_empty() || !params.radius_voxels.is_finite() || params.radius_voxels <= 0.0 {
+        return Ok(Vec::new());
+    }
+    if params.physical_radius && !params.spacing_um.iter().all(|s| s.is_finite() && *s > 0.0) {
         return Ok(Vec::new());
     }
     if params.label_id != 0 && locked.contains(&params.label_id) {
         return Ok(Vec::new());
     }
     let [nx, ny, nz] = store.dimensions_xyz();
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Ok(Vec::new());
+    }
     let (rx, ry, rz) = if params.physical_radius {
         let r = params.radius_voxels;
         (
@@ -53,18 +59,26 @@ pub fn stamp_brush_into_chunks(
             params.radius_voxels,
         )
     };
+    if !rx.is_finite() || !ry.is_finite() || !rz.is_finite() {
+        return Ok(Vec::new());
+    }
     let inv_rx2 = 1.0 / (rx * rx).max(1e-9);
     let inv_ry2 = 1.0 / (ry * ry).max(1e-9);
     let inv_rz2 = 1.0 / (rz * rz).max(1e-9);
-    let irx = rx.ceil() as i64;
-    let iry = ry.ceil() as i64;
-    let irz = rz.ceil() as i64;
+    let irx = rx.ceil().min(f64::from(nx)) as i64;
+    let iry = ry.ceil().min(f64::from(ny)) as i64;
+    let irz = rz.ceil().min(f64::from(nz)) as i64;
 
     let norm_vec = match params.shape {
         BrushShape::DiskNormal(n) => {
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if len > 1e-9 {
-                Some([n[0] / len, n[1] / len, n[2] / len])
+            if !n.iter().all(|v| v.is_finite()) {
+                return Ok(Vec::new());
+            }
+            let max_abs = n[0].abs().max(n[1].abs()).max(n[2].abs());
+            if max_abs > 1e-12 {
+                let s = [n[0] / max_abs, n[1] / max_abs, n[2] / max_abs];
+                let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                Some([s[0] / len, s[1] / len, s[2] / len])
             } else {
                 Some([0.0, 0.0, 1.0])
             }
@@ -75,43 +89,61 @@ pub fn stamp_brush_into_chunks(
     let mut dirty_set: HashSet<LabelChunkKey> = HashSet::new();
 
     for &[cx, cy, cz] in points_voxel {
+        if !cx.is_finite() || !cy.is_finite() || !cz.is_finite() {
+            continue;
+        }
         let icx = cx.floor() as i64;
         let icy = cy.floor() as i64;
         let icz = cz.floor() as i64;
 
         let (x0, x1, y0, y1, z0, z1) = match params.shape {
             BrushShape::Sphere3D | BrushShape::DiskNormal(_) => (
-                (icx - irx).max(0),
-                (icx + irx).min(i64::from(nx) - 1),
-                (icy - iry).max(0),
-                (icy + iry).min(i64::from(ny) - 1),
-                (icz - irz).max(0),
-                (icz + irz).min(i64::from(nz) - 1),
+                icx.saturating_sub(irx).max(0),
+                icx.saturating_add(irx).min(i64::from(nx) - 1),
+                icy.saturating_sub(iry).max(0),
+                icy.saturating_add(iry).min(i64::from(ny) - 1),
+                icz.saturating_sub(irz).max(0),
+                icz.saturating_add(irz).min(i64::from(nz) - 1),
             ),
-            BrushShape::DiskXy => (
-                (icx - irx).max(0),
-                (icx + irx).min(i64::from(nx) - 1),
-                (icy - iry).max(0),
-                (icy + iry).min(i64::from(ny) - 1),
-                icz.clamp(0, i64::from(nz) - 1),
-                icz.clamp(0, i64::from(nz) - 1),
-            ),
-            BrushShape::DiskXz => (
-                (icx - irx).max(0),
-                (icx + irx).min(i64::from(nx) - 1),
-                icy.clamp(0, i64::from(ny) - 1),
-                icy.clamp(0, i64::from(ny) - 1),
-                (icz - irz).max(0),
-                (icz + irz).min(i64::from(nz) - 1),
-            ),
-            BrushShape::DiskYz => (
-                icx.clamp(0, i64::from(nx) - 1),
-                icx.clamp(0, i64::from(nx) - 1),
-                (icy - iry).max(0),
-                (icy + iry).min(i64::from(ny) - 1),
-                (icz - irz).max(0),
-                (icz + irz).min(i64::from(nz) - 1),
-            ),
+            BrushShape::DiskXy => {
+                if icz < 0 || icz >= i64::from(nz) {
+                    continue;
+                }
+                (
+                    icx.saturating_sub(irx).max(0),
+                    icx.saturating_add(irx).min(i64::from(nx) - 1),
+                    icy.saturating_sub(iry).max(0),
+                    icy.saturating_add(iry).min(i64::from(ny) - 1),
+                    icz,
+                    icz,
+                )
+            }
+            BrushShape::DiskXz => {
+                if icy < 0 || icy >= i64::from(ny) {
+                    continue;
+                }
+                (
+                    icx.saturating_sub(irx).max(0),
+                    icx.saturating_add(irx).min(i64::from(nx) - 1),
+                    icy,
+                    icy,
+                    icz.saturating_sub(irz).max(0),
+                    icz.saturating_add(irz).min(i64::from(nz) - 1),
+                )
+            }
+            BrushShape::DiskYz => {
+                if icx < 0 || icx >= i64::from(nx) {
+                    continue;
+                }
+                (
+                    icx,
+                    icx,
+                    icy.saturating_sub(iry).max(0),
+                    icy.saturating_add(iry).min(i64::from(ny) - 1),
+                    icz.saturating_sub(irz).max(0),
+                    icz.saturating_add(irz).min(i64::from(nz) - 1),
+                )
+            }
         };
 
         for vz in z0..=z1 {

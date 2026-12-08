@@ -23,6 +23,8 @@ pub struct MorphologyParams {
     pub overwrite_others: bool,
 }
 
+const MAX_MORPH_RADIUS_VOXELS: i32 = 64;
+
 pub fn apply_morphology(
     store: &mut SegmentationStore,
     params: &MorphologyParams,
@@ -31,11 +33,17 @@ pub fn apply_morphology(
     if params.target_label == 0 || !params.radius.is_finite() || params.radius <= 0.0 {
         return Ok(Vec::new());
     }
+    if params.physical_radius && !params.spacing_um.iter().all(|s| s.is_finite() && *s > 0.0) {
+        return Err(AnnotationError::InvalidInput(
+            "morphology spacing must be finite and positive".into(),
+        ));
+    }
     let locked = store.locked_label_ids(params.channel_id)?;
     if locked.contains(&params.target_label) {
         return Ok(Vec::new());
     }
-    let offsets = build_ellipsoid_offsets(params.radius, params.physical_radius, params.spacing_um);
+    let offsets =
+        build_ellipsoid_offsets(params.radius, params.physical_radius, params.spacing_um)?;
     if offsets.is_empty() {
         return Ok(Vec::new());
     }
@@ -157,7 +165,11 @@ pub fn expand_or_shrink_label(
     )
 }
 
-fn build_ellipsoid_offsets(radius: f64, physical: bool, spacing_um: [f64; 3]) -> Vec<[i32; 3]> {
+fn build_ellipsoid_offsets(
+    radius: f64,
+    physical: bool,
+    spacing_um: [f64; 3],
+) -> Result<Vec<[i32; 3]>, AnnotationError> {
     let (rx, ry, rz) = if physical {
         (
             (radius / spacing_um[0].max(1e-6)).max(0.5),
@@ -167,6 +179,17 @@ fn build_ellipsoid_offsets(radius: f64, physical: bool, spacing_um: [f64; 3]) ->
     } else {
         (radius, radius, radius)
     };
+    if !rx.is_finite()
+        || !ry.is_finite()
+        || !rz.is_finite()
+        || rx.ceil() > f64::from(MAX_MORPH_RADIUS_VOXELS)
+        || ry.ceil() > f64::from(MAX_MORPH_RADIUS_VOXELS)
+        || rz.ceil() > f64::from(MAX_MORPH_RADIUS_VOXELS)
+    {
+        return Err(AnnotationError::InvalidInput(format!(
+            "morphology radius exceeds maximum of {MAX_MORPH_RADIUS_VOXELS} voxels"
+        )));
+    }
     let irx = rx.ceil() as i32;
     let iry = ry.ceil() as i32;
     let irz = rz.ceil() as i32;
@@ -187,7 +210,7 @@ fn build_ellipsoid_offsets(radius: f64, physical: bool, spacing_um: [f64; 3]) ->
             }
         }
     }
-    offsets
+    Ok(offsets)
 }
 
 struct ChunkNeighborhood27<'a> {

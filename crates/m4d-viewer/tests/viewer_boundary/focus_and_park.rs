@@ -269,3 +269,147 @@ fn park_and_resume_preserves_state_and_unsaved_annotations_and_auto_vram_is_capp
     );
     resumed.close_clean();
 }
+
+#[test]
+fn issue14_focus_roi_cleanup_command_validation_and_track_pulse_wait() {
+    let gpu = shared_gpu();
+    let dir = tempdir().unwrap();
+    let pkg = build_4d_2lod_multibrick_pkg(dir.path());
+    let budgets = MemoryBudgets {
+        ram_bytes: 256 * 1024 * 1024,
+        vram_bytes: 128 * 1024 * 1024,
+    };
+    let mut session = ViewerSession::open(&pkg, budgets).unwrap();
+    let mut renderer =
+        VolumeRenderer::new(gpu, session.manifest().intensity_type, budgets.vram_bytes).unwrap();
+
+    let draft = ClipBounds {
+        min_norm: [0.2, 0.2, 0.2],
+        max_norm: [0.8, 0.8, 0.8],
+    };
+    session.dispatch(ViewerCommand::SetFocusRoiEditing(true));
+    session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(draft));
+    assert!(session.state().focus_roi.editing);
+    assert_eq!(session.state().focus_roi.draft_bounds, Some(draft));
+
+    session.dispatch(ViewerCommand::ToggleMeasurement);
+    assert!(session.state().measurement.active);
+    assert!(!session.state().focus_roi.editing);
+    assert!(
+        session.state().focus_roi.draft_bounds.is_none(),
+        "ToggleMeasurement must commit/clear focus_roi.draft_bounds"
+    );
+    assert_eq!(session.state().focus_roi.bounds, draft);
+
+    session.dispatch(ViewerCommand::SetFocusRoiActive(true));
+    session.dispatch(ViewerCommand::SetFocusRoiEditing(true));
+    session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(ClipBounds {
+        min_norm: [0.3, 0.3, 0.3],
+        max_norm: [0.7, 0.7, 0.7],
+    }));
+    session.dispatch(ViewerCommand::SetFocusRoiActive(false));
+    assert!(!session.state().focus_roi.active);
+    assert!(!session.state().focus_roi.editing);
+    assert!(session.state().focus_roi.draft_bounds.is_none());
+
+    let prev_sel = session.state().selection;
+    session.dispatch(ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Intensity(99),
+    ));
+    assert_eq!(
+        session.state().selection,
+        prev_sel,
+        "out-of-bounds SetSelection must be ignored"
+    );
+
+    let nan_clip = ClipBounds {
+        min_norm: [-1.0, f64::NAN, 0.6],
+        max_norm: [2.0, f64::NAN, 0.2],
+    };
+    let clamped = nan_clip.clamped();
+    assert_eq!(clamped.min_norm, [0.0, 0.0, 0.6]);
+    assert_eq!(clamped.max_norm, [1.0, 1.0, 0.6]);
+    session.dispatch(ViewerCommand::SetClipBounds(nan_clip));
+    assert_eq!(session.state().volume_params.clip, clamped);
+
+    let gamma_before = session.state().channels[0].gamma;
+    session.dispatch(ViewerCommand::SetChannelGamma {
+        ch: 0,
+        gamma: f32::NAN,
+    });
+    assert_eq!(session.state().channels[0].gamma, gamma_before);
+
+    let lighting_before = session.state().volume_params.lighting;
+    let mut bad_lighting = lighting_before;
+    bad_lighting.ambient = f32::NAN;
+    session.dispatch(ViewerCommand::SetLighting(bad_lighting));
+    assert_eq!(session.state().volume_params.lighting, lighting_before);
+
+    let now = Instant::now();
+    let fps_before = session.playback().fps();
+    session.playback_mut().set_fps(f64::NAN, 0, now);
+    assert_eq!(session.playback().fps(), fps_before);
+    assert!(session.playback().interval() > Duration::ZERO);
+
+    session.annotations_mut().start_fresh().unwrap();
+    let tr_ch = session
+        .annotations_mut()
+        .create_track_channel("PulseTr")
+        .unwrap();
+    let rec = session
+        .annotations_mut()
+        .tracks_mut()
+        .unwrap()
+        .create_track(tr_ch.id, Some("T1"), None)
+        .unwrap();
+    session
+        .annotations_mut()
+        .tracks_mut()
+        .unwrap()
+        .set_point(rec.id, 0, [10.0, 10.0, 10.0])
+        .unwrap();
+    session.annotations_mut().active_track_id = Some(rec.id);
+
+    let t_xy = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 64, 64, true).unwrap();
+    let targets = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let vps = PanelViewports {
+        xy: [64, 64],
+        xz: [64, 64],
+        yz: [64, 64],
+        vol3d: [64, 64],
+    };
+    let mut settled_report = None;
+    let mut clock = now;
+    for _ in 0..80 {
+        let rep = session.update_and_render(
+            gpu,
+            &mut renderer,
+            targets,
+            vps,
+            clock,
+            Duration::from_millis(50),
+        );
+        if rep.residency.missing_active == 0 && !rep.needs_repaint {
+            settled_report = Some(rep);
+            break;
+        }
+        clock += Duration::from_millis(5);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        settled_report.is_some(),
+        "selected track must NOT force permanent needs_repaint=true (1ms spin)"
+    );
+    let wait = session
+        .track_pulse_wait(clock)
+        .expect("selected track must provide track_pulse_wait");
+    assert!(
+        wait <= Duration::from_millis(66) && wait >= Duration::from_millis(1),
+        "track_pulse_wait must be bounded by 66ms pulse period, got {:?}",
+        wait
+    );
+    session.close_clean();
+}

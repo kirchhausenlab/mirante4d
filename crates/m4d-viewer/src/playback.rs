@@ -107,10 +107,18 @@ impl PlaybackController {
     }
 
     pub fn interval(&self) -> Duration {
-        Duration::from_secs_f64(1.0 / self.fps.clamp(1.0, 120.0))
+        let safe_fps = if self.fps.is_finite() {
+            self.fps.clamp(1.0, 120.0)
+        } else {
+            10.0
+        };
+        Duration::from_secs_f64(1.0 / safe_fps)
     }
 
     pub fn set_fps(&mut self, fps: f64, _current_frame: u32, now: Instant) {
+        if !fps.is_finite() {
+            return;
+        }
         self.fps = fps.clamp(1.0, 120.0);
         if self.phase == PlaybackPhase::Advancing {
             self.next_deadline = Some(now + self.interval());

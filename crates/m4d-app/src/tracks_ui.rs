@@ -375,7 +375,7 @@ pub fn show_tracks_panel(
         session.mark_all_dirty();
     }
 
-    if !session.annotations().seg_channels().is_empty() {
+    if surface == UiSurface::Desktop && !session.annotations().seg_channels().is_empty() {
         ui.add_space(6.0);
         ui.separator();
         if ui

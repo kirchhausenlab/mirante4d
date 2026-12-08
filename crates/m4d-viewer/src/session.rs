@@ -365,7 +365,9 @@ impl ViewerSession {
                         | ViewerCommand::CopyClipToFocusRoi
                 ) || (matches!(
                     cmd,
-                    ViewerCommand::CommitFocusRoiBounds | ViewerCommand::SetFocusRoiEditing(false)
+                    ViewerCommand::CommitFocusRoiBounds
+                        | ViewerCommand::SetFocusRoiEditing(false)
+                        | ViewerCommand::ToggleMeasurement
                 ) && self.state.focus_roi.draft_bounds.is_some())));
         if let ViewerCommand::SetChannelWindow { ch, .. } = cmd
             && let Some(slot) = self.auto_contrast_stage.get_mut(ch)
@@ -545,5 +547,16 @@ impl ViewerSession {
 
     pub fn pulse_phase_secs(&self, now: Instant) -> f32 {
         now.saturating_duration_since(self.opened_at).as_secs_f32()
+    }
+
+    pub fn track_pulse_wait(&self, now: Instant) -> Option<Duration> {
+        let has_selected_track = self.annotations.active_track_id.is_some()
+            && self.annotations.track_channels().iter().any(|c| c.visible);
+        if !has_selected_track || !self.state.layout.shows(PanelKind::Volume3D) {
+            return None;
+        }
+        let period = Duration::from_millis(66);
+        let elapsed = now.saturating_duration_since(self.last_track_pulse);
+        Some(period.saturating_sub(elapsed).max(Duration::from_millis(1)))
     }
 }
