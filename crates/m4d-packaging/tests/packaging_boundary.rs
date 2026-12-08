@@ -591,3 +591,54 @@ fn u8_packaging_output_and_multi_value_autodetect_dilation_and_t0_reuse() {
         assert!(coarse.is_core_voxel_valid(15, 10, 6));
     }
 }
+
+#[test]
+fn large_tiff_slice_sequence_does_not_leak_file_descriptors() {
+    let dir = tempdir().unwrap();
+    let seq_dir = dir.path().join("seq_200");
+    std::fs::create_dir_all(&seq_dir).unwrap();
+    let (w, h, n_slices) = (16u32, 16u32, 200u32);
+    for z in 0..n_slices {
+        let p = seq_dir.join(format!("slice_{z:05}.tif"));
+        let f = std::fs::File::create(&p).unwrap();
+        let mut enc = TiffEncoder::new(f).unwrap();
+        let pixels: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| ((i as u32 + z) % 250) as u8)
+            .collect();
+        enc.write_image::<tiff::encoder::colortype::Gray8>(w, h, &pixels)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    let fd_count = || -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .count()
+    };
+
+    #[cfg(target_os = "linux")]
+    let fds_before = fd_count();
+
+    let (ds, insp) = SourceDataset::open(&seq_dir).unwrap();
+    assert_eq!(insp.dimensions_xyz, [w, h, n_slices]);
+    let _ = detect_border_padding(&ds, &[0]).unwrap();
+    drop(ds);
+
+    let out_pkg = dir.path().join("seq_200.m4d");
+    let mut cfg = PackagingConfig::default_for(seq_dir.clone(), out_pkg.clone());
+    cfg.dataset_name = "Seq200".into();
+    cfg.target_intensity = IntensityType::U8;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = run_packaging(&cfg, &cancel, None).unwrap();
+    assert_eq!(out.manifest.dimensions_xyz, [w, h, n_slices]);
+
+    #[cfg(target_os = "linux")]
+    {
+        let fds_after = fd_count();
+        assert!(
+            fds_after <= fds_before + 16,
+            "packaging 200 single-page TIFF slices leaked file descriptors: before={fds_before}, after={fds_after}"
+        );
+    }
+}

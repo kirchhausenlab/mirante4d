@@ -1,9 +1,12 @@
 use crate::error::PackagingError;
 use m4d_format::os::read_exact_at;
 use m4d_format::{IntensityType, PhysicalUnit};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+const MAX_CACHED_MRC_FDS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MrcMode {
@@ -181,8 +184,23 @@ fn detect_big_endian(buf: &[u8; 1024]) -> bool {
     MrcMode::from_raw(le_mode).is_none() && MrcMode::from_raw(be_mode).is_some()
 }
 
+struct MrcFdCache {
+    files: HashMap<usize, Arc<File>>,
+    order: VecDeque<usize>,
+}
+
+impl MrcFdCache {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
 pub struct MrcSource {
-    files: Vec<(PathBuf, Arc<File>, MrcHeader)>,
+    files: Vec<(PathBuf, MrcHeader)>,
+    fd_cache: Mutex<MrcFdCache>,
     dimensions_xyz: [u32; 3],
     timepoint_count: u32,
     single_4d: bool,
@@ -207,12 +225,11 @@ impl MrcSource {
                     message: "MRC sequence dimensions or mode mismatch".into(),
                 });
             }
-            let file = Arc::new(File::open(&path).map_err(|e| PackagingError::io(&path, e))?);
-            files.push((path, file, hdr));
+            files.push((path, hdr));
         }
-        let single_4d = files.len() == 1 && files[0].2.nt > 1;
+        let single_4d = files.len() == 1 && files[0].1.nt > 1;
         let timepoint_count = if single_4d {
-            files[0].2.nt
+            files[0].1.nt
         } else {
             files.len() as u32
         };
@@ -221,6 +238,7 @@ impl MrcSource {
             timepoint_count,
             single_4d,
             files,
+            fd_cache: Mutex::new(MrcFdCache::new()),
         })
     }
 
@@ -233,11 +251,11 @@ impl MrcSource {
     }
 
     pub fn mode(&self) -> MrcMode {
-        self.files[0].2.mode
+        self.files[0].1.mode
     }
 
     pub fn voxel_spacing_micrometers(&self) -> Option<[f64; 3]> {
-        self.files[0].2.voxel_spacing_micrometers
+        self.files[0].1.voxel_spacing_micrometers
     }
 
     pub fn preferred_unit(&self) -> Option<PhysicalUnit> {
@@ -251,6 +269,29 @@ impl MrcSource {
         })
     }
 
+    fn open_file(&self, file_idx: usize) -> Result<Arc<File>, PackagingError> {
+        {
+            let cache = self.fd_cache.lock().expect("mrc fd cache");
+            if let Some(existing) = cache.files.get(&file_idx).cloned() {
+                return Ok(existing);
+            }
+        }
+        let path = &self.files[file_idx].0;
+        let opened = Arc::new(File::open(path).map_err(|e| PackagingError::io(path, e))?);
+        let mut cache = self.fd_cache.lock().expect("mrc fd cache");
+        if let Some(existing) = cache.files.get(&file_idx).cloned() {
+            return Ok(existing);
+        }
+        while cache.order.len() >= MAX_CACHED_MRC_FDS {
+            if let Some(evict) = cache.order.pop_front() {
+                cache.files.remove(&evict);
+            }
+        }
+        cache.order.push_back(file_idx);
+        cache.files.insert(file_idx, Arc::clone(&opened));
+        Ok(opened)
+    }
+
     pub fn read_band_f32(
         &self,
         t: u32,
@@ -258,11 +299,9 @@ impl MrcSource {
         y_start: u32,
         y_end: u32,
     ) -> Result<Vec<f32>, PackagingError> {
-        let (path, file, hdr) = if self.single_4d {
-            &self.files[0]
-        } else {
-            &self.files[t as usize]
-        };
+        let file_idx = if self.single_4d { 0 } else { t as usize };
+        let (path, hdr) = &self.files[file_idx];
+        let file = self.open_file(file_idx)?;
         let z_global = if self.single_4d {
             u64::from(t) * u64::from(hdr.nz) + u64::from(z)
         } else {
@@ -276,7 +315,7 @@ impl MrcSource {
         let byte_offset = data_offset + (z_global * ny + u64::from(y_start)) * nx * bpp;
         let count = (rows as usize) * (hdr.nx as usize);
         let mut raw = vec![0u8; count * (bpp as usize)];
-        read_exact_at(file, &mut raw, byte_offset).map_err(|e| PackagingError::io(path, e))?;
+        read_exact_at(&file, &mut raw, byte_offset).map_err(|e| PackagingError::io(path, e))?;
 
         let mut out = Vec::with_capacity(count);
         match hdr.mode {

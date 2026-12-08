@@ -1,12 +1,15 @@
 use crate::error::PackagingError;
 use m4d_format::{IntensityType, PhysicalUnit};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
+
+const MAX_OPEN_TIFF_FDS: usize = 32;
+const MAX_CACHED_MULTIPAGE_DECODERS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TiffSampleType {
@@ -58,13 +61,143 @@ pub struct TiffSource {
     files: Vec<PathBuf>,
     metadata: TiffMetadata,
     plane_map: Vec<TiffPlaneRef>,
+    pages_per_file: usize,
+    decoder_pool: TiffDecoderPool,
 }
 
-type TiffDecoderEntry = (Decoder<BufReader<File>>, usize);
+struct CachedTiffDecoder {
+    file_idx: usize,
+    decoder: Decoder<BufReader<File>>,
+    current_ifd: usize,
+}
 
-thread_local! {
-    static TIFF_DECODER_CACHE: RefCell<HashMap<PathBuf, TiffDecoderEntry>> =
-        RefCell::new(HashMap::new());
+struct TiffPoolInner {
+    open_count: usize,
+    idle: VecDeque<CachedTiffDecoder>,
+}
+
+struct TiffDecoderPool {
+    inner: Mutex<TiffPoolInner>,
+    cv: Condvar,
+}
+
+impl TiffDecoderPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(TiffPoolInner {
+                open_count: 0,
+                idle: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire_slot(&self) -> TiffSlotPermit<'_> {
+        let mut inner = self.inner.lock().expect("tiff pool");
+        loop {
+            if inner.open_count < MAX_OPEN_TIFF_FDS {
+                inner.open_count += 1;
+                return TiffSlotPermit {
+                    pool: self,
+                    active: true,
+                };
+            }
+            if let Some(evicted) = inner.idle.pop_front() {
+                drop(evicted);
+                return TiffSlotPermit {
+                    pool: self,
+                    active: true,
+                };
+            }
+            inner = self.cv.wait(inner).expect("tiff pool wait");
+        }
+    }
+
+    fn checkout_multipage(
+        &self,
+        file_idx: usize,
+        path: &Path,
+        target_ifd: usize,
+    ) -> Result<(TiffSlotPermit<'_>, Decoder<BufReader<File>>, usize), PackagingError> {
+        {
+            let mut inner = self.inner.lock().expect("tiff pool");
+            loop {
+                let best_pos = inner
+                    .idle
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.file_idx == file_idx)
+                    .min_by_key(|(_, e)| {
+                        if e.current_ifd <= target_ifd {
+                            (0u8, target_ifd - e.current_ifd)
+                        } else {
+                            (1u8, e.current_ifd - target_ifd)
+                        }
+                    })
+                    .map(|(pos, _)| pos);
+                if let Some(pos) = best_pos {
+                    let entry = inner.idle.remove(pos).unwrap();
+                    let permit = TiffSlotPermit {
+                        pool: self,
+                        active: true,
+                    };
+                    return Ok((permit, entry.decoder, entry.current_ifd));
+                }
+                if inner.open_count < MAX_OPEN_TIFF_FDS {
+                    inner.open_count += 1;
+                    break;
+                }
+                if let Some(evicted) = inner.idle.pop_front() {
+                    drop(evicted);
+                    break;
+                }
+                inner = self.cv.wait(inner).expect("tiff pool wait");
+            }
+        }
+        let permit = TiffSlotPermit {
+            pool: self,
+            active: true,
+        };
+        let dec = open_decoder(path)?;
+        Ok((permit, dec, 0))
+    }
+
+    fn release_multipage(
+        &self,
+        mut permit: TiffSlotPermit<'_>,
+        file_idx: usize,
+        decoder: Decoder<BufReader<File>>,
+        current_ifd: usize,
+    ) {
+        permit.active = false;
+        let mut inner = self.inner.lock().expect("tiff pool");
+        if inner.idle.len() < MAX_CACHED_MULTIPAGE_DECODERS {
+            inner.idle.push_back(CachedTiffDecoder {
+                file_idx,
+                decoder,
+                current_ifd,
+            });
+        } else {
+            drop(decoder);
+            inner.open_count = inner.open_count.saturating_sub(1);
+        }
+        self.cv.notify_one();
+    }
+}
+
+struct TiffSlotPermit<'a> {
+    pool: &'a TiffDecoderPool,
+    active: bool,
+}
+
+impl Drop for TiffSlotPermit<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inner = self.pool.inner.lock().expect("tiff pool");
+            inner.open_count = inner.open_count.saturating_sub(1);
+            self.pool.cv.notify_one();
+        }
+    }
 }
 
 impl TiffSource {
@@ -99,6 +232,8 @@ impl TiffSource {
                 files,
                 metadata: meta,
                 plane_map,
+                pages_per_file: pages_first,
+                decoder_pool: TiffDecoderPool::new(),
             });
         }
 
@@ -184,6 +319,8 @@ impl TiffSource {
                 time_step_seconds: hints.time_step,
             },
             plane_map,
+            pages_per_file: pages_first,
+            decoder_pool: TiffDecoderPool::new(),
         })
     }
 
@@ -199,31 +336,44 @@ impl TiffSource {
         let path = &self.files[pref.file_idx];
         let target_ifd = pref.ifd_idx;
 
-        TIFF_DECODER_CACHE.with(|cell| {
-            let mut map = cell.borrow_mut();
-            let entry = match map.entry(path.clone()) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let dec = open_decoder(path)?;
-                    v.insert((dec, 0usize))
-                }
-            };
-            if entry.1 != target_ifd {
-                entry
-                    .0
-                    .seek_to_image(target_ifd)
+        if self.pages_per_file <= 1 {
+            let _permit = self.decoder_pool.acquire_slot();
+            let mut dec = open_decoder(path)?;
+            let result = dec.read_image().map_err(|e| PackagingError::Tiff {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+            return decode_result_to_f32(result, path);
+        }
+
+        let (permit, mut dec, cur_ifd) =
+            self.decoder_pool
+                .checkout_multipage(pref.file_idx, path, target_ifd)?;
+        let read_res = (|| -> Result<DecodingResult, PackagingError> {
+            if cur_ifd != target_ifd {
+                dec.seek_to_image(target_ifd)
                     .map_err(|e| PackagingError::Tiff {
                         path: path.clone(),
                         message: e.to_string(),
                     })?;
-                entry.1 = target_ifd;
             }
-            let result = entry.0.read_image().map_err(|e| PackagingError::Tiff {
+            dec.read_image().map_err(|e| PackagingError::Tiff {
                 path: path.clone(),
                 message: e.to_string(),
-            })?;
-            decode_result_to_f32(result, path)
-        })
+            })
+        })();
+        match read_res {
+            Ok(result) => {
+                self.decoder_pool
+                    .release_multipage(permit, pref.file_idx, dec, target_ifd);
+                decode_result_to_f32(result, path)
+            }
+            Err(err) => {
+                drop(dec);
+                drop(permit);
+                Err(err)
+            }
+        }
     }
 
     pub fn read_band_f32(

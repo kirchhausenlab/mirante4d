@@ -229,14 +229,9 @@ impl PackageReader {
 
     fn shard_file(&self, shard_id: u32) -> Result<Arc<File>, FormatError> {
         {
-            let mut cache = self.fd_cache.lock().expect("fd cache");
+            let cache = self.fd_cache.lock().expect("fd cache");
             if let Some(existing) = cache.files.get(&shard_id).cloned() {
                 return Ok(existing);
-            }
-            if cache.order.len() >= MAX_CACHED_SHARD_FDS
-                && let Some(evict) = cache.order.pop_front()
-            {
-                cache.files.remove(&evict);
             }
         }
         let path = self.shard_path(shard_id);
@@ -244,6 +239,11 @@ impl PackageReader {
         let mut cache = self.fd_cache.lock().expect("fd cache");
         if let Some(existing) = cache.files.get(&shard_id).cloned() {
             return Ok(existing);
+        }
+        while cache.order.len() >= MAX_CACHED_SHARD_FDS {
+            if let Some(evict) = cache.order.pop_front() {
+                cache.files.remove(&evict);
+            }
         }
         cache.order.push_back(shard_id);
         cache.files.insert(shard_id, Arc::clone(&opened));
