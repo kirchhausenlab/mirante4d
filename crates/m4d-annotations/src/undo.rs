@@ -78,16 +78,44 @@ impl SegUndoHistory {
         }
     }
 
-    pub fn pop_undo(&mut self) -> Option<SegUndoStep> {
-        let step = self.undo_stack.pop_back()?;
-        self.redo_stack.push(step.clone());
-        Some(step)
+    pub fn peek_undo(&self) -> Option<&SegUndoStep> {
+        self.undo_stack.back()
     }
 
-    pub fn pop_redo(&mut self) -> Option<SegUndoStep> {
-        let step = self.redo_stack.pop()?;
-        self.undo_stack.push_back(step.clone());
-        Some(step)
+    pub fn commit_undo(&mut self) -> bool {
+        let Some(step) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        self.redo_stack.push(step);
+        true
+    }
+
+    pub fn peek_redo(&self) -> Option<&SegUndoStep> {
+        self.redo_stack.last()
+    }
+
+    pub fn commit_redo(&mut self) -> bool {
+        let Some(step) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push_back(step);
+        true
+    }
+
+    pub fn purge_channel(&mut self, channel_id: u32) {
+        let retain_step = |step: &mut SegUndoStep| {
+            step.deltas.retain(|d| d.key.channel != channel_id);
+            step.bytes = step.deltas.iter().map(ChunkDelta::byte_len).sum();
+            !step.deltas.is_empty()
+        };
+        self.undo_stack.retain_mut(retain_step);
+        self.redo_stack.retain_mut(retain_step);
+        self.total_bytes = self
+            .undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|s| s.bytes)
+            .sum();
     }
 
     pub fn can_undo(&self) -> bool {

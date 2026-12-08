@@ -1,11 +1,68 @@
 use crate::error::AnnotationError;
+use crate::label_io::alloc_monotonic_u32_tx;
+use crate::labels::deterministic_label_color;
 use crate::tracks::{TrackChannel, TrackPoint, TrackRecord, TrackUndoOp, TracksStore};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
+use std::collections::HashMap;
 use std::path::Path;
+
+pub(crate) enum TrackColorInit {
+    Explicit(Option<[f32; 3]>),
+    Deterministic,
+}
+
+pub(crate) struct BulkTrackSpec {
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub sort_order: i32,
+    pub color: TrackColorInit,
+    pub parent_index: Option<usize>,
+    pub points: Vec<(u32, [f64; 3])>,
+}
+
+pub(crate) struct BulkChannelSpec {
+    pub name: String,
+    pub visible: bool,
+    pub color_srgb: Option<[f32; 3]>,
+    pub override_color: bool,
+    pub point_radius: f32,
+    pub line_width: f32,
+    pub trail_length: u32,
+    pub all_past: bool,
+    pub show_past_centroids: bool,
+    pub tracks: Vec<BulkTrackSpec>,
+}
+
+impl BulkChannelSpec {
+    pub(crate) fn default_with_tracks(name: String, tracks: Vec<BulkTrackSpec>) -> Self {
+        Self {
+            name,
+            visible: true,
+            color_srgb: None,
+            override_color: false,
+            point_radius: 1.5,
+            line_width: 1.5,
+            trail_length: 10,
+            all_past: false,
+            show_past_centroids: false,
+            tracks,
+        }
+    }
+}
 
 impl TracksStore {
     pub fn import_sqlite(&mut self, src_db: &Path) -> Result<Vec<TrackChannel>, AnnotationError> {
-        let src_conn = Connection::open(src_db)?;
+        if !src_db.exists() {
+            return Err(AnnotationError::io(
+                src_db,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "sqlite file not found"),
+            ));
+        }
+        let src_conn = Connection::open_with_flags(
+            src_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         let mut ch_stmt = src_conn.prepare(
             "SELECT id, name, visible, r, g, b, override_color, point_radius, line_width, trail_length, all_past, show_past_centroids
              FROM track_channels ORDER BY id",
@@ -27,19 +84,8 @@ impl TracksStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut created = Vec::with_capacity(src_channels.len());
+        let mut specs = Vec::with_capacity(src_channels.len());
         for src_ch in src_channels {
-            let mut ch = self.create_channel(&src_ch.name)?;
-            ch.visible = src_ch.visible;
-            ch.color_srgb = src_ch.color_srgb;
-            ch.override_color = src_ch.override_color;
-            ch.point_radius = src_ch.point_radius;
-            ch.line_width = src_ch.line_width;
-            ch.trail_length = src_ch.trail_length;
-            ch.all_past = src_ch.all_past;
-            ch.show_past_centroids = src_ch.show_past_centroids;
-            self.update_channel_style(&ch)?;
-
             let mut tr_stmt = src_conn.prepare(
                 "SELECT id, channel_id, name, visible, locked, sort_order, cr, cg, cb, parent_id
                  FROM tracks WHERE channel_id = ?1 ORDER BY sort_order, id",
@@ -48,21 +94,16 @@ impl TracksStore {
                 .query_map(params![src_ch.id], row_to_track)?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let mut id_map = std::collections::HashMap::new();
-            for st in &src_tracks {
-                let mut tr = self.create_track(ch.id, Some(&st.name), None)?;
-                tr.visible = st.visible;
-                tr.locked = st.locked;
-                tr.sort_order = st.sort_order;
-                tr.color_override = st.color_override;
-                update_track_row(&self.conn, &tr)?;
-                id_map.insert(st.id, tr.id);
+            let mut src_id_to_idx = HashMap::with_capacity(src_tracks.len());
+            for (idx, st) in src_tracks.iter().enumerate() {
+                src_id_to_idx.insert(st.id, idx);
             }
 
             let mut pt_stmt = src_conn.prepare(
                 "SELECT p.track_id, p.t, p.x, p.y, p.z
                  FROM track_points p INNER JOIN tracks tr ON tr.id = p.track_id
-                 WHERE tr.channel_id = ?1",
+                 WHERE tr.channel_id = ?1
+                 ORDER BY p.track_id, p.t",
             )?;
             let pts: Vec<TrackPoint> = pt_stmt
                 .query_map(params![src_ch.id], |r| {
@@ -76,43 +117,188 @@ impl TracksStore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let tx = self.conn.unchecked_transaction()?;
+            let mut track_points: Vec<Vec<(u32, [f64; 3])>> = vec![Vec::new(); src_tracks.len()];
             for p in pts {
-                if let Some(&new_tid) = id_map.get(&p.track_id) {
+                if let Some(&idx) = src_id_to_idx.get(&p.track_id) {
+                    track_points[idx].push((p.t, [p.x, p.y, p.z]));
+                }
+            }
+
+            let mut track_specs = Vec::with_capacity(src_tracks.len());
+            for (idx, st) in src_tracks.into_iter().enumerate() {
+                let parent_index = match st.parent_id {
+                    None => None,
+                    Some(pid) => match src_id_to_idx.get(&pid) {
+                        Some(&pidx) => Some(pidx),
+                        None => {
+                            return Err(AnnotationError::InvalidInput(format!(
+                                "imported track {} references missing or cross-channel parent {}",
+                                st.id, pid
+                            )));
+                        }
+                    },
+                };
+                track_specs.push(BulkTrackSpec {
+                    name: st.name,
+                    visible: st.visible,
+                    locked: st.locked,
+                    sort_order: st.sort_order,
+                    color: TrackColorInit::Explicit(st.color_override),
+                    parent_index,
+                    points: std::mem::take(&mut track_points[idx]),
+                });
+            }
+
+            specs.push(BulkChannelSpec {
+                name: src_ch.name,
+                visible: src_ch.visible,
+                color_srgb: Some(src_ch.color_srgb),
+                override_color: src_ch.override_color,
+                point_radius: src_ch.point_radius,
+                line_width: src_ch.line_width,
+                trail_length: src_ch.trail_length,
+                all_past: src_ch.all_past,
+                show_past_centroids: src_ch.show_past_centroids,
+                tracks: track_specs,
+            });
+        }
+
+        self.insert_bulk_channels(specs, false)
+    }
+
+    pub(crate) fn insert_bulk_channels(
+        &mut self,
+        specs: Vec<BulkChannelSpec>,
+        mark_dirty: bool,
+    ) -> Result<Vec<TrackChannel>, AnnotationError> {
+        for spec in &specs {
+            validate_bulk_channel(spec)?;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut created = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let ch_id = alloc_monotonic_u32_tx(
+                &tx,
+                "next_channel_id",
+                "SELECT COALESCE(MAX(id) + 1, 0) FROM track_channels",
+                0,
+            )?;
+            let col = spec
+                .color_srgb
+                .unwrap_or_else(|| deterministic_label_color((ch_id as u16).saturating_add(1)));
+            tx.execute(
+                "INSERT INTO track_channels (id, name, visible, r, g, b, override_color, point_radius, line_width, trail_length, all_past, show_past_centroids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    ch_id,
+                    spec.name,
+                    i64::from(spec.visible),
+                    col[0],
+                    col[1],
+                    col[2],
+                    i64::from(spec.override_color),
+                    spec.point_radius,
+                    spec.line_width,
+                    spec.trail_length,
+                    i64::from(spec.all_past),
+                    i64::from(spec.show_past_centroids),
+                ],
+            )?;
+
+            let mut track_ids = Vec::with_capacity(spec.tracks.len());
+            for _ in 0..spec.tracks.len() {
+                let tid = alloc_monotonic_u32_tx(
+                    &tx,
+                    "next_track_id",
+                    "SELECT COALESCE(MAX(id) + 1, 1) FROM tracks",
+                    1,
+                )?;
+                track_ids.push(tid);
+            }
+
+            for (idx, tspec) in spec.tracks.into_iter().enumerate() {
+                let tid = track_ids[idx];
+                let color_override = match tspec.color {
+                    TrackColorInit::Explicit(c) => c,
+                    TrackColorInit::Deterministic => {
+                        Some(deterministic_label_color((tid as u16).max(1)))
+                    }
+                };
+                let tr = TrackRecord {
+                    id: tid,
+                    channel_id: ch_id,
+                    name: tspec.name,
+                    visible: tspec.visible,
+                    locked: tspec.locked,
+                    sort_order: tspec.sort_order,
+                    color_override,
+                    parent_id: tspec.parent_index.map(|pi| track_ids[pi]),
+                };
+                insert_track_row(&tx, &tr)?;
+                for (t, pos) in tspec.points {
                     tx.execute(
-                        "INSERT INTO track_points (track_id, t, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![new_tid, p.t, p.x, p.y, p.z],
+                        "INSERT INTO track_points (track_id, t, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(track_id, t) DO UPDATE SET x=excluded.x, y=excluded.y, z=excluded.z",
+                        params![tid, t, pos[0], pos[1], pos[2]],
                     )?;
                 }
             }
-            tx.commit()?;
-            self.dirty_channels.remove(&ch.id);
-            created.push(ch);
+
+            created.push(TrackChannel {
+                id: ch_id,
+                name: spec.name,
+                visible: spec.visible,
+                color_srgb: col,
+                override_color: spec.override_color,
+                point_radius: spec.point_radius,
+                line_width: spec.line_width,
+                trail_length: spec.trail_length,
+                all_past: spec.all_past,
+                show_past_centroids: spec.show_past_centroids,
+            });
+        }
+        tx.commit()?;
+        if mark_dirty {
+            for ch in &created {
+                self.dirty_channels.insert(ch.id);
+            }
         }
         Ok(created)
     }
 
     pub fn undo(&mut self) -> Result<bool, AnnotationError> {
-        let Some(op) = self.undo.pop_back() else {
+        let Some(op) = self.undo.back().cloned() else {
             return Ok(false);
         };
+        let dirty_ch = op.channel_id();
+        let tx = self.conn.unchecked_transaction()?;
         match &op {
             TrackUndoOp::CreateTrack(tr) => {
-                self.conn
-                    .execute("DELETE FROM track_points WHERE track_id=?1", params![tr.id])?;
-                self.conn
-                    .execute("DELETE FROM tracks WHERE id=?1", params![tr.id])?;
-                self.dirty_channels.insert(tr.channel_id);
+                tx.execute(
+                    "UPDATE tracks SET parent_id = NULL WHERE parent_id = ?1",
+                    params![tr.id],
+                )?;
+                tx.execute("DELETE FROM track_points WHERE track_id=?1", params![tr.id])?;
+                tx.execute("DELETE FROM tracks WHERE id=?1", params![tr.id])?;
             }
-            TrackUndoOp::DeleteTrack { track, points } => {
-                insert_track_row(&self.conn, track)?;
+            TrackUndoOp::DeleteTrack {
+                track,
+                points,
+                cleared_children,
+            } => {
+                insert_track_row(&tx, track)?;
                 for p in points {
-                    self.conn.execute(
+                    tx.execute(
                         "INSERT INTO track_points (track_id, t, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![p.track_id, p.t, p.x, p.y, p.z],
                     )?;
                 }
-                self.dirty_channels.insert(track.channel_id);
+                for &child_id in cleared_children {
+                    tx.execute(
+                        "UPDATE tracks SET parent_id = ?1 WHERE id = ?2",
+                        params![track.id, child_id],
+                    )?;
+                }
             }
             TrackUndoOp::SetPoint {
                 track_id,
@@ -120,52 +306,53 @@ impl TracksStore {
                 before,
                 ..
             } => {
-                apply_point_opt(&self.conn, *track_id, *t, *before)?;
-                if let Some(tr) = self.get_track(*track_id)? {
-                    self.dirty_channels.insert(tr.channel_id);
-                }
+                apply_point_opt(&tx, *track_id, *t, *before)?;
             }
             TrackUndoOp::UpdateTrackMeta { before, .. } => {
-                update_track_row(&self.conn, before)?;
-                self.dirty_channels.insert(before.channel_id);
+                update_track_row(&tx, before)?;
             }
         }
+        tx.commit()?;
+        self.undo.pop_back();
         self.redo.push(op);
+        self.dirty_channels.insert(dirty_ch);
         Ok(true)
     }
 
     pub fn redo(&mut self) -> Result<bool, AnnotationError> {
-        let Some(op) = self.redo.pop() else {
+        let Some(op) = self.redo.last().cloned() else {
             return Ok(false);
         };
+        let dirty_ch = op.channel_id();
+        let tx = self.conn.unchecked_transaction()?;
         match &op {
             TrackUndoOp::CreateTrack(tr) => {
-                insert_track_row(&self.conn, tr)?;
-                self.dirty_channels.insert(tr.channel_id);
+                insert_track_row(&tx, tr)?;
             }
             TrackUndoOp::DeleteTrack { track, .. } => {
-                self.conn.execute(
+                tx.execute(
+                    "UPDATE tracks SET parent_id = NULL WHERE parent_id = ?1",
+                    params![track.id],
+                )?;
+                tx.execute(
                     "DELETE FROM track_points WHERE track_id=?1",
                     params![track.id],
                 )?;
-                self.conn
-                    .execute("DELETE FROM tracks WHERE id=?1", params![track.id])?;
-                self.dirty_channels.insert(track.channel_id);
+                tx.execute("DELETE FROM tracks WHERE id=?1", params![track.id])?;
             }
             TrackUndoOp::SetPoint {
                 track_id, t, after, ..
             } => {
-                apply_point_opt(&self.conn, *track_id, *t, *after)?;
-                if let Some(tr) = self.get_track(*track_id)? {
-                    self.dirty_channels.insert(tr.channel_id);
-                }
+                apply_point_opt(&tx, *track_id, *t, *after)?;
             }
             TrackUndoOp::UpdateTrackMeta { after, .. } => {
-                update_track_row(&self.conn, after)?;
-                self.dirty_channels.insert(after.channel_id);
+                update_track_row(&tx, after)?;
             }
         }
+        tx.commit()?;
+        self.redo.pop();
         self.undo.push_back(op);
+        self.dirty_channels.insert(dirty_ch);
         Ok(true)
     }
 
@@ -176,6 +363,77 @@ impl TracksStore {
             self.undo.pop_front();
         }
     }
+}
+
+fn validate_bulk_channel(spec: &BulkChannelSpec) -> Result<(), AnnotationError> {
+    if let Some(col) = spec.color_srgb
+        && !col.iter().all(|c| c.is_finite())
+    {
+        return Err(AnnotationError::InvalidInput(
+            "non-finite track channel color".into(),
+        ));
+    }
+    if !spec.point_radius.is_finite() || !spec.line_width.is_finite() {
+        return Err(AnnotationError::InvalidInput(
+            "non-finite track channel style".into(),
+        ));
+    }
+    let n = spec.tracks.len();
+    for (idx, tr) in spec.tracks.iter().enumerate() {
+        if let TrackColorInit::Explicit(Some(col)) = tr.color
+            && !col.iter().all(|c| c.is_finite())
+        {
+            return Err(AnnotationError::InvalidInput(
+                "non-finite track color override".into(),
+            ));
+        }
+        if let Some(pi) = tr.parent_index {
+            if pi >= n {
+                return Err(AnnotationError::InvalidInput(format!(
+                    "track parent index {pi} out of bounds"
+                )));
+            }
+            if pi == idx {
+                return Err(AnnotationError::InvalidInput(
+                    "track cannot be its own parent".into(),
+                ));
+            }
+        }
+        for &(_, pos) in &tr.points {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err(AnnotationError::InvalidInput(
+                    "non-finite track point coordinates".into(),
+                ));
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut cur = Some(start);
+        let mut path = Vec::new();
+        while let Some(node) = cur {
+            match state[node] {
+                1 => {
+                    return Err(AnnotationError::InvalidInput(
+                        "lineage cycle detected in imported tracks".into(),
+                    ));
+                }
+                2 => break,
+                _ => {
+                    state[node] = 1;
+                    path.push(node);
+                    cur = spec.tracks[node].parent_index;
+                }
+            }
+        }
+        for node in path {
+            state[node] = 2;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {

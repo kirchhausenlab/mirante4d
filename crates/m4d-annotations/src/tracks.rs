@@ -1,4 +1,5 @@
 use crate::error::AnnotationError;
+use crate::label_io::{alloc_monotonic_u32_tx, seed_tracks_store_meta};
 use crate::labels::deterministic_label_color;
 use crate::tracks_io::{insert_track_row, row_to_track, update_track_row};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -48,8 +49,10 @@ pub(crate) enum TrackUndoOp {
     DeleteTrack {
         track: TrackRecord,
         points: Vec<TrackPoint>,
+        cleared_children: Vec<u32>,
     },
     SetPoint {
+        channel_id: u32,
         track_id: u32,
         t: u32,
         before: Option<[f64; 3]>,
@@ -59,6 +62,17 @@ pub(crate) enum TrackUndoOp {
         before: TrackRecord,
         after: TrackRecord,
     },
+}
+
+impl TrackUndoOp {
+    pub(crate) fn channel_id(&self) -> u32 {
+        match self {
+            Self::CreateTrack(tr) => tr.channel_id,
+            Self::DeleteTrack { track, .. } => track.channel_id,
+            Self::SetPoint { channel_id, .. } => *channel_id,
+            Self::UpdateTrackMeta { before, .. } => before.channel_id,
+        }
+    }
 }
 
 pub struct TracksStore {
@@ -71,7 +85,7 @@ pub struct TracksStore {
 
 impl TracksStore {
     pub fn open(db_path: &Path) -> Result<Self, AnnotationError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         }
         let conn = Connection::open(db_path)?;
@@ -79,6 +93,10 @@ impl TracksStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS store_meta (
+                 key TEXT PRIMARY KEY,
+                 value INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS track_channels (
                  id INTEGER PRIMARY KEY,
                  name TEXT NOT NULL,
@@ -115,6 +133,7 @@ impl TracksStore {
              );
              CREATE INDEX IF NOT EXISTS idx_tracks_channel ON tracks(channel_id);",
         )?;
+        seed_tracks_store_meta(&conn)?;
         Ok(Self {
             conn,
             undo: VecDeque::new(),
@@ -153,17 +172,20 @@ impl TracksStore {
     }
 
     pub fn create_channel(&mut self, name: &str) -> Result<TrackChannel, AnnotationError> {
-        let next_id: u32 = self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let next_id = alloc_monotonic_u32_tx(
+            &tx,
+            "next_channel_id",
             "SELECT COALESCE(MAX(id) + 1, 0) FROM track_channels",
-            [],
-            |r| r.get(0),
+            0,
         )?;
         let col = deterministic_label_color((next_id as u16).saturating_add(1));
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO track_channels (id, name, visible, r, g, b, override_color, point_radius, line_width, trail_length, all_past, show_past_centroids)
              VALUES (?1, ?2, 1, ?3, ?4, ?5, 0, 1.5, 1.5, 10, 0, 0)",
             params![next_id, name, col[0], col[1], col[2]],
         )?;
+        tx.commit()?;
         self.dirty_channels.insert(next_id);
         Ok(TrackChannel {
             id: next_id,
@@ -202,11 +224,13 @@ impl TracksStore {
     }
 
     pub fn rename_channel(&mut self, channel_id: u32, name: &str) -> Result<(), AnnotationError> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE track_channels SET name = ?1 WHERE id = ?2",
             params![name, channel_id],
         )?;
-        self.dirty_channels.insert(channel_id);
+        if changed > 0 {
+            self.dirty_channels.insert(channel_id);
+        }
         Ok(())
     }
 
@@ -226,11 +250,22 @@ impl TracksStore {
         )?;
         tx.commit()?;
         self.dirty_channels.remove(&channel_id);
+        self.purge_undo_for_channel(channel_id);
         Ok(())
     }
 
     pub fn clear_all_tracks(&mut self, channel_id: u32) -> Result<(), AnnotationError> {
         let tx = self.conn.unchecked_transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM track_channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM track_points WHERE track_id IN (SELECT id FROM tracks WHERE channel_id = ?1)",
             params![channel_id],
@@ -241,11 +276,20 @@ impl TracksStore {
         )?;
         tx.commit()?;
         self.dirty_channels.insert(channel_id);
+        self.purge_undo_for_channel(channel_id);
         Ok(())
     }
 
     pub fn update_channel_style(&mut self, ch: &TrackChannel) -> Result<(), AnnotationError> {
-        self.conn.execute(
+        if !ch.color_srgb.iter().all(|c| c.is_finite())
+            || !ch.point_radius.is_finite()
+            || !ch.line_width.is_finite()
+        {
+            return Err(AnnotationError::InvalidInput(
+                "track channel style values must be finite".into(),
+            ));
+        }
+        let changed = self.conn.execute(
             "UPDATE track_channels
              SET name=?1, visible=?2, r=?3, g=?4, b=?5, override_color=?6, point_radius=?7, line_width=?8, trail_length=?9, all_past=?10, show_past_centroids=?11
              WHERE id=?12",
@@ -264,7 +308,9 @@ impl TracksStore {
                 ch.id
             ],
         )?;
-        self.dirty_channels.insert(ch.id);
+        if changed > 0 {
+            self.dirty_channels.insert(ch.id);
+        }
         Ok(())
     }
 
@@ -274,12 +320,48 @@ impl TracksStore {
         name: Option<&str>,
         parent_id: Option<u32>,
     ) -> Result<TrackRecord, AnnotationError> {
-        let next_id: u32 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(id) + 1, 1) FROM tracks", [], |r| {
-                    r.get(0)
-                })?;
-        let max_order: Option<i32> = self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let ch_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM track_channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ch_exists.is_none() {
+            return Err(AnnotationError::InvalidInput(format!(
+                "unknown track channel {channel_id}"
+            )));
+        }
+        if let Some(pid) = parent_id {
+            let parent_ch: Option<u32> = tx
+                .query_row(
+                    "SELECT channel_id FROM tracks WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match parent_ch {
+                None => {
+                    return Err(AnnotationError::InvalidInput(format!(
+                        "unknown parent track {pid}"
+                    )));
+                }
+                Some(pch) if pch != channel_id => {
+                    return Err(AnnotationError::InvalidInput(
+                        "parent track belongs to a different channel".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let next_id = alloc_monotonic_u32_tx(
+            &tx,
+            "next_track_id",
+            "SELECT COALESCE(MAX(id) + 1, 1) FROM tracks",
+            1,
+        )?;
+        let max_order: Option<i32> = tx.query_row(
             "SELECT MAX(sort_order) FROM tracks WHERE channel_id = ?1",
             params![channel_id],
             |r| r.get(0),
@@ -297,7 +379,8 @@ impl TracksStore {
             color_override: Some(col),
             parent_id,
         };
-        insert_track_row(&self.conn, &track)?;
+        insert_track_row(&tx, &track)?;
+        tx.commit()?;
         self.dirty_channels.insert(channel_id);
         self.push_undo(TrackUndoOp::CreateTrack(track.clone()));
         Ok(track)
@@ -336,15 +419,31 @@ impl TracksStore {
             return Ok(());
         };
         let points = self.points_for_track(track_id)?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM track_points WHERE track_id = ?1",
-            params![track_id],
-        )?;
-        tx.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
-        tx.commit()?;
+        let cleared_children = {
+            let tx = self.conn.unchecked_transaction()?;
+            let mut stmt = tx.prepare("SELECT id FROM tracks WHERE parent_id = ?1 ORDER BY id")?;
+            let children: Vec<u32> = stmt
+                .query_map(params![track_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.execute(
+                "UPDATE tracks SET parent_id = NULL WHERE parent_id = ?1",
+                params![track_id],
+            )?;
+            tx.execute(
+                "DELETE FROM track_points WHERE track_id = ?1",
+                params![track_id],
+            )?;
+            tx.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+            tx.commit()?;
+            children
+        };
         self.dirty_channels.insert(track.channel_id);
-        self.push_undo(TrackUndoOp::DeleteTrack { track, points });
+        self.push_undo(TrackUndoOp::DeleteTrack {
+            track,
+            points,
+            cleared_children,
+        });
         Ok(())
     }
 
@@ -355,11 +454,56 @@ impl TracksStore {
                 updated.id
             )));
         };
+        if updated.channel_id != before.channel_id {
+            return Err(AnnotationError::InvalidInput(
+                "cannot move track across channels".into(),
+            ));
+        }
+        if let Some(color) = updated.color_override
+            && !color.iter().all(|c| c.is_finite())
+        {
+            return Err(AnnotationError::InvalidInput(
+                "track color must be finite".into(),
+            ));
+        }
+        if let Some(pid) = updated.parent_id {
+            if pid == updated.id {
+                return Err(AnnotationError::InvalidInput(
+                    "track cannot be its own parent".into(),
+                ));
+            }
+            let Some(parent) = self.get_track(pid)? else {
+                return Err(AnnotationError::InvalidInput(format!(
+                    "unknown parent track {pid}"
+                )));
+            };
+            if parent.channel_id != before.channel_id {
+                return Err(AnnotationError::InvalidInput(
+                    "parent track belongs to a different channel".into(),
+                ));
+            }
+            let mut cur = parent.parent_id;
+            let mut seen = HashSet::new();
+            seen.insert(pid);
+            while let Some(anc_id) = cur {
+                if anc_id == updated.id {
+                    return Err(AnnotationError::InvalidInput(
+                        "parent assignment creates a lineage cycle".into(),
+                    ));
+                }
+                if !seen.insert(anc_id) {
+                    return Err(AnnotationError::InvalidInput(
+                        "existing lineage cycle detected".into(),
+                    ));
+                }
+                cur = self.get_track(anc_id)?.and_then(|t| t.parent_id);
+            }
+        }
         if &before == updated {
             return Ok(());
         }
         update_track_row(&self.conn, updated)?;
-        self.dirty_channels.insert(updated.channel_id);
+        self.dirty_channels.insert(before.channel_id);
         self.push_undo(TrackUndoOp::UpdateTrackMeta {
             before,
             after: updated.clone(),
@@ -373,11 +517,18 @@ impl TracksStore {
         t: u32,
         pos_world: [f64; 3],
     ) -> Result<(), AnnotationError> {
-        if let Some(tr) = self.get_track(track_id)? {
-            if tr.locked {
-                return Ok(());
-            }
-            self.dirty_channels.insert(tr.channel_id);
+        if !pos_world.iter().all(|v| v.is_finite()) {
+            return Err(AnnotationError::InvalidInput(
+                "track point coordinates must be finite".into(),
+            ));
+        }
+        let Some(tr) = self.get_track(track_id)? else {
+            return Err(AnnotationError::InvalidInput(format!(
+                "unknown track {track_id}"
+            )));
+        };
+        if tr.locked {
+            return Ok(());
         }
         let before: Option<[f64; 3]> = self
             .conn
@@ -392,7 +543,9 @@ impl TracksStore {
              ON CONFLICT(track_id, t) DO UPDATE SET x=excluded.x, y=excluded.y, z=excluded.z",
             params![track_id, t, pos_world[0], pos_world[1], pos_world[2]],
         )?;
+        self.dirty_channels.insert(tr.channel_id);
         self.push_undo(TrackUndoOp::SetPoint {
+            channel_id: tr.channel_id,
             track_id,
             t,
             before,
@@ -402,11 +555,13 @@ impl TracksStore {
     }
 
     pub fn delete_point(&mut self, track_id: u32, t: u32) -> Result<(), AnnotationError> {
-        if let Some(tr) = self.get_track(track_id)? {
-            if tr.locked {
-                return Ok(());
-            }
-            self.dirty_channels.insert(tr.channel_id);
+        let Some(tr) = self.get_track(track_id)? else {
+            return Err(AnnotationError::InvalidInput(format!(
+                "unknown track {track_id}"
+            )));
+        };
+        if tr.locked {
+            return Ok(());
         }
         let before: Option<[f64; 3]> = self
             .conn
@@ -423,7 +578,9 @@ impl TracksStore {
             "DELETE FROM track_points WHERE track_id = ?1 AND t = ?2",
             params![track_id, t],
         )?;
+        self.dirty_channels.insert(tr.channel_id);
         self.push_undo(TrackUndoOp::SetPoint {
+            channel_id: tr.channel_id,
             track_id,
             t,
             before,
@@ -497,15 +654,26 @@ impl TracksStore {
     }
 
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         let tmp = parent.join(format!(".tracks-save-{}.sqlite", uuid::Uuid::new_v4()));
         let escaped = tmp.to_string_lossy().replace('\'', "''");
-        self.conn.execute(&format!("VACUUM INTO '{escaped}'"), [])?;
+        if let Err(err) = self.conn.execute(&format!("VACUUM INTO '{escaped}'"), []) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         fs::rename(&tmp, destination).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             AnnotationError::io(destination, e)
         })?;
         Ok(())
+    }
+
+    fn purge_undo_for_channel(&mut self, channel_id: u32) {
+        self.undo.retain(|op| op.channel_id() != channel_id);
+        self.redo.retain(|op| op.channel_id() != channel_id);
     }
 }

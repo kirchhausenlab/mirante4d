@@ -1,12 +1,19 @@
 use crate::error::AnnotationError;
 use crate::labels::{LABEL_CHUNK_DIM, SegmentationStore};
 use crate::tracks::{TrackChannel, TracksStore};
+use crate::tracks_io::{BulkChannelSpec, BulkTrackSpec, TrackColorInit};
 use std::collections::{HashMap, HashSet};
 
 pub struct SegToTracksResult {
     pub channel: TrackChannel,
     pub track_count: usize,
     pub point_count: usize,
+}
+
+struct ConvertedTrack {
+    name: String,
+    color: [f32; 3],
+    points: Vec<(u32, [f64; 3])>,
 }
 
 pub fn convert_segmentation_to_tracks(
@@ -25,8 +32,8 @@ pub fn convert_segmentation_to_tracks(
         .map(|l| (l.label_id, (l.name, l.color_srgb)))
         .collect();
 
-    let channel = tracks.create_channel(target_channel_name)?;
-    let mut label_to_track: HashMap<u16, u32> = HashMap::new();
+    let mut label_to_idx: HashMap<u16, usize> = HashMap::new();
+    let mut converted: Vec<ConvertedTrack> = Vec::new();
     let mut point_count = 0usize;
 
     for t in 0..timepoint_count {
@@ -79,28 +86,54 @@ pub fn convert_segmentation_to_tracks(
             if cnt == 0 {
                 continue;
             }
-            let track_id = if let Some(&tid) = label_to_track.get(&lbl) {
-                tid
+            let idx = if let Some(&existing) = label_to_idx.get(&lbl) {
+                existing
             } else {
-                let (name, col) = label_meta
+                let (name, color) = label_meta
                     .get(&lbl)
                     .cloned()
                     .unwrap_or_else(|| (format!("Label {lbl}"), [0.8, 0.8, 0.8]));
-                let mut tr = tracks.create_track(channel.id, Some(&name), None)?;
-                tr.color_override = Some(col);
-                tracks.update_track_metadata(&tr)?;
-                label_to_track.insert(lbl, tr.id);
-                tr.id
+                let new_idx = converted.len();
+                label_to_idx.insert(lbl, new_idx);
+                converted.push(ConvertedTrack {
+                    name,
+                    color,
+                    points: Vec::new(),
+                });
+                new_idx
             };
             let inv = 1.0 / (cnt as f64);
-            tracks.set_point(track_id, t, [sum[0] * inv, sum[1] * inv, sum[2] * inv])?;
+            converted[idx]
+                .points
+                .push((t, [sum[0] * inv, sum[1] * inv, sum[2] * inv]));
             point_count += 1;
         }
     }
 
+    let track_count = converted.len();
+    let track_specs: Vec<BulkTrackSpec> = converted
+        .into_iter()
+        .enumerate()
+        .map(|(idx, tr)| BulkTrackSpec {
+            name: tr.name,
+            visible: true,
+            locked: false,
+            sort_order: idx as i32,
+            color: TrackColorInit::Explicit(Some(tr.color)),
+            parent_index: None,
+            points: tr.points,
+        })
+        .collect();
+
+    let spec = BulkChannelSpec::default_with_tracks(target_channel_name.to_string(), track_specs);
+    let mut created = tracks.insert_bulk_channels(vec![spec], true)?;
+    let channel = created
+        .pop()
+        .ok_or_else(|| AnnotationError::InvalidInput("failed to create track channel".into()))?;
+
     Ok(SegToTracksResult {
         channel,
-        track_count: label_to_track.len(),
+        track_count,
         point_count,
     })
 }

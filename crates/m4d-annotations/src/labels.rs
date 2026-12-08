@@ -1,7 +1,10 @@
 use crate::error::AnnotationError;
+use crate::label_io::{
+    advance_meta_at_least_tx, alloc_label_id_tx, alloc_monotonic_u32_tx, seed_seg_store_meta,
+};
 use crate::undo::SegUndoHistory;
 use m4d_format::{BRICK_CORE_DIM, LevelInfo};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -65,7 +68,7 @@ impl SegmentationStore {
         dimensions_xyz: [u32; 3],
         levels: Vec<LevelInfo>,
     ) -> Result<Self, AnnotationError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         }
         let conn = Connection::open(db_path)?;
@@ -73,6 +76,10 @@ impl SegmentationStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS store_meta (
+                 key TEXT PRIMARY KEY,
+                 value INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS channels (
                  id INTEGER PRIMARY KEY,
                  name TEXT NOT NULL,
@@ -103,6 +110,7 @@ impl SegmentationStore {
                  PRIMARY KEY (channel_id, t, lod, bx, by, bz)
              );",
         )?;
+        seed_seg_store_meta(&conn)?;
         Ok(Self {
             conn,
             dimensions_xyz,
@@ -165,15 +173,18 @@ impl SegmentationStore {
         name: &str,
         read_only: bool,
     ) -> Result<SegmentationChannel, AnnotationError> {
-        let next_id: u32 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(id) + 1, 0) FROM channels", [], |r| {
-                    r.get(0)
-                })?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let next_id = alloc_monotonic_u32_tx(
+            &tx,
+            "next_channel_id",
+            "SELECT COALESCE(MAX(id) + 1, 0) FROM channels",
+            0,
+        )?;
+        tx.execute(
             "INSERT INTO channels (id, name, visible, opacity, read_only) VALUES (?1, ?2, 1, 0.55, ?3)",
             params![next_id, name, i64::from(read_only)],
         )?;
+        tx.commit()?;
         if !read_only {
             self.dirty_channels.insert(next_id);
         }
@@ -203,11 +214,13 @@ impl SegmentationStore {
     }
 
     pub fn rename_channel(&mut self, channel_id: u32, name: &str) -> Result<(), AnnotationError> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE channels SET name = ?1 WHERE id = ?2",
             params![name, channel_id],
         )?;
-        self.dirty_channels.insert(channel_id);
+        if changed > 0 {
+            self.dirty_channels.insert(channel_id);
+        }
         Ok(())
     }
 
@@ -222,134 +235,16 @@ impl SegmentationStore {
             params![channel_id],
         )?;
         tx.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])?;
+        tx.execute(
+            "DELETE FROM store_meta WHERE key = ?1",
+            params![format!("next_label_id:{channel_id}")],
+        )?;
         tx.commit()?;
         self.cache.retain(|k, _| k.channel != channel_id);
+        self.lru.retain(|(k, _)| k.channel != channel_id);
         self.dirty_channels.remove(&channel_id);
+        self.undo.purge_channel(channel_id);
         Ok(())
-    }
-
-    pub fn copy_channel(
-        &mut self,
-        src_channel_id: u32,
-        new_name: &str,
-    ) -> Result<SegmentationChannel, AnnotationError> {
-        let dst = self.create_channel_with_mode(new_name, false)?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO labels (channel_id, label_id, name, r, g, b, visible, locked, sort_order)
-             SELECT ?1, label_id, name, r, g, b, visible, locked, sort_order
-             FROM labels WHERE channel_id = ?2",
-            params![dst.id, src_channel_id],
-        )?;
-        tx.execute(
-            "INSERT INTO chunks (channel_id, t, lod, bx, by, bz, data)
-             SELECT ?1, t, lod, bx, by, bz, data
-             FROM chunks WHERE channel_id = ?2",
-            params![dst.id, src_channel_id],
-        )?;
-        tx.commit()?;
-        self.dirty_channels.insert(dst.id);
-        Ok(dst)
-    }
-
-    pub fn import_sqlite(
-        &mut self,
-        src_db: &Path,
-        name_override: Option<&str>,
-        read_only: bool,
-    ) -> Result<Vec<SegmentationChannel>, AnnotationError> {
-        let src_conn = Connection::open(src_db)?;
-        let mut ch_stmt =
-            src_conn.prepare("SELECT id, name, visible, opacity FROM channels ORDER BY id")?;
-        let src_channels: Vec<(u32, String, bool, f32)> = ch_stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, f32>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut created = Vec::with_capacity(src_channels.len());
-        for (idx, (src_id, src_name, visible, opacity)) in src_channels.into_iter().enumerate() {
-            let final_name = match name_override {
-                Some(ov) if idx == 0 => ov.to_string(),
-                Some(ov) => format!("{ov} {}", idx + 1),
-                None => src_name,
-            };
-            let mut ch = self.create_channel_with_mode(&final_name, read_only)?;
-            ch.visible = visible;
-            ch.opacity = opacity;
-            self.set_channel_visibility(ch.id, visible)?;
-            self.set_channel_opacity(ch.id, opacity)?;
-
-            let mut lbl_stmt = src_conn.prepare(
-                "SELECT label_id, name, r, g, b, visible, locked, sort_order
-                 FROM labels WHERE channel_id = ?1",
-            )?;
-            let lbls: Vec<LabelInfo> = lbl_stmt
-                .query_map(params![src_id], |r| {
-                    Ok(LabelInfo {
-                        channel_id: ch.id,
-                        label_id: r.get::<_, u32>(0)? as u16,
-                        name: r.get(1)?,
-                        color_srgb: [r.get(2)?, r.get(3)?, r.get(4)?],
-                        visible: r.get::<_, i64>(5)? != 0,
-                        locked: r.get::<_, i64>(6)? != 0,
-                        sort_order: r.get(7)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut chk_stmt = src_conn
-                .prepare("SELECT t, lod, bx, by, bz, data FROM chunks WHERE channel_id = ?1")?;
-            let chunks: Vec<(u32, u32, u32, u32, u32, Vec<u8>)> = chk_stmt
-                .query_map(params![src_id], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let tx = self.conn.unchecked_transaction()?;
-            for info in &lbls {
-                tx.execute(
-                    "INSERT INTO labels (channel_id, label_id, name, r, g, b, visible, locked, sort_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        ch.id,
-                        u32::from(info.label_id),
-                        info.name,
-                        info.color_srgb[0],
-                        info.color_srgb[1],
-                        info.color_srgb[2],
-                        i64::from(info.visible),
-                        i64::from(info.locked),
-                        info.sort_order,
-                    ],
-                )?;
-            }
-            for (t, lod, bx, by, bz, data) in chunks {
-                tx.execute(
-                    "INSERT INTO chunks (channel_id, t, lod, bx, by, bz, data)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![ch.id, t, lod, bx, by, bz, data],
-                )?;
-            }
-            tx.commit()?;
-            if read_only {
-                self.dirty_channels.remove(&ch.id);
-            }
-            created.push(ch);
-        }
-        Ok(created)
     }
 
     pub fn set_channel_visibility(
@@ -369,6 +264,11 @@ impl SegmentationStore {
         channel_id: u32,
         opacity: f32,
     ) -> Result<(), AnnotationError> {
+        if !opacity.is_finite() {
+            return Err(AnnotationError::InvalidInput(
+                "opacity must be finite".into(),
+            ));
+        }
         self.conn.execute(
             "UPDATE channels SET opacity = ?1 WHERE id = ?2",
             params![opacity.clamp(0.0, 1.0), channel_id],
@@ -381,16 +281,25 @@ impl SegmentationStore {
         channel_id: u32,
         name: Option<&str>,
     ) -> Result<LabelInfo, AnnotationError> {
-        let (max_id, max_order): (Option<u32>, Option<i32>) = self.conn.query_row(
-            "SELECT MAX(label_id), MAX(sort_order) FROM labels WHERE channel_id = ?1",
-            params![channel_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let next = max_id.unwrap_or(0) + 1;
-        if next > u32::from(MAX_LABEL_ID) {
-            return Err(AnnotationError::LabelOverflow);
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AnnotationError::InvalidInput(format!(
+                "unknown segmentation channel {channel_id}"
+            )));
         }
-        let label_id = next as u16;
+        let label_id = alloc_label_id_tx(&tx, channel_id)?;
+        let max_order: Option<i32> = tx.query_row(
+            "SELECT MAX(sort_order) FROM labels WHERE channel_id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )?;
         let sort_order = max_order.map_or(0, |v| v + 1);
         let color = deterministic_label_color(label_id);
         let label_name = name
@@ -405,7 +314,23 @@ impl SegmentationStore {
             locked: false,
             sort_order,
         };
-        self.upsert_label(&info)?;
+        tx.execute(
+            "INSERT INTO labels (channel_id, label_id, name, r, g, b, visible, locked, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                info.channel_id,
+                u32::from(info.label_id),
+                info.name,
+                info.color_srgb[0],
+                info.color_srgb[1],
+                info.color_srgb[2],
+                i64::from(info.visible),
+                i64::from(info.locked),
+                info.sort_order,
+            ],
+        )?;
+        tx.commit()?;
+        self.dirty_channels.insert(channel_id);
         Ok(info)
     }
 
@@ -415,7 +340,26 @@ impl SegmentationStore {
                 "label_id 0 is background".into(),
             ));
         }
-        self.conn.execute(
+        if !info.color_srgb.iter().all(|c| c.is_finite()) {
+            return Err(AnnotationError::InvalidInput(
+                "label color must be finite".into(),
+            ));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM channels WHERE id = ?1",
+                params![info.channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AnnotationError::InvalidInput(format!(
+                "unknown segmentation channel {}",
+                info.channel_id
+            )));
+        }
+        tx.execute(
             "INSERT INTO labels (channel_id, label_id, name, r, g, b, visible, locked, sort_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(channel_id, label_id) DO UPDATE SET
@@ -438,6 +382,12 @@ impl SegmentationStore {
                 info.sort_order,
             ],
         )?;
+        advance_meta_at_least_tx(
+            &tx,
+            &format!("next_label_id:{}", info.channel_id),
+            i64::from(info.label_id) + 1,
+        )?;
+        tx.commit()?;
         self.dirty_channels.insert(info.channel_id);
         Ok(())
     }
@@ -501,31 +451,28 @@ impl SegmentationStore {
         &mut self,
         channel_id: u32,
         label_id: u16,
-        timepoint_count: u32,
+        _timepoint_count: u32,
     ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
+        if label_id == 0 {
+            return Err(AnnotationError::InvalidInput(
+                "label_id 0 is background".into(),
+            ));
+        }
         let mut touched = HashMap::new();
-        for t in 0..timepoint_count {
-            for key in self.list_occupied_l0_chunks(channel_id, t)? {
-                let mut vox = self.read_chunk(key)?;
-                let mut changed = false;
-                for v in &mut vox {
-                    if *v == label_id {
-                        *v = 0;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    touched.insert(key, vox);
+        for key in self.list_all_occupied_l0_chunks(channel_id)? {
+            let mut vox = self.read_chunk(key)?;
+            let mut changed = false;
+            for v in &mut vox {
+                if *v == label_id {
+                    *v = 0;
+                    changed = true;
                 }
             }
+            if changed {
+                touched.insert(key, vox);
+            }
         }
-        let dirty = self.apply_l0_edits("Delete Label", touched)?;
-        self.conn.execute(
-            "DELETE FROM labels WHERE channel_id = ?1 AND label_id = ?2",
-            params![channel_id, u32::from(label_id)],
-        )?;
-        self.dirty_channels.insert(channel_id);
-        Ok(dirty)
+        self.commit_delete_label_chunks(channel_id, label_id, touched)
     }
 
     pub fn clear_label_at_t(
@@ -553,6 +500,16 @@ impl SegmentationStore {
 
     pub fn clear_all_labels(&mut self, channel_id: u32) -> Result<(), AnnotationError> {
         let tx = self.conn.unchecked_transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM chunks WHERE channel_id = ?1",
             params![channel_id],
@@ -563,16 +520,24 @@ impl SegmentationStore {
         )?;
         tx.commit()?;
         self.cache.retain(|k, _| k.channel != channel_id);
+        self.lru.retain(|(k, _)| k.channel != channel_id);
         self.dirty_channels.insert(channel_id);
+        self.undo.purge_channel(channel_id);
         Ok(())
     }
 
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         let tmp = parent.join(format!(".seg-save-{}.sqlite", uuid::Uuid::new_v4()));
         let escaped = tmp.to_string_lossy().replace('\'', "''");
-        self.conn.execute(&format!("VACUUM INTO '{escaped}'"), [])?;
+        if let Err(err) = self.conn.execute(&format!("VACUUM INTO '{escaped}'"), []) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         fs::rename(&tmp, destination).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             AnnotationError::io(destination, e)

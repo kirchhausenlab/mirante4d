@@ -1,5 +1,6 @@
 mod segmentation;
 mod session;
+mod store_integrity;
 mod tracks;
 
 use m4d_format::{

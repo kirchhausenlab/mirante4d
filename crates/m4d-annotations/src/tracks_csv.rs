@@ -1,9 +1,17 @@
 use crate::error::AnnotationError;
 use crate::tracks::{TrackChannel, TracksStore};
-use std::collections::HashMap;
+use crate::tracks_io::{BulkChannelSpec, BulkTrackSpec, TrackColorInit};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
+
+struct ParsedCsvTrack {
+    name: String,
+    has_explicit_name: bool,
+    parent_ext_id: Option<String>,
+    points: BTreeMap<u32, [f64; 3]>,
+}
 
 pub fn import_tracks_csv(
     store: &mut TracksStore,
@@ -33,9 +41,8 @@ pub fn import_tracks_csv(
     let col_parent = find_col(&headers, &["parent_id", "parent"]);
     let col_name = find_col(&headers, &["name", "label"]);
 
-    let channel = store.create_channel(channel_name)?;
-    let mut ext_to_internal: HashMap<String, u32> = HashMap::new();
-    let mut point_count = 0usize;
+    let mut ext_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut parsed: Vec<ParsedCsvTrack> = Vec::new();
 
     for rec in reader.records() {
         let rec = rec?;
@@ -55,33 +62,78 @@ pub fn import_tracks_csv(
             .and_then(|c| rec.get(c))
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
-        if !t_f.is_finite() || t_f < 0.0 || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        if !t_f.is_finite()
+            || !(0.0..=f64::from(u32::MAX)).contains(&t_f)
+            || !x.is_finite()
+            || !y.is_finite()
+            || !z.is_finite()
+        {
             continue;
         }
-        let parent_id = col_parent
+        let parent_opt = col_parent
             .and_then(|c| rec.get(c))
-            .and_then(|s| ext_to_internal.get(s.trim()).copied());
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let name_opt = col_name
             .and_then(|c| rec.get(c))
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let track_id = if let Some(&id) = ext_to_internal.get(ext_id) {
-            id
+        let idx = if let Some(&existing) = ext_to_idx.get(ext_id) {
+            let entry = &mut parsed[existing];
+            if !entry.has_explicit_name
+                && let Some(name) = name_opt
+            {
+                entry.name = name.to_string();
+                entry.has_explicit_name = true;
+            }
+            if entry.parent_ext_id.is_none()
+                && let Some(parent) = parent_opt
+            {
+                entry.parent_ext_id = Some(parent.to_string());
+            }
+            existing
         } else {
-            let fallback_name = format!("Track {ext_id}");
-            let tr = store.create_track(
-                channel.id,
-                Some(name_opt.unwrap_or(&fallback_name)),
-                parent_id,
-            )?;
-            ext_to_internal.insert(ext_id.to_string(), tr.id);
-            tr.id
+            let new_idx = parsed.len();
+            ext_to_idx.insert(ext_id.to_string(), new_idx);
+            parsed.push(ParsedCsvTrack {
+                name: name_opt
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Track {ext_id}")),
+                has_explicit_name: name_opt.is_some(),
+                parent_ext_id: parent_opt.map(ToString::to_string),
+                points: BTreeMap::new(),
+            });
+            new_idx
         };
-        store.set_point(track_id, t_f.round() as u32, [x, y, z])?;
-        point_count += 1;
+        let t_u32 = t_f.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        parsed[idx].points.insert(t_u32, [x, y, z]);
     }
 
+    let mut point_count = 0usize;
+    let mut track_specs = Vec::with_capacity(parsed.len());
+    for (idx, tr) in parsed.into_iter().enumerate() {
+        let parent_index = tr
+            .parent_ext_id
+            .as_deref()
+            .and_then(|pid| ext_to_idx.get(pid).copied());
+        point_count += tr.points.len();
+        track_specs.push(BulkTrackSpec {
+            name: tr.name,
+            visible: true,
+            locked: false,
+            sort_order: idx as i32,
+            color: TrackColorInit::Deterministic,
+            parent_index,
+            points: tr.points.into_iter().collect(),
+        });
+    }
+
+    let spec = BulkChannelSpec::default_with_tracks(channel_name.to_string(), track_specs);
+    let mut created = store.insert_bulk_channels(vec![spec], true)?;
+    let channel = created
+        .pop()
+        .ok_or_else(|| AnnotationError::InvalidInput("failed to create track channel".into()))?;
     Ok((channel, point_count))
 }
 
@@ -90,7 +142,10 @@ pub fn export_tracks_csv(
     channel_id: u32,
     destination: &Path,
 ) -> Result<usize, AnnotationError> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
     let tmp = parent.join(format!(".tracks-export-{}.csv", uuid::Uuid::new_v4()));
 
