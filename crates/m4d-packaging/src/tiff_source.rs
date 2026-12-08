@@ -1,4 +1,5 @@
 use crate::error::PackagingError;
+use crate::tiff_meta::{SingleFileSpec, build_single_file_layout, parse_description_hints};
 use m4d_format::{IntensityType, PhysicalUnit};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -211,12 +212,24 @@ impl TiffSource {
             path: first_path.clone(),
             message: e.to_string(),
         })?;
+        if width == 0 || height == 0 {
+            return Err(PackagingError::Tiff {
+                path: first_path.clone(),
+                message: format!("invalid TIFF dimensions ({width}x{height})"),
+            });
+        }
         let sample_type = detect_sample_type(&mut dec, first_path)?;
         let desc = dec.get_tag_ascii_string(Tag::ImageDescription).ok();
         let x_res = read_tiff_resolution_um(&mut dec, Tag::XResolution);
         let y_res = read_tiff_resolution_um(&mut dec, Tag::YResolution);
 
         let pages_first = count_ifds(&mut dec);
+        if pages_first == 0 {
+            return Err(PackagingError::Tiff {
+                path: first_path.clone(),
+                message: "TIFF contains zero pages".into(),
+            });
+        }
 
         if files.len() == 1 {
             let (meta, plane_map) = build_single_file_layout(&SingleFileSpec {
@@ -274,16 +287,27 @@ impl TiffSource {
                 .collect();
             (1u32, nz, 1u32, map)
         } else {
-            let c = hints.channels.unwrap_or(1).max(1);
-            let z = if let Some(oz) = hints.slices
-                && oz * c == pages_first as u32
+            let pages_u32 = u32::try_from(pages_first).map_err(|_| PackagingError::Tiff {
+                path: first_path.clone(),
+                message: format!("TIFF page count overflow ({pages_first})"),
+            })?;
+            let (c, z) = if let Some(hc) = hints.channels
+                && hc >= 1
+                && pages_u32.is_multiple_of(hc)
             {
-                oz
+                let hz = hints
+                    .slices
+                    .filter(|&oz| oz >= 1 && oz.checked_mul(hc) == Some(pages_u32))
+                    .unwrap_or(pages_u32 / hc);
+                (hc, hz)
             } else {
-                (pages_first as u32 / c).max(1)
+                (1u32, pages_u32)
             };
-            let nt = files.len() as u32;
-            let mut map = Vec::with_capacity((nt * c * z) as usize);
+            let nt = u32::try_from(files.len()).map_err(|_| PackagingError::Tiff {
+                path: first_path.clone(),
+                message: "TIFF sequence length overflow".into(),
+            })?;
+            let mut map = Vec::with_capacity((nt as usize) * (c as usize) * (z as usize));
             for t in 0..nt {
                 for ch in 0..c {
                     for zi in 0..z {
@@ -329,6 +353,20 @@ impl TiffSource {
     }
 
     pub fn read_plane_f32(&self, t: u32, c: u32, z: u32) -> Result<Vec<f32>, PackagingError> {
+        if t >= self.metadata.timepoint_count
+            || c >= self.metadata.channel_count
+            || z >= self.metadata.dimensions_xyz[2]
+        {
+            return Err(PackagingError::Tiff {
+                path: self.files[0].clone(),
+                message: format!(
+                    "plane index (t={t}, c={c}, z={z}) out of bounds (T={}, C={}, Z={})",
+                    self.metadata.timepoint_count,
+                    self.metadata.channel_count,
+                    self.metadata.dimensions_xyz[2]
+                ),
+            });
+        }
         let nc = self.metadata.channel_count as usize;
         let nz = self.metadata.dimensions_xyz[2] as usize;
         let idx = ((t as usize) * nc + (c as usize)) * nz + (z as usize);
@@ -336,44 +374,63 @@ impl TiffSource {
         let path = &self.files[pref.file_idx];
         let target_ifd = pref.ifd_idx;
 
-        if self.pages_per_file <= 1 {
+        let expected_pixels = (self.metadata.dimensions_xyz[0] as usize)
+            .checked_mul(self.metadata.dimensions_xyz[1] as usize)
+            .ok_or_else(|| PackagingError::Tiff {
+                path: path.clone(),
+                message: "plane pixel count overflow".into(),
+            })?;
+
+        let decoded = if self.pages_per_file <= 1 {
             let _permit = self.decoder_pool.acquire_slot();
             let mut dec = open_decoder(path)?;
             let result = dec.read_image().map_err(|e| PackagingError::Tiff {
                 path: path.clone(),
                 message: e.to_string(),
             })?;
-            return decode_result_to_f32(result, path);
-        }
-
-        let (permit, mut dec, cur_ifd) =
-            self.decoder_pool
-                .checkout_multipage(pref.file_idx, path, target_ifd)?;
-        let read_res = (|| -> Result<DecodingResult, PackagingError> {
-            if cur_ifd != target_ifd {
-                dec.seek_to_image(target_ifd)
-                    .map_err(|e| PackagingError::Tiff {
-                        path: path.clone(),
-                        message: e.to_string(),
-                    })?;
-            }
-            dec.read_image().map_err(|e| PackagingError::Tiff {
-                path: path.clone(),
-                message: e.to_string(),
-            })
-        })();
-        match read_res {
-            Ok(result) => {
+            decode_result_to_f32(result, path)?
+        } else {
+            let (permit, mut dec, cur_ifd) =
                 self.decoder_pool
-                    .release_multipage(permit, pref.file_idx, dec, target_ifd);
-                decode_result_to_f32(result, path)
+                    .checkout_multipage(pref.file_idx, path, target_ifd)?;
+            let read_res = (|| -> Result<DecodingResult, PackagingError> {
+                if cur_ifd != target_ifd {
+                    dec.seek_to_image(target_ifd)
+                        .map_err(|e| PackagingError::Tiff {
+                            path: path.clone(),
+                            message: e.to_string(),
+                        })?;
+                }
+                dec.read_image().map_err(|e| PackagingError::Tiff {
+                    path: path.clone(),
+                    message: e.to_string(),
+                })
+            })();
+            match read_res {
+                Ok(result) => {
+                    self.decoder_pool
+                        .release_multipage(permit, pref.file_idx, dec, target_ifd);
+                    decode_result_to_f32(result, path)?
+                }
+                Err(err) => {
+                    drop(dec);
+                    drop(permit);
+                    return Err(err);
+                }
             }
-            Err(err) => {
-                drop(dec);
-                drop(permit);
-                Err(err)
-            }
+        };
+        if decoded.len() != expected_pixels {
+            return Err(PackagingError::Tiff {
+                path: path.clone(),
+                message: format!(
+                    "IFD {target_ifd} decoded {} pixels, expected {expected_pixels} ({}x{})",
+                    decoded.len(),
+                    self.metadata.dimensions_xyz[0],
+                    self.metadata.dimensions_xyz[1]
+                ),
+            });
         }
+        Ok(decoded)
     }
 
     pub fn read_band_f32(
@@ -384,11 +441,18 @@ impl TiffSource {
         y_start: u32,
         y_end: u32,
     ) -> Result<Vec<f32>, PackagingError> {
+        let height = self.metadata.dimensions_xyz[1];
+        if y_start > y_end || y_end > height {
+            return Err(PackagingError::Tiff {
+                path: self.files[0].clone(),
+                message: format!("invalid y band {y_start}..{y_end} for height {height}"),
+            });
+        }
         let full = self.read_plane_f32(t, c, z)?;
         let w = self.metadata.dimensions_xyz[0] as usize;
         let s = (y_start as usize) * w;
         let e = (y_end as usize) * w;
-        Ok(full[s..e.min(full.len())].to_vec())
+        Ok(full[s..e].to_vec())
     }
 }
 
@@ -470,232 +534,5 @@ fn read_tiff_resolution_um(dec: &mut Decoder<BufReader<File>>, tag: Tag) -> Opti
         2 => Some(25_400.0 / px_per_unit),
         3 => Some(10_000.0 / px_per_unit),
         _ => Some(1.0 / px_per_unit),
-    }
-}
-
-struct SingleFileSpec<'a> {
-    width: u32,
-    height: u32,
-    total_pages: usize,
-    sample_type: TiffSampleType,
-    desc: Option<&'a str>,
-    x_res: Option<f64>,
-    y_res: Option<f64>,
-}
-
-#[derive(Default)]
-struct DescriptionHints {
-    channels: Option<u32>,
-    slices: Option<u32>,
-    spacing: Option<[f64; 3]>,
-    unit: Option<PhysicalUnit>,
-    time_step: Option<f64>,
-    labels: Vec<String>,
-}
-
-fn build_single_file_layout(
-    spec: &SingleFileSpec<'_>,
-) -> Result<(TiffMetadata, Vec<TiffPlaneRef>), PackagingError> {
-    let hints = parse_description_hints(spec.desc, spec.x_res, spec.y_res);
-    let total_pages = spec.total_pages;
-    let (size_c, size_z, size_t, order) = if let Some(d) = spec.desc {
-        if d.contains("<OME") || d.contains("<Pixels") {
-            let c = extract_xml_u32(d, "SizeC").unwrap_or(1).max(1);
-            let z = extract_xml_u32(d, "SizeZ").unwrap_or(1).max(1);
-            let t = extract_xml_u32(d, "SizeT").unwrap_or(1).max(1);
-            let ord = extract_xml_attr(d, "DimensionOrder").unwrap_or_else(|| "XYZCT".to_string());
-            if (c as usize) * (z as usize) * (t as usize) == total_pages {
-                (c, z, t, ord)
-            } else {
-                (1, total_pages as u32, 1, "XYZCT".to_string())
-            }
-        } else if d.contains("ImageJ=") {
-            let c = extract_kv_u32(d, "channels").unwrap_or(1).max(1);
-            let z = extract_kv_u32(d, "slices").unwrap_or(1).max(1);
-            let t = extract_kv_u32(d, "frames").unwrap_or(1).max(1);
-            if (c as usize) * (z as usize) * (t as usize) == total_pages {
-                (c, z, t, "XYCZT".to_string())
-            } else {
-                (
-                    hints.channels.unwrap_or(1),
-                    hints.slices.unwrap_or(total_pages as u32),
-                    1,
-                    "XYCZT".to_string(),
-                )
-            }
-        } else {
-            (1, total_pages as u32, 1, "XYZCT".to_string())
-        }
-    } else {
-        (1, total_pages as u32, 1, "XYZCT".to_string())
-    };
-
-    let mut plane_map = Vec::with_capacity((size_t * size_c * size_z) as usize);
-    for t in 0..size_t {
-        for c in 0..size_c {
-            for z in 0..size_z {
-                let ifd = match order.as_str() {
-                    "XYCZT" => (t * size_z + z) * size_c + c,
-                    "XYCTZ" => (z * size_t + t) * size_c + c,
-                    "XYZTC" => (c * size_t + t) * size_z + z,
-                    "XYTCZ" => (z * size_c + c) * size_t + t,
-                    "XYTZC" => (c * size_z + z) * size_t + t,
-                    _ => (t * size_c + c) * size_z + z,
-                } as usize;
-                plane_map.push(TiffPlaneRef {
-                    file_idx: 0,
-                    ifd_idx: ifd.min(total_pages.saturating_sub(1)),
-                });
-            }
-        }
-    }
-
-    let channel_labels = if hints.labels.len() == size_c as usize {
-        hints.labels
-    } else {
-        (0..size_c).map(|i| format!("Channel {}", i + 1)).collect()
-    };
-
-    Ok((
-        TiffMetadata {
-            dimensions_xyz: [spec.width, spec.height, size_z],
-            timepoint_count: size_t,
-            channel_count: size_c,
-            channel_labels,
-            sample_type: spec.sample_type,
-            voxel_spacing_micrometers: hints.spacing,
-            preferred_unit: hints.unit,
-            time_step_seconds: hints.time_step,
-        },
-        plane_map,
-    ))
-}
-
-fn parse_description_hints(
-    desc: Option<&str>,
-    x_res: Option<f64>,
-    y_res: Option<f64>,
-) -> DescriptionHints {
-    let Some(d) = desc else {
-        return DescriptionHints::default();
-    };
-    if d.contains("<OME") || d.contains("<Pixels") {
-        let channels = extract_xml_u32(d, "SizeC");
-        let slices = extract_xml_u32(d, "SizeZ");
-        let px = extract_xml_f64(d, "PhysicalSizeX");
-        let py = extract_xml_f64(d, "PhysicalSizeY");
-        let pz = extract_xml_f64(d, "PhysicalSizeZ");
-        let ux = extract_xml_attr(d, "PhysicalSizeXUnit");
-        let unit = ux.as_deref().and_then(parse_unit_str);
-        let mult = unit_to_um_multiplier(ux.as_deref());
-        let spacing = match (px, py, pz) {
-            (Some(x), Some(y), Some(z)) if x > 0.0 && y > 0.0 && z > 0.0 => {
-                Some([x * mult, y * mult, z * mult])
-            }
-            _ => None,
-        };
-        let time_step = extract_xml_f64(d, "TimeIncrement").filter(|&v| v > 0.0);
-        let labels = extract_ome_channel_names(d);
-        return DescriptionHints {
-            channels,
-            slices,
-            spacing,
-            unit: unit.or(Some(PhysicalUnit::Micrometer)),
-            time_step,
-            labels,
-        };
-    }
-    if d.contains("ImageJ=") {
-        let channels = extract_kv_u32(d, "channels");
-        let slices = extract_kv_u32(d, "slices");
-        let sz = extract_kv_f64(d, "spacing");
-        let time_step = extract_kv_f64(d, "finterval").filter(|&v| v > 0.0);
-        let unit_str = extract_kv_str(d, "unit");
-        let unit = unit_str.as_deref().and_then(parse_unit_str);
-        let mult = unit_to_um_multiplier(unit_str.as_deref());
-        let spacing = match (x_res, y_res, sz) {
-            (Some(x), Some(y), Some(z)) if x > 0.0 && y > 0.0 && z > 0.0 => Some([x, y, z * mult]),
-            _ => None,
-        };
-        return DescriptionHints {
-            channels,
-            slices,
-            spacing,
-            unit,
-            time_step,
-            labels: Vec::new(),
-        };
-    }
-    DescriptionHints::default()
-}
-
-fn extract_xml_attr(xml: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = xml.find(&needle)? + needle.len();
-    let end = xml[start..].find('"')?;
-    Some(xml[start..start + end].to_string())
-}
-
-fn extract_xml_u32(xml: &str, name: &str) -> Option<u32> {
-    extract_xml_attr(xml, name)?.parse().ok()
-}
-
-fn extract_xml_f64(xml: &str, name: &str) -> Option<f64> {
-    extract_xml_attr(xml, name)?.parse().ok()
-}
-
-fn extract_ome_channel_names(xml: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<Channel") {
-        rest = &rest[pos + 8..];
-        let Some(end) = rest.find('>') else {
-            break;
-        };
-        let tag = &rest[..end];
-        if let Some(name) = extract_xml_attr(tag, "Name")
-            && !name.trim().is_empty()
-        {
-            names.push(name);
-        }
-        rest = &rest[end + 1..];
-    }
-    names
-}
-
-fn extract_kv_str(text: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix(&prefix) {
-            return Some(rest.trim().to_string());
-        }
-    }
-    None
-}
-
-fn extract_kv_u32(text: &str, key: &str) -> Option<u32> {
-    extract_kv_str(text, key)?.parse().ok()
-}
-
-fn extract_kv_f64(text: &str, key: &str) -> Option<f64> {
-    extract_kv_str(text, key)?.parse().ok()
-}
-
-fn parse_unit_str(raw: &str) -> Option<PhysicalUnit> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "nm" | "nanometer" | "nanometers" => Some(PhysicalUnit::Nanometer),
-        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" => {
-            Some(PhysicalUnit::Micrometer)
-        }
-        "mm" | "millimeter" | "millimeters" => Some(PhysicalUnit::Millimeter),
-        _ => None,
-    }
-}
-
-fn unit_to_um_multiplier(raw: Option<&str>) -> f64 {
-    match raw.and_then(parse_unit_str) {
-        Some(PhysicalUnit::Nanometer) => 1e-3,
-        Some(PhysicalUnit::Millimeter) => 1e3,
-        _ => 1.0,
     }
 }

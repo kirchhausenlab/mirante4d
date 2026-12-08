@@ -257,26 +257,40 @@ impl IndexReader {
         let dir_bytes = section_count
             .checked_mul(SECTION_ENTRY_BYTES as u64)
             .ok_or_else(|| FormatError::InvalidIndex("section count overflow".to_string()))?;
-        let body_start = HEADER_BYTES as u64 + dir_bytes + 4;
+        let dir_with_crc_bytes = dir_bytes
+            .checked_add(4)
+            .ok_or_else(|| FormatError::InvalidIndex("directory size overflow".to_string()))?;
+        let body_start = (HEADER_BYTES as u64)
+            .checked_add(dir_with_crc_bytes)
+            .ok_or_else(|| FormatError::InvalidIndex("index body offset overflow".to_string()))?;
         if file_len < body_start {
             return Err(FormatError::InvalidIndex(
                 "index.bin directory truncated".to_string(),
             ));
         }
+        let dir_with_crc_len = usize::try_from(dir_with_crc_bytes).map_err(|_| {
+            FormatError::InvalidIndex("directory exceeds addressable size".to_string())
+        })?;
+        let dir_bytes_len = usize::try_from(dir_bytes).map_err(|_| {
+            FormatError::InvalidIndex("directory exceeds addressable size".to_string())
+        })?;
+        let section_count_len = usize::try_from(section_count).map_err(|_| {
+            FormatError::InvalidIndex("section count exceeds addressable size".to_string())
+        })?;
 
-        let mut dir_with_crc = vec![0u8; (dir_bytes + 4) as usize];
+        let mut dir_with_crc = vec![0u8; dir_with_crc_len];
         read_exact_at(&file, &mut dir_with_crc, HEADER_BYTES as u64)
             .map_err(|e| FormatError::io(path, e))?;
-        let dir_raw = &dir_with_crc[..dir_bytes as usize];
+        let dir_raw = &dir_with_crc[..dir_bytes_len];
         let stored_dcrc =
-            u32::from_le_bytes(dir_with_crc[dir_bytes as usize..].try_into().expect("dcrc"));
+            u32::from_le_bytes(dir_with_crc[dir_bytes_len..].try_into().expect("dcrc"));
         if crc32c::crc32c(dir_raw) != stored_dcrc {
             return Err(FormatError::ChecksumMismatch(
                 "index.bin directory".to_string(),
             ));
         }
 
-        let mut sections = HashMap::with_capacity(section_count as usize);
+        let mut sections = HashMap::with_capacity(section_count_len);
         for chunk in dir_raw.as_chunks::<SECTION_ENTRY_BYTES>().0 {
             let section = LevelSection {
                 t: u32::from_le_bytes(chunk[0..4].try_into().expect("t")),
@@ -289,20 +303,46 @@ impl IndexReader {
                 brick_count: u64::from_le_bytes(chunk[32..40].try_into().expect("count")),
                 section_crc32c: u32::from_le_bytes(chunk[40..44].try_into().expect("crc")),
             };
+            if section.gx == 0 || section.gy == 0 || section.gz == 0 {
+                return Err(FormatError::InvalidIndex(format!(
+                    "zero grid dimension in section ({},{},{})",
+                    section.t, section.c, section.lod
+                )));
+            }
+            let expected_bricks = u64::from(section.gx)
+                .checked_mul(u64::from(section.gy))
+                .and_then(|v| v.checked_mul(u64::from(section.gz)))
+                .ok_or_else(|| FormatError::InvalidIndex("section grid overflow".to_string()))?;
+            if expected_bricks != section.brick_count {
+                return Err(FormatError::InvalidIndex(format!(
+                    "section ({},{},{}) brick_count {} != grid product {expected_bricks}",
+                    section.t, section.c, section.lod, section.brick_count
+                )));
+            }
+            let section_bytes = section
+                .brick_count
+                .checked_mul(BRICK_RECORD_BYTES as u64)
+                .ok_or_else(|| {
+                    FormatError::InvalidIndex("section byte size overflow".to_string())
+                })?;
             let end = section
                 .file_offset
-                .checked_add(
-                    section
-                        .brick_count
-                        .saturating_mul(BRICK_RECORD_BYTES as u64),
-                )
+                .checked_add(section_bytes)
                 .ok_or_else(|| FormatError::InvalidIndex("section offset overflow".to_string()))?;
             if section.file_offset < body_start || end > file_len {
                 return Err(FormatError::InvalidIndex(
                     "section out of file bounds".to_string(),
                 ));
             }
-            sections.insert((section.t, section.c, section.lod), section);
+            if sections
+                .insert((section.t, section.c, section.lod), section)
+                .is_some()
+            {
+                return Err(FormatError::InvalidIndex(format!(
+                    "duplicate section ({},{},{})",
+                    section.t, section.c, section.lod
+                )));
+            }
         }
 
         let body_len = file_len - body_start;
@@ -321,6 +361,26 @@ impl IndexReader {
             }
             Some((body_start, body))
         } else {
+            let mut scratch = vec![0u8; 256 * 1024];
+            for section in sections.values() {
+                let mut remaining = section.brick_count * BRICK_RECORD_BYTES as u64;
+                let mut pos = section.file_offset;
+                let mut crc = 0u32;
+                while remaining > 0 {
+                    let take = remaining.min(scratch.len() as u64) as usize;
+                    read_exact_at(&file, &mut scratch[..take], pos)
+                        .map_err(|e| FormatError::io(path, e))?;
+                    crc = crc32c::crc32c_append(crc, &scratch[..take]);
+                    pos += take as u64;
+                    remaining -= take as u64;
+                }
+                if crc != section.section_crc32c {
+                    return Err(FormatError::ChecksumMismatch(format!(
+                        "index.bin section ({},{},{})",
+                        section.t, section.c, section.lod
+                    )));
+                }
+            }
             None
         };
 
@@ -368,15 +428,25 @@ impl IndexReader {
                 .filter(|raw| BrickRecord::from_bytes(raw.as_slice()).needs_atlas_slot())
                 .count()
         } else {
-            let total_bytes = (section.brick_count as usize) * BRICK_RECORD_BYTES;
-            let mut buf = vec![0u8; total_bytes];
-            read_exact_at(&self.file, &mut buf, section.file_offset)
-                .map_err(|e| FormatError::io(&self.path, e))?;
-            buf.as_chunks::<BRICK_RECORD_BYTES>()
-                .0
-                .iter()
-                .filter(|raw| BrickRecord::from_bytes(raw.as_slice()).needs_atlas_slot())
-                .count()
+            let mut remaining = section.brick_count;
+            let mut pos = section.file_offset;
+            let mut buf = vec![0u8; (BLOCK_CACHE_RECORDS as usize) * BRICK_RECORD_BYTES];
+            let mut total = 0usize;
+            while remaining > 0 {
+                let take_recs = remaining.min(BLOCK_CACHE_RECORDS) as usize;
+                let take_bytes = take_recs * BRICK_RECORD_BYTES;
+                read_exact_at(&self.file, &mut buf[..take_bytes], pos)
+                    .map_err(|e| FormatError::io(&self.path, e))?;
+                total += buf[..take_bytes]
+                    .as_chunks::<BRICK_RECORD_BYTES>()
+                    .0
+                    .iter()
+                    .filter(|raw| BrickRecord::from_bytes(raw.as_slice()).needs_atlas_slot())
+                    .count();
+                pos += take_bytes as u64;
+                remaining -= take_recs as u64;
+            }
+            total
         };
         self.block_cache
             .lock()

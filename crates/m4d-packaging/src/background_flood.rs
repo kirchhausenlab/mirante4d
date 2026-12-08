@@ -220,6 +220,9 @@ pub(crate) fn build_mask_for_volume(
     let seed_from_border = !cfg.values.is_empty() || cfg.remove_nonfinite || cfg.seeds.is_empty();
     if seed_from_border {
         for bz in 0..gz {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackagingError::Cancelled);
+            }
             for by in 0..gy {
                 for bx in 0..gx {
                     let is_border_brick = bx == 0
@@ -301,8 +304,12 @@ pub(crate) fn build_mask_for_volume(
         }
     }
 
+    let mut pops = 0u64;
     while !brick_queue.is_empty() || !voxel_queue.is_empty() {
         while let Some([bx, by, bz]) = brick_queue.pop_front() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackagingError::Cancelled);
+            }
             let x0 = bx * BRICK_CORE_DIM;
             let y0 = by * BRICK_CORE_DIM;
             let z0 = bz * BRICK_CORE_DIM;
@@ -440,6 +447,10 @@ pub(crate) fn build_mask_for_volume(
         }
 
         while let Some([x, y, z]) = voxel_queue.pop_front() {
+            pops += 1;
+            if pops.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
+                return Err(PackagingError::Cancelled);
+            }
             let neighbors = [
                 (x.wrapping_sub(1), y, z, x > 0),
                 (x + 1, y, z, x + 1 < nx),
@@ -518,21 +529,30 @@ fn set_flood_voxel(brick: &mut MaskBrick, lx: u32, ly: u32, lz: u32) -> bool {
     }
 }
 
-pub(crate) fn dilate_separable(mask: &BrickBackgroundMask, radius: u32) -> BrickBackgroundMask {
+pub(crate) fn dilate_separable(
+    mask: &BrickBackgroundMask,
+    radius: u32,
+    cancel: &AtomicBool,
+) -> Result<BrickBackgroundMask, PackagingError> {
     if radius == 0 || mask.is_empty() {
-        return BrickBackgroundMask {
+        return Ok(BrickBackgroundMask {
             dims: mask.dims,
             grid: mask.grid,
             bricks: mask.bricks.clone(),
             any_masked: mask.any_masked,
-        };
+        });
     }
-    let after_x = dilate_axis(mask, 0, radius);
-    let after_y = dilate_axis(&after_x, 1, radius);
-    dilate_axis(&after_y, 2, radius)
+    let after_x = dilate_axis(mask, 0, radius, cancel)?;
+    let after_y = dilate_axis(&after_x, 1, radius, cancel)?;
+    dilate_axis(&after_y, 2, radius, cancel)
 }
 
-fn dilate_axis(mask: &BrickBackgroundMask, axis: usize, radius: u32) -> BrickBackgroundMask {
+fn dilate_axis(
+    mask: &BrickBackgroundMask,
+    axis: usize,
+    radius: u32,
+    cancel: &AtomicBool,
+) -> Result<BrickBackgroundMask, PackagingError> {
     let [nx, ny, nz] = mask.dims;
     let [gx, gy, gz] = mask.grid;
     let total = (gx as usize) * (gy as usize) * (gz as usize);
@@ -543,12 +563,15 @@ fn dilate_axis(mask: &BrickBackgroundMask, axis: usize, radius: u32) -> BrickBac
 
     let out_bricks: Vec<MaskBrick> = (0..total)
         .into_par_iter()
-        .map(|bi| {
+        .map(|bi| -> Result<MaskBrick, PackagingError> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackagingError::Cancelled);
+            }
             let bx = (bi % gx as usize) as u32;
             let by = ((bi / gx as usize) % gy as usize) as u32;
             let bz = (bi / ((gx as usize) * (gy as usize))) as u32;
             if matches!(mask.bricks[bi], MaskBrick::AllMasked) {
-                return MaskBrick::AllMasked;
+                return Ok(MaskBrick::AllMasked);
             }
             let bcoord = [i64::from(bx), i64::from(by), i64::from(bz)];
             let mut any_nearby = false;
@@ -566,7 +589,7 @@ fn dilate_axis(mask: &BrickBackgroundMask, axis: usize, radius: u32) -> BrickBac
                 }
             }
             if !any_nearby {
-                return MaskBrick::AllValid;
+                return Ok(MaskBrick::AllValid);
             }
 
             let lim = [
@@ -632,15 +655,15 @@ fn dilate_axis(mask: &BrickBackgroundMask, axis: usize, radius: u32) -> BrickBac
                     }
                 }
             }
-            normalize_mask_brick(words, lim)
+            Ok(normalize_mask_brick(words, lim))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let any_masked = out_bricks.iter().any(|b| !matches!(b, MaskBrick::AllValid));
-    BrickBackgroundMask {
+    Ok(BrickBackgroundMask {
         dims: mask.dims,
         grid: mask.grid,
         bricks: out_bricks,
         any_masked,
-    }
+    })
 }

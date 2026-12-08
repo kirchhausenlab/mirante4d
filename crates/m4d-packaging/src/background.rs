@@ -465,6 +465,6 @@ impl BrickBackgroundMask {
         if mask.is_empty() || cfg.dilation_radius == 0 {
             return Ok(mask);
         }
-        Ok(dilate_separable(&mask, cfg.dilation_radius))
+        dilate_separable(&mask, cfg.dilation_radius, cancel)
     }
 }

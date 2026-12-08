@@ -139,23 +139,36 @@ pub fn parse_mrc_header(path: &Path) -> Result<MrcHeader, PackagingError> {
         None
     };
 
-    let data_offset = 1024u64 + nsymbt as u64;
+    let data_offset = 1024u64
+        .checked_add(nsymbt as u64)
+        .ok_or_else(|| PackagingError::Mrc {
+            path: path.to_path_buf(),
+            message: "MRC header offset overflow".into(),
+        })?;
     let expected_bytes = u64::from(nx as u32)
-        * u64::from(ny as u32)
-        * u64::from(nz)
-        * u64::from(nt)
-        * (mode.bytes_per_voxel() as u64);
+        .checked_mul(u64::from(ny as u32))
+        .and_then(|v| v.checked_mul(u64::from(nz)))
+        .and_then(|v| v.checked_mul(u64::from(nt)))
+        .and_then(|v| v.checked_mul(mode.bytes_per_voxel() as u64))
+        .ok_or_else(|| PackagingError::Mrc {
+            path: path.to_path_buf(),
+            message: "MRC payload size overflow".into(),
+        })?;
+    let expected_end =
+        data_offset
+            .checked_add(expected_bytes)
+            .ok_or_else(|| PackagingError::Mrc {
+                path: path.to_path_buf(),
+                message: "MRC total byte length overflow".into(),
+            })?;
     let file_len = file
         .metadata()
         .map_err(|e| PackagingError::io(path, e))?
         .len();
-    if file_len < data_offset + expected_bytes {
+    if file_len < expected_end {
         return Err(PackagingError::Mrc {
             path: path.to_path_buf(),
-            message: format!(
-                "file truncated: len {file_len} < expected {}",
-                data_offset + expected_bytes
-            ),
+            message: format!("file truncated: len {file_len} < expected {expected_end}"),
         });
     }
 
@@ -203,7 +216,7 @@ pub struct MrcSource {
     fd_cache: Mutex<MrcFdCache>,
     dimensions_xyz: [u32; 3],
     timepoint_count: u32,
-    single_4d: bool,
+    timepoint_map: Vec<(usize, u32)>,
 }
 
 impl MrcSource {
@@ -227,16 +240,21 @@ impl MrcSource {
             }
             files.push((path, hdr));
         }
-        let single_4d = files.len() == 1 && files[0].1.nt > 1;
-        let timepoint_count = if single_4d {
-            files[0].1.nt
-        } else {
-            files.len() as u32
-        };
+        let mut timepoint_map = Vec::new();
+        for (file_idx, (_, hdr)) in files.iter().enumerate() {
+            for local_t in 0..hdr.nt {
+                timepoint_map.push((file_idx, local_t));
+            }
+        }
+        let timepoint_count =
+            u32::try_from(timepoint_map.len()).map_err(|_| PackagingError::Mrc {
+                path: files[0].0.clone(),
+                message: "MRC total timepoint count overflow".into(),
+            })?;
         Ok(Self {
             dimensions_xyz: [first_hdr.nx, first_hdr.ny, first_hdr.nz],
             timepoint_count,
-            single_4d,
+            timepoint_map,
             files,
             fd_cache: Mutex::new(MrcFdCache::new()),
         })
@@ -299,14 +317,23 @@ impl MrcSource {
         y_start: u32,
         y_end: u32,
     ) -> Result<Vec<f32>, PackagingError> {
-        let file_idx = if self.single_4d { 0 } else { t as usize };
+        if t >= self.timepoint_count
+            || z >= self.dimensions_xyz[2]
+            || y_start > y_end
+            || y_end > self.dimensions_xyz[1]
+        {
+            return Err(PackagingError::Mrc {
+                path: self.files[0].0.clone(),
+                message: format!(
+                    "MRC read out of bounds (t={t}, z={z}, y={y_start}..{y_end}, dims={:?}, T={})",
+                    self.dimensions_xyz, self.timepoint_count
+                ),
+            });
+        }
+        let (file_idx, local_t) = self.timepoint_map[t as usize];
         let (path, hdr) = &self.files[file_idx];
         let file = self.open_file(file_idx)?;
-        let z_global = if self.single_4d {
-            u64::from(t) * u64::from(hdr.nz) + u64::from(z)
-        } else {
-            u64::from(z)
-        };
+        let z_global = u64::from(local_t) * u64::from(hdr.nz) + u64::from(z);
         let rows = y_end.saturating_sub(y_start);
         let nx = u64::from(hdr.nx);
         let ny = u64::from(hdr.ny);

@@ -161,7 +161,7 @@ pub fn run_packaging(
             "dataset name is empty".into(),
         ));
     }
-    if config.destination_path.exists() && !config.overwrite {
+    if std::fs::symlink_metadata(&config.destination_path).is_ok() && !config.overwrite {
         return Err(PackagingError::InvalidConfig(format!(
             "destination already exists: {}",
             config.destination_path.display()
@@ -203,7 +203,12 @@ pub fn run_packaging(
     }
 
     let first_dims = opened[0].inspection.dimensions_xyz;
-    let mut timepoint_count = 1u32;
+    if first_dims[0] == 0 || first_dims[1] == 0 || first_dims[2] == 0 {
+        return Err(PackagingError::InvalidConfig(format!(
+            "source dimensions must be non-zero, got {first_dims:?}"
+        )));
+    }
+    let mut timepoint_count: Option<u32> = None;
     let mut detected_spacing = None;
     let mut detected_unit = None;
     let mut detected_dt = None;
@@ -215,20 +220,31 @@ pub fn run_packaging(
                 row.inspection.dimensions_xyz, first_dims
             )));
         }
-        if row.cfg.kind == ChannelSourceKind::Intensity || !row.cfg.repeat_across_time {
-            if timepoint_count == 1 {
-                timepoint_count = row.inspection.timepoint_count;
-            } else if row.inspection.timepoint_count != timepoint_count {
-                return Err(PackagingError::InvalidConfig(format!(
-                    "channel timepoint count {} does not match {timepoint_count}",
-                    row.inspection.timepoint_count
-                )));
+        if row.inspection.timepoint_count == 0 {
+            return Err(PackagingError::InvalidConfig(
+                "channel timepoint count must be non-zero".into(),
+            ));
+        }
+        let is_repeated_static_seg = row.cfg.kind == ChannelSourceKind::Segmentation
+            && row.cfg.repeat_across_time
+            && row.inspection.timepoint_count == 1;
+        if !is_repeated_static_seg {
+            match timepoint_count {
+                None => timepoint_count = Some(row.inspection.timepoint_count),
+                Some(expected) if row.inspection.timepoint_count != expected => {
+                    return Err(PackagingError::InvalidConfig(format!(
+                        "channel timepoint count {} does not match {expected}",
+                        row.inspection.timepoint_count
+                    )));
+                }
+                Some(_) => {}
             }
         }
         detected_spacing = detected_spacing.or(row.inspection.voxel_spacing_micrometers);
         detected_unit = detected_unit.or(row.inspection.preferred_physical_unit);
         detected_dt = detected_dt.or(row.inspection.time_step_seconds);
     }
+    let timepoint_count = timepoint_count.unwrap_or(1);
 
     let spacing = config.voxel_spacing_micrometers.or(detected_spacing);
     let unit = config.preferred_physical_unit.or(detected_unit);
@@ -389,7 +405,7 @@ pub fn run_packaging(
             label: entry.label.clone(),
             source_type: entry.source_type.clone(),
             package_range: [0, config.target_intensity.max_value()],
-            source_range: [entry.cal.source_min, entry.cal.source_max],
+            source_range: [entry.cal.quant_min, entry.cal.quant_max],
             valid_observed_range: [entry.cal.observed_min, entry.cal.observed_max],
         })
         .collect();
@@ -592,6 +608,9 @@ fn write_packaged_segmentation(
         };
         let mut chunks: HashMap<LabelChunkKey, Vec<u16>> = HashMap::new();
         for z in 0..nz {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PackagingError::Cancelled);
+            }
             let plane = source.read_plane_f32(src_t, 0, z)?;
             let bz = z / LABEL_CHUNK_DIM;
             let lz = (z % LABEL_CHUNK_DIM) as usize;

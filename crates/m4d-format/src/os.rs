@@ -52,21 +52,26 @@ pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     }
 }
 
-pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = dir;
     }
     Ok(())
+}
+
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir(parent)
 }
 
 pub fn write_file_atomic(destination: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {

@@ -1,0 +1,377 @@
+use m4d_format::{
+    BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, BrickRecord, ChannelInfo,
+    EncodedBrickPayload, FORMAT_VERSION, FormatError, IndexReader, IntensityType, Manifest,
+    PackageReader, PackageWriter, PhysicalUnit, compute_anisotropy_aware_levels,
+};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn make_manifest(name: &str, dims: [u32; 3], t_count: u32) -> Manifest {
+    let levels = compute_anisotropy_aware_levels(dims, Some([0.25, 0.25, 0.5]));
+    Manifest {
+        format_version: FORMAT_VERSION,
+        package_identifier: Uuid::new_v4(),
+        dataset_name: name.to_string(),
+        dataset_description: String::new(),
+        dimensions_xyz: dims,
+        timepoint_count: t_count,
+        voxel_spacing_micrometers: Some([0.25, 0.25, 0.5]),
+        preferred_physical_unit: Some(PhysicalUnit::Micrometer),
+        time_step_seconds: None,
+        intensity_type: IntensityType::U16,
+        brick_core_dim: BRICK_CORE_DIM,
+        brick_halo: BRICK_HALO,
+        levels,
+        channels: vec![ChannelInfo {
+            label: "C0".to_string(),
+            source_type: "u16".to_string(),
+            package_range: [0, 65535],
+            source_range: [0.0, 65535.0],
+            valid_observed_range: [0.0, 65535.0],
+        }],
+        packaged_segmentations: vec![],
+        shard_count: 0,
+    }
+}
+
+#[test]
+fn package_writer_rejects_overwrite_false_on_empty_dir_swaps_safely_and_validates_keys() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("pkg.m4d");
+    fs::create_dir(&dest).unwrap();
+
+    let writer = PackageWriter::create(&dest, make_manifest("NoClobber", [64, 64, 64], 1)).unwrap();
+    let hist = vec![0u64; IntensityType::U16.histogram_bins()];
+    let err = writer
+        .finish(std::slice::from_ref(&hist), false)
+        .unwrap_err();
+    assert!(matches!(
+        &err,
+        FormatError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert!(dest.is_dir());
+
+    let mut w1 = PackageWriter::create(&dest, make_manifest("V1", [64, 64, 64], 1)).unwrap();
+    let bad_lod = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 99,
+        bx: 0,
+        by: 0,
+        bz: 0,
+    };
+    let bad_xyz = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 0,
+        bx: 5,
+        by: 0,
+        bz: 0,
+    };
+    let bad_tc = BrickKey {
+        t: 5,
+        c: 0,
+        lod: 0,
+        bx: 0,
+        by: 0,
+        bz: 0,
+    };
+    let payload = EncodedBrickPayload {
+        kind: m4d_format::EncodedBrickKind::AllValid,
+        min_val: 1,
+        max_val: 2,
+        bytes: Some(vec![1, 2, 3, 4]),
+    };
+    assert!(matches!(
+        w1.write_encoded_brick(bad_lod, &payload),
+        Err(FormatError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        w1.write_encoded_brick(bad_xyz, &payload),
+        Err(FormatError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        w1.write_encoded_brick(bad_tc, &payload),
+        Err(FormatError::InvalidKey(_))
+    ));
+    let empty_payload = EncodedBrickPayload {
+        kind: m4d_format::EncodedBrickKind::AllValid,
+        min_val: 1,
+        max_val: 2,
+        bytes: Some(Vec::new()),
+    };
+    let k0 = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 0,
+        bx: 0,
+        by: 0,
+        bz: 0,
+    };
+    assert!(matches!(
+        w1.write_encoded_brick(k0, &empty_payload),
+        Err(FormatError::Codec(_))
+    ));
+    assert!(matches!(
+        w1.read_written_brick(bad_lod),
+        Err(FormatError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        w1.read_written_brick(bad_xyz),
+        Err(FormatError::InvalidKey(_))
+    ));
+
+    let varied: Vec<u16> = (0..BRICK_PAYLOAD_VOXELS)
+        .map(|i| (i % 1024) as u16)
+        .collect();
+    w1.write_brick_u16(k0, &varied).unwrap();
+    w1.finish(std::slice::from_ref(&hist), true).unwrap();
+    let v1_reader = PackageReader::open(&dest).unwrap();
+    assert_eq!(v1_reader.manifest().dataset_name, "V1");
+    assert_eq!(v1_reader.lookup_brick(k0).unwrap().offset, 0);
+    drop(v1_reader);
+
+    let mut w2 = PackageWriter::create(&dest, make_manifest("V2", [64, 64, 64], 1)).unwrap();
+    w2.write_brick_u16(k0, &varied).unwrap();
+    w2.finish(std::slice::from_ref(&hist), true).unwrap();
+    assert_eq!(
+        PackageReader::open(&dest).unwrap().manifest().dataset_name,
+        "V2"
+    );
+
+    #[cfg(unix)]
+    {
+        let dangling_dest = dir.path().join("dangling.m4d");
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &dangling_dest).unwrap();
+        let w_no =
+            PackageWriter::create(&dangling_dest, make_manifest("D0", [64, 64, 64], 1)).unwrap();
+        let err = w_no.finish(std::slice::from_ref(&hist), false).unwrap_err();
+        assert!(matches!(
+            &err,
+            FormatError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+
+        let mut w_yes =
+            PackageWriter::create(&dangling_dest, make_manifest("D1", [64, 64, 64], 1)).unwrap();
+        w_yes.write_brick_u16(k0, &varied).unwrap();
+        w_yes.finish(std::slice::from_ref(&hist), true).unwrap();
+        assert_eq!(
+            PackageReader::open(&dangling_dest)
+                .unwrap()
+                .manifest()
+                .dataset_name,
+            "D1"
+        );
+
+        let dir_target = dir.path().join("real_target_dir");
+        fs::create_dir(&dir_target).unwrap();
+        let sym_dir_dest = dir.path().join("symdir.m4d");
+        std::os::unix::fs::symlink(&dir_target, &sym_dir_dest).unwrap();
+        let mut w_sym =
+            PackageWriter::create(&sym_dir_dest, make_manifest("S1", [64, 64, 64], 1)).unwrap();
+        w_sym.write_brick_u16(k0, &varied).unwrap();
+        w_sym.finish(&[hist], true).unwrap();
+        assert_eq!(
+            PackageReader::open(&sym_dir_dest)
+                .unwrap()
+                .manifest()
+                .dataset_name,
+            "S1"
+        );
+        assert!(dir_target.is_dir());
+    }
+
+    let leftover_backups: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".m4d-backup-"))
+        .collect();
+    assert!(leftover_backups.is_empty());
+}
+
+struct RawSection {
+    key: (u32, u32, u32),
+    grid: [u32; 3],
+    records: Vec<BrickRecord>,
+}
+
+fn write_raw_v1_index(path: &Path, sections: &[RawSection]) {
+    let dir_bytes = sections.len() * 44;
+    let body_start = (36 + dir_bytes + 4) as u64;
+
+    let mut header = [0u8; 36];
+    header[0..8].copy_from_slice(b"M4DIDX01");
+    header[8..16].copy_from_slice(&(sections.len() as u64).to_le_bytes());
+    header[16..20].copy_from_slice(&1u32.to_le_bytes());
+    header[20..22].copy_from_slice(&(BRICK_CORE_DIM as u16).to_le_bytes());
+    header[22..24].copy_from_slice(&(BRICK_HALO as u16).to_le_bytes());
+    let hcrc = crc32c::crc32c(&header[0..32]);
+    header[32..36].copy_from_slice(&hcrc.to_le_bytes());
+
+    let mut dir = Vec::with_capacity(dir_bytes);
+    let mut offset = body_start;
+    let mut section_blobs = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let (t, c, lod) = sec.key;
+        let [gx, gy, gz] = sec.grid;
+        let mut blob = Vec::with_capacity(sec.records.len() * 20);
+        for rec in &sec.records {
+            blob.extend_from_slice(&rec.to_bytes());
+        }
+        let scrc = crc32c::crc32c(&blob);
+        dir.extend_from_slice(&t.to_le_bytes());
+        dir.extend_from_slice(&c.to_le_bytes());
+        dir.extend_from_slice(&lod.to_le_bytes());
+        dir.extend_from_slice(&gx.to_le_bytes());
+        dir.extend_from_slice(&gy.to_le_bytes());
+        dir.extend_from_slice(&gz.to_le_bytes());
+        dir.extend_from_slice(&offset.to_le_bytes());
+        dir.extend_from_slice(&(sec.records.len() as u64).to_le_bytes());
+        dir.extend_from_slice(&scrc.to_le_bytes());
+        offset += blob.len() as u64;
+        section_blobs.push(blob);
+    }
+    let dcrc = crc32c::crc32c(&dir);
+
+    let mut out = BufWriter::new(File::create(path).unwrap());
+    out.write_all(&header).unwrap();
+    out.write_all(&dir).unwrap();
+    out.write_all(&dcrc.to_le_bytes()).unwrap();
+    for blob in section_blobs {
+        out.write_all(&blob).unwrap();
+    }
+    out.flush().unwrap();
+}
+
+fn rewrite_dir_crc(raw: &mut [u8], section_count: usize) {
+    let dir_start = 36usize;
+    let dir_len = section_count * 44;
+    let crc = crc32c::crc32c(&raw[dir_start..dir_start + dir_len]);
+    raw[dir_start + dir_len..dir_start + dir_len + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn index_reader_rejects_malformed_geometry_duplicate_sections_and_verifies_lazy_crc() {
+    let dir = tempdir().unwrap();
+
+    let mut overflow_hdr = [0u8; 40];
+    overflow_hdr[0..8].copy_from_slice(b"M4DIDX01");
+    overflow_hdr[8..16].copy_from_slice(&(u64::MAX / 44).to_le_bytes());
+    overflow_hdr[16..20].copy_from_slice(&1u32.to_le_bytes());
+    overflow_hdr[20..22].copy_from_slice(&(BRICK_CORE_DIM as u16).to_le_bytes());
+    overflow_hdr[22..24].copy_from_slice(&(BRICK_HALO as u16).to_le_bytes());
+    let overflow_hcrc = crc32c::crc32c(&overflow_hdr[0..32]);
+    overflow_hdr[32..36].copy_from_slice(&overflow_hcrc.to_le_bytes());
+    let overflow_path = dir.path().join("overflow_sections.bin");
+    fs::write(&overflow_path, overflow_hdr).unwrap();
+    assert!(matches!(
+        IndexReader::open(&overflow_path),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let base_idx = dir.path().join("base_index.bin");
+    write_raw_v1_index(
+        &base_idx,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord::constant(7)],
+        }],
+    );
+    let base_bytes = fs::read(&base_idx).unwrap();
+
+    let mut zero_dim = base_bytes.clone();
+    zero_dim[36 + 12..36 + 16].copy_from_slice(&0u32.to_le_bytes());
+    rewrite_dir_crc(&mut zero_dim, 1);
+    let zero_path = dir.path().join("zero_dim.bin");
+    fs::write(&zero_path, &zero_dim).unwrap();
+    assert!(matches!(
+        IndexReader::open(&zero_path),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let mut mismatch = base_bytes.clone();
+    mismatch[36 + 12..36 + 16].copy_from_slice(&4u32.to_le_bytes());
+    rewrite_dir_crc(&mut mismatch, 1);
+    let mismatch_path = dir.path().join("mismatch.bin");
+    fs::write(&mismatch_path, &mismatch).unwrap();
+    assert!(matches!(
+        IndexReader::open(&mismatch_path),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let dup_idx = dir.path().join("dup_index.bin");
+    write_raw_v1_index(
+        &dup_idx,
+        &[
+            RawSection {
+                key: (0, 0, 0),
+                grid: [1, 1, 1],
+                records: vec![BrickRecord::constant(1)],
+            },
+            RawSection {
+                key: (1, 0, 0),
+                grid: [1, 1, 1],
+                records: vec![BrickRecord::constant(2)],
+            },
+        ],
+    );
+    let mut dup_bytes = fs::read(&dup_idx).unwrap();
+    dup_bytes[36 + 44..36 + 48].copy_from_slice(&0u32.to_le_bytes());
+    rewrite_dir_crc(&mut dup_bytes, 2);
+    fs::write(&dup_idx, &dup_bytes).unwrap();
+    assert!(matches!(
+        IndexReader::open(&dup_idx),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let lazy_path = dir.path().join("lazy_index.bin");
+    let gx = 340u32;
+    let gy = 100u32;
+    let gz = 100u32;
+    let count = (gx as usize) * (gy as usize) * (gz as usize);
+    let mut recs = vec![BrickRecord::constant(0); count];
+    recs[count - 1] = BrickRecord {
+        shard_id: 0,
+        offset: 128,
+        compressed_len: 64,
+        min_val: 10,
+        max_val: 20,
+    };
+    write_raw_v1_index(
+        &lazy_path,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [gx, gy, gz],
+            records: recs,
+        }],
+    );
+    assert!(fs::metadata(&lazy_path).unwrap().len() > 64 * 1024 * 1024);
+
+    let lazy_reader = IndexReader::open(&lazy_path).unwrap();
+    let last_rec = lazy_reader
+        .lookup(BrickKey {
+            t: 0,
+            c: 0,
+            lod: 0,
+            bx: gx - 1,
+            by: gy - 1,
+            bz: gz - 1,
+        })
+        .unwrap();
+    assert_eq!(last_rec.offset, 128);
+    assert_eq!(lazy_reader.count_non_constant_section(0, 0, 0).unwrap(), 1);
+    drop(lazy_reader);
+
+    let mut f = OpenOptions::new().write(true).open(&lazy_path).unwrap();
+    f.seek(SeekFrom::Start(36 + 44 + 4 + 1024)).unwrap();
+    f.write_all(&[0xFF]).unwrap();
+    drop(f);
+    assert!(matches!(
+        IndexReader::open(&lazy_path),
+        Err(FormatError::ChecksumMismatch(_))
+    ));
+}

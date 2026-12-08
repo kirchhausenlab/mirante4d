@@ -356,6 +356,9 @@ fn build_l0_bricks(
             let encoded_bricks: Vec<(BrickKey, EncodedBrickPayload)> = coords
                 .par_iter()
                 .map(|&(bx, by)| -> Result<_, PackagingError> {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(PackagingError::Cancelled);
+                    }
                     let key = BrickKey {
                         t,
                         c: dst_c,

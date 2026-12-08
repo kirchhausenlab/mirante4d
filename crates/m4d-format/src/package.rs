@@ -9,7 +9,7 @@ use crate::index::{
     write_histograms_file, write_index_file,
 };
 use crate::manifest::{BRICK_CORE_DIM, BRICK_HALO, IntensityType, Manifest};
-use crate::os::{read_exact_at, write_file_atomic};
+use crate::os::{read_exact_at, sync_dir, sync_parent_dir, write_file_atomic};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -333,10 +333,15 @@ impl PackageWriter {
     }
 
     pub fn start_new_shard(&mut self) -> Result<(), FormatError> {
-        if let Some(mut writer) = self.current_shard_writer.take() {
+        if let Some(writer) = self.current_shard_writer.as_mut() {
             writer
                 .flush()
                 .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+            self.current_shard_writer = None;
             self.current_shard_id += 1;
             self.current_shard_offset = 0;
         }
@@ -348,8 +353,24 @@ impl PackageWriter {
         key: BrickKey,
         payload: &EncodedBrickPayload,
     ) -> Result<(), FormatError> {
-        let grid = self.manifest.levels[key.lod as usize].brick_grid_xyz();
+        let level = self
+            .manifest
+            .levels
+            .get(key.lod as usize)
+            .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
+        let grid = level.brick_grid_xyz();
+        if key.bx >= grid[0] || key.by >= grid[1] || key.bz >= grid[2] {
+            return Err(FormatError::InvalidKey(format!("{key:?}")));
+        }
         let idx = key.linear_index(grid) as usize;
+        let has_slot = self
+            .sections
+            .get(&(key.t, key.c, key.lod))
+            .is_some_and(|recs| idx < recs.len());
+        if !has_slot {
+            return Err(FormatError::InvalidKey(format!("{key:?}")));
+        }
+
         let record = match payload.kind {
             EncodedBrickKind::Void => BrickRecord::void(),
             EncodedBrickKind::Constant => BrickRecord::constant(payload.min_val),
@@ -357,7 +378,17 @@ impl PackageWriter {
                 let bytes = payload.bytes.as_deref().ok_or_else(|| {
                     FormatError::Codec("missing bytes for non-constant brick".to_string())
                 })?;
-                assert!(bytes.len() <= BRICK_LEN_MASK as usize);
+                if bytes.is_empty() {
+                    return Err(FormatError::Codec(
+                        "empty bytes for non-constant brick".to_string(),
+                    ));
+                }
+                if bytes.len() > BRICK_LEN_MASK as usize {
+                    return Err(FormatError::Codec(format!(
+                        "encoded brick payload too large: {} bytes",
+                        bytes.len()
+                    )));
+                }
                 let (shard_id, offset) = self.append_shard_bytes(bytes)?;
                 if payload.kind == EncodedBrickKind::Boundary {
                     BrickRecord::with_boundary_len(
@@ -381,7 +412,7 @@ impl PackageWriter {
         let recs = self
             .sections
             .get_mut(&(key.t, key.c, key.lod))
-            .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
+            .expect("validated section");
         recs[idx] = record;
         Ok(())
     }
@@ -403,12 +434,22 @@ impl PackageWriter {
             self.current_shard_offset = 0;
         }
         let offset = self.current_shard_offset;
+        let shard_id = self.current_shard_id;
         let writer = self.current_shard_writer.as_mut().expect("shard writer");
-        writer
-            .write_all(bytes)
-            .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+        if let Err(err) = writer.write_all(bytes) {
+            if writer.buffer().is_empty() {
+                let _ = writer.get_ref().set_len(offset);
+                let synced = writer.get_ref().sync_all().is_ok();
+                if offset == 0 || synced {
+                    self.current_shard_writer = None;
+                    self.current_shard_id += 1;
+                    self.current_shard_offset = 0;
+                }
+            }
+            return Err(FormatError::io(&self.temp_dir, err));
+        }
         self.current_shard_offset += bytes.len() as u64;
-        Ok((self.current_shard_id, offset))
+        Ok((shard_id, offset))
     }
 
     pub fn write_brick_u8(&mut self, key: BrickKey, voxels: &[u8]) -> Result<(), FormatError> {
@@ -435,13 +476,23 @@ impl PackageWriter {
     }
 
     pub fn read_written_brick(&self, key: BrickKey) -> Result<BrickData, FormatError> {
-        let grid = self.manifest.levels[key.lod as usize].brick_grid_xyz();
+        let level = self
+            .manifest
+            .levels
+            .get(key.lod as usize)
+            .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
+        let grid = level.brick_grid_xyz();
+        if key.bx >= grid[0] || key.by >= grid[1] || key.bz >= grid[2] {
+            return Err(FormatError::InvalidKey(format!("{key:?}")));
+        }
         let idx = key.linear_index(grid) as usize;
         let recs = self
             .sections
             .get(&(key.t, key.c, key.lod))
             .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
-        let record = recs[idx];
+        let record = *recs
+            .get(idx)
+            .ok_or_else(|| FormatError::InvalidKey(format!("{key:?}")))?;
         if record.is_void() {
             return Ok(BrickData::Void);
         }
@@ -477,12 +528,16 @@ impl PackageWriter {
         histograms: &[Vec<u64>],
         overwrite: bool,
     ) -> Result<PathBuf, FormatError> {
-        if let Some(mut writer) = self.current_shard_writer.take() {
-            writer
-                .flush()
-                .map_err(|e| FormatError::io(&self.temp_dir, e))?;
-            self.current_shard_id += 1;
+        if !overwrite && fs::symlink_metadata(&self.destination).is_ok() {
+            return Err(FormatError::io(
+                &self.destination,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ),
+            ));
         }
+        self.start_new_shard()?;
         let shard_count = self.current_shard_id;
         self.manifest.shard_count = shard_count;
 
@@ -515,12 +570,48 @@ impl PackageWriter {
         write_file_atomic(&self.temp_dir.join("manifest.json"), &manifest_json, true)
             .map_err(|e| FormatError::io(&self.temp_dir, e))?;
 
-        if overwrite && self.destination.exists() {
-            fs::remove_dir_all(&self.destination)
-                .map_err(|e| FormatError::io(&self.destination, e))?;
+        let shards_dir = self.temp_dir.join("shards");
+        let _ = sync_dir(&shards_dir);
+        let labels_dir = self.temp_dir.join("labels");
+        if labels_dir.is_dir() {
+            let _ = sync_dir(&labels_dir);
         }
-        fs::rename(&self.temp_dir, &self.destination)
-            .map_err(|e| FormatError::io(&self.destination, e))?;
+        let _ = sync_dir(&self.temp_dir);
+
+        if overwrite && fs::symlink_metadata(&self.destination).is_ok() {
+            let parent = self
+                .destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let backup = parent.join(format!(".m4d-backup-{}", uuid::Uuid::new_v4()));
+            fs::rename(&self.destination, &backup)
+                .map_err(|e| FormatError::io(&self.destination, e))?;
+            if let Err(err) = fs::rename(&self.temp_dir, &self.destination) {
+                let _ = fs::rename(&backup, &self.destination);
+                return Err(FormatError::io(&self.destination, err));
+            }
+            let _ = sync_parent_dir(&self.destination);
+            if fs::symlink_metadata(&backup).is_ok_and(|m| m.is_dir()) {
+                let _ = fs::remove_dir_all(&backup);
+            } else {
+                let _ = fs::remove_file(&backup);
+            }
+            let _ = sync_parent_dir(&self.destination);
+        } else {
+            if !overwrite && fs::symlink_metadata(&self.destination).is_ok() {
+                return Err(FormatError::io(
+                    &self.destination,
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "destination already exists",
+                    ),
+                ));
+            }
+            fs::rename(&self.temp_dir, &self.destination)
+                .map_err(|e| FormatError::io(&self.destination, e))?;
+            let _ = sync_parent_dir(&self.destination);
+        }
         Ok(self.destination.clone())
     }
 }
