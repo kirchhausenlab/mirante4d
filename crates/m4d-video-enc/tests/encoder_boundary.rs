@@ -1,10 +1,35 @@
 use m4d_video_enc::{
     EncoderBackendKind, EncoderConfig, EncoderError, LosslessEncoder, VideoCodec, VideoEncoder,
-    create_encoder_or_lossless, create_hardware_encoder,
+    annex_b_contains_idr, create_encoder_or_lossless, create_hardware_encoder,
 };
 
 fn has_annex_b_start_code(data: &[u8]) -> bool {
     data.windows(4).any(|w| w == [0, 0, 0, 1]) || data.windows(3).any(|w| w == [0, 0, 1])
+}
+
+#[test]
+fn annex_b_idr_detection_for_h264_and_hevc() {
+    let h264_idr_4b = [
+        0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 0x88,
+    ];
+    let h264_idr_3b = [0, 0, 1, 0x65, 0x88];
+    let h264_p = [0, 0, 0, 1, 0x41, 0x9A, 0x24];
+    assert!(annex_b_contains_idr(&h264_idr_4b, VideoCodec::H264));
+    assert!(annex_b_contains_idr(&h264_idr_3b, VideoCodec::H264));
+    assert!(!annex_b_contains_idr(&h264_p, VideoCodec::H264));
+    assert!(!annex_b_contains_idr(&[], VideoCodec::H264));
+    assert!(!annex_b_contains_idr(&[0, 0, 0, 1], VideoCodec::H264));
+
+    let hevc_idr_radl = [0, 0, 0, 1, 19 << 1, 0x01, 0xAF];
+    let hevc_idr_nlp = [0, 0, 1, 20 << 1, 0x01, 0xAF];
+    let hevc_trail = [0, 0, 0, 1, 1 << 1, 0x01, 0xAF];
+    assert!(annex_b_contains_idr(&hevc_idr_radl, VideoCodec::Hevc));
+    assert!(annex_b_contains_idr(&hevc_idr_nlp, VideoCodec::Hevc));
+    assert!(!annex_b_contains_idr(&hevc_trail, VideoCodec::Hevc));
+    assert!(!annex_b_contains_idr(
+        &h264_idr_4b,
+        VideoCodec::LosslessZstd
+    ));
 }
 
 #[test]
@@ -31,6 +56,18 @@ fn lossless_zstd_roundtrip_and_config_validation() {
     };
     assert!(matches!(
         zero_fps.validate(),
+        Err(EncoderError::InvalidConfig(_))
+    ));
+    let oversized = EncoderConfig {
+        width: 32768,
+        height: 32768,
+        fps: 60,
+        bitrate_bps: 20_000_000,
+        codec: VideoCodec::H264,
+        zstd_level: 1,
+    };
+    assert!(matches!(
+        oversized.validate(),
         Err(EncoderError::InvalidConfig(_))
     ));
 
@@ -78,7 +115,7 @@ fn lossless_zstd_roundtrip_and_config_validation() {
 }
 
 #[test]
-fn single_pass_hardware_encoder_bitstream_or_clean_unsupported_error() {
+fn hardware_encoder_gop_idr_persistence_reconfigure_or_clean_unsupported_error() {
     let cfg = EncoderConfig {
         width: 256,
         height: 128,
@@ -87,14 +124,63 @@ fn single_pass_hardware_encoder_bitstream_or_clean_unsupported_error() {
         codec: VideoCodec::H264,
         zstd_level: 1,
     };
+    let bad_cfg = EncoderConfig {
+        width: 250,
+        height: 128,
+        ..cfg
+    };
+    assert!(matches!(
+        create_hardware_encoder(bad_cfg),
+        Err(EncoderError::InvalidConfig(_))
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(
+            m4d_video_enc::VaApiEncoder::new(bad_cfg),
+            Err(EncoderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            m4d_video_enc::NvencEncoder::new(bad_cfg),
+            Err(EncoderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            m4d_video_enc::NvencEncoder::new(EncoderConfig {
+                codec: VideoCodec::LosslessZstd,
+                ..cfg
+            }),
+            Err(EncoderError::InvalidConfig(_))
+        ));
+    }
+
     let nv12 = vec![96u8; 256 * 128 * 3 / 2];
     match create_hardware_encoder(cfg) {
         Ok(mut enc) => {
             assert_ne!(enc.backend(), EncoderBackendKind::LosslessZstd);
             let idr = enc.encode_nv12(&nv12, true).unwrap();
-            assert!(!idr.data.is_empty() && idr.is_keyframe && has_annex_b_start_code(&idr.data));
-            let p_frame = enc.encode_nv12(&nv12, false).unwrap();
-            assert!(!p_frame.data.is_empty() && !p_frame.is_keyframe);
+            assert!(
+                !idr.data.is_empty()
+                    && idr.is_keyframe
+                    && has_annex_b_start_code(&idr.data)
+                    && annex_b_contains_idr(&idr.data, cfg.codec)
+            );
+            for frame in 1..24 {
+                let p_frame = enc.encode_nv12(&nv12, false).unwrap();
+                assert!(
+                    !p_frame.data.is_empty() && !p_frame.is_keyframe,
+                    "frame {frame} should be non-empty P-frame"
+                );
+            }
+            enc.force_idr();
+            assert!(enc.encode_nv12(&[0u8; 16], false).is_err());
+            let recovered_idr = enc.encode_nv12(&nv12, false).unwrap();
+            assert!(
+                recovered_idr.is_keyframe && annex_b_contains_idr(&recovered_idr.data, cfg.codec)
+            );
+
+            assert!(enc.reconfigure(bad_cfg).is_err());
+            let still_ok = enc.encode_nv12(&nv12, false).unwrap();
+            assert!(!still_ok.data.is_empty());
+
             enc.reconfigure(EncoderConfig {
                 width: 512,
                 height: 256,
@@ -102,9 +188,12 @@ fn single_pass_hardware_encoder_bitstream_or_clean_unsupported_error() {
             })
             .unwrap();
             let nv12_big = vec![96u8; 512 * 256 * 3 / 2];
-            let idr2 = enc.encode_nv12(&nv12_big, true).unwrap();
+            let idr2 = enc.encode_nv12(&nv12_big, false).unwrap();
             assert!(
-                !idr2.data.is_empty() && idr2.is_keyframe && has_annex_b_start_code(&idr2.data)
+                !idr2.data.is_empty()
+                    && idr2.is_keyframe
+                    && has_annex_b_start_code(&idr2.data)
+                    && annex_b_contains_idr(&idr2.data, cfg.codec)
             );
         }
         Err(err) => {
@@ -115,14 +204,30 @@ fn single_pass_hardware_encoder_bitstream_or_clean_unsupported_error() {
                 ),
                 "unexpected hardware encoder failure variant: {err}"
             );
-            #[cfg(target_os = "linux")]
-            {
-                let va = m4d_video_enc::VaApiEncoder::new(cfg);
-                assert!(matches!(
-                    va,
-                    Err(EncoderError::UnsupportedDevice(_) | EncoderError::LibraryNotFound(_))
-                ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    match m4d_video_enc::VaApiEncoder::new(cfg) {
+        Ok(mut va) => {
+            let idr = va.encode_nv12(&nv12, true).unwrap();
+            assert!(idr.is_keyframe && annex_b_contains_idr(&idr.data, cfg.codec));
+            for frame in 1..24 {
+                let p = va.encode_nv12(&nv12, false).unwrap();
+                assert!(!p.data.is_empty() && !p.is_keyframe, "VA frame {frame}");
             }
+            assert!(va.encode_nv12(&[0u8; 16], true).is_err());
+            let forced_after_err = va.encode_nv12(&nv12, false).unwrap();
+            assert!(
+                forced_after_err.is_keyframe
+                    && annex_b_contains_idr(&forced_after_err.data, cfg.codec)
+            );
+        }
+        Err(err) => {
+            assert!(matches!(
+                err,
+                EncoderError::UnsupportedDevice(_) | EncoderError::LibraryNotFound(_)
+            ));
         }
     }
 }

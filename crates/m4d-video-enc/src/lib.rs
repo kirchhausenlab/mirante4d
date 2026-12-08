@@ -1,6 +1,8 @@
 pub mod lossless;
 #[cfg(target_os = "windows")]
 pub mod mediafoundation;
+#[cfg(target_os = "windows")]
+mod mediafoundation_ffi;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nvenc;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -9,8 +11,12 @@ mod nvenc_ffi;
 pub mod vaapi;
 #[cfg(target_os = "linux")]
 mod vaapi_ffi;
+#[cfg(target_os = "linux")]
+mod vaapi_h264;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
+#[cfg(target_os = "macos")]
+mod videotoolbox_ffi;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -75,6 +81,12 @@ impl EncoderConfig {
             return Err(EncoderError::InvalidConfig(
                 "encoder dimensions must be non-zero".to_string(),
             ));
+        }
+        if self.width > 16384 || self.height > 16384 {
+            return Err(EncoderError::InvalidConfig(format!(
+                "encoder dimensions {}x{} exceed maximum 16384x16384",
+                self.width, self.height
+            )));
         }
         if self.codec != VideoCodec::LosslessZstd
             && (!self.width.is_multiple_of(16) || !self.height.is_multiple_of(16))
@@ -199,4 +211,36 @@ pub fn create_encoder_or_lossless(
         codec: VideoCodec::LosslessZstd,
         ..config
     })?))
+}
+
+pub fn annex_b_contains_idr(data: &[u8], codec: VideoCodec) -> bool {
+    let mut i = 0usize;
+    let len = data.len();
+    while i + 3 < len {
+        let sc_len = if i + 4 <= len && data[i..i + 4] == [0, 0, 0, 1] {
+            4
+        } else if data[i..i + 3] == [0, 0, 1] {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_pos = i + sc_len;
+        if nal_pos < len {
+            let nal_byte = data[nal_pos];
+            let is_idr = match codec {
+                VideoCodec::H264 => (nal_byte & 0x1F) == 5,
+                VideoCodec::Hevc => {
+                    let ntype = (nal_byte >> 1) & 0x3F;
+                    ntype == 19 || ntype == 20
+                }
+                VideoCodec::LosslessZstd => false,
+            };
+            if is_idr {
+                return true;
+            }
+        }
+        i = nal_pos;
+    }
+    false
 }

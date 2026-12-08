@@ -1,170 +1,14 @@
 #![allow(unsafe_code)]
 
 use crate::vaapi_ffi::*;
+use crate::vaapi_h264::{H264GopState, build_h264_pps_nal, build_h264_sps_nal};
 use crate::{
-    EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderError, VUI_COLOUR_PRIMARIES_BT709,
-    VUI_MATRIX_BT709, VUI_TRANSFER_BT709, VUI_VIDEO_FULL_RANGE_FLAG, VideoCodec, VideoEncoder,
+    EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderError, VideoCodec, VideoEncoder,
+    annex_b_contains_idr,
 };
-use libloading::Library;
-use std::ffi::{CStr, c_int, c_uint, c_void};
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::ffi::{c_int, c_uint, c_void};
+use std::fs::File;
 use std::ptr;
-
-struct VaApiFns {
-    _libva: Library,
-    _libva_drm: Library,
-    get_display_drm: FnVaGetDisplayDrm,
-    initialize: FnVaInitialize,
-    terminate: FnVaTerminate,
-    query_config_entrypoints: FnVaQueryConfigEntrypoints,
-    max_num_entrypoints: FnVaMaxNumEntrypoints,
-    get_config_attributes: FnVaGetConfigAttributes,
-    create_config: FnVaCreateConfig,
-    destroy_config: FnVaDestroyConfig,
-    create_surfaces: FnVaCreateSurfaces,
-    destroy_surfaces: FnVaDestroySurfaces,
-    create_context: FnVaCreateContext,
-    destroy_context: FnVaDestroyContext,
-    create_buffer: FnVaCreateBuffer,
-    destroy_buffer: FnVaDestroyBuffer,
-    map_buffer: FnVaMapBuffer,
-    unmap_buffer: FnVaUnmapBuffer,
-    derive_image: FnVaDeriveImage,
-    create_image: FnVaCreateImage,
-    put_image: FnVaPutImage,
-    destroy_image: FnVaDestroyImage,
-    begin_picture: FnVaBeginPicture,
-    render_picture: FnVaRenderPicture,
-    end_picture: FnVaEndPicture,
-    sync_surface: FnVaSyncSurface,
-    error_str: Option<FnVaErrorStr>,
-}
-
-impl VaApiFns {
-    fn load() -> Result<Self, EncoderError> {
-        let libva = unsafe { Library::new("libva.so.2") }
-            .map_err(|e| EncoderError::LibraryNotFound(format!("libva.so.2: {e}")))?;
-        let libva_drm = unsafe { Library::new("libva-drm.so.2") }
-            .map_err(|e| EncoderError::LibraryNotFound(format!("libva-drm.so.2: {e}")))?;
-        macro_rules! sym {
-            ($lib:expr, $ty:ty, $name:literal) => {
-                *$lib
-                    .get::<$ty>($name)
-                    .map_err(|e| EncoderError::LibraryNotFound(e.to_string()))?
-            };
-        }
-        unsafe {
-            Ok(Self {
-                get_display_drm: sym!(libva_drm, FnVaGetDisplayDrm, b"vaGetDisplayDRM\0"),
-                initialize: sym!(libva, FnVaInitialize, b"vaInitialize\0"),
-                terminate: sym!(libva, FnVaTerminate, b"vaTerminate\0"),
-                query_config_entrypoints: sym!(
-                    libva,
-                    FnVaQueryConfigEntrypoints,
-                    b"vaQueryConfigEntrypoints\0"
-                ),
-                max_num_entrypoints: sym!(libva, FnVaMaxNumEntrypoints, b"vaMaxNumEntrypoints\0"),
-                get_config_attributes: sym!(
-                    libva,
-                    FnVaGetConfigAttributes,
-                    b"vaGetConfigAttributes\0"
-                ),
-                create_config: sym!(libva, FnVaCreateConfig, b"vaCreateConfig\0"),
-                destroy_config: sym!(libva, FnVaDestroyConfig, b"vaDestroyConfig\0"),
-                create_surfaces: sym!(libva, FnVaCreateSurfaces, b"vaCreateSurfaces\0"),
-                destroy_surfaces: sym!(libva, FnVaDestroySurfaces, b"vaDestroySurfaces\0"),
-                create_context: sym!(libva, FnVaCreateContext, b"vaCreateContext\0"),
-                destroy_context: sym!(libva, FnVaDestroyContext, b"vaDestroyContext\0"),
-                create_buffer: sym!(libva, FnVaCreateBuffer, b"vaCreateBuffer\0"),
-                destroy_buffer: sym!(libva, FnVaDestroyBuffer, b"vaDestroyBuffer\0"),
-                map_buffer: sym!(libva, FnVaMapBuffer, b"vaMapBuffer\0"),
-                unmap_buffer: sym!(libva, FnVaUnmapBuffer, b"vaUnmapBuffer\0"),
-                derive_image: sym!(libva, FnVaDeriveImage, b"vaDeriveImage\0"),
-                create_image: sym!(libva, FnVaCreateImage, b"vaCreateImage\0"),
-                put_image: sym!(libva, FnVaPutImage, b"vaPutImage\0"),
-                destroy_image: sym!(libva, FnVaDestroyImage, b"vaDestroyImage\0"),
-                begin_picture: sym!(libva, FnVaBeginPicture, b"vaBeginPicture\0"),
-                render_picture: sym!(libva, FnVaRenderPicture, b"vaRenderPicture\0"),
-                end_picture: sym!(libva, FnVaEndPicture, b"vaEndPicture\0"),
-                sync_surface: sym!(libva, FnVaSyncSurface, b"vaSyncSurface\0"),
-                error_str: libva.get::<FnVaErrorStr>(b"vaErrorStr\0").ok().map(|f| *f),
-                _libva: libva,
-                _libva_drm: libva_drm,
-            })
-        }
-    }
-
-    fn status_string(&self, st: VaStatus) -> String {
-        if let Some(f) = self.error_str {
-            let p = unsafe { f(st) };
-            if !p.is_null()
-                && let Ok(s) = unsafe { CStr::from_ptr(p) }.to_str()
-            {
-                return format!("{s} ({st})");
-            }
-        }
-        format!("VAStatus({st})")
-    }
-}
-
-fn open_va_encode_display(
-    fns: &VaApiFns,
-    codec: VideoCodec,
-) -> Result<(File, VaDisplay, c_int, c_int), EncoderError> {
-    let profiles: &[c_int] = match codec {
-        VideoCodec::H264 => &[VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN],
-        VideoCodec::Hevc => &[VA_PROFILE_HEVC_MAIN],
-        VideoCodec::LosslessZstd => {
-            return Err(EncoderError::InvalidConfig(
-                "VA-API does not encode LosslessZstd".to_string(),
-            ));
-        }
-    };
-
-    for idx in 128..136u32 {
-        let path = format!("/dev/dri/renderD{idx}");
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
-        let dpy = unsafe { (fns.get_display_drm)(file.as_raw_fd()) };
-        if dpy.is_null() {
-            continue;
-        }
-        let (mut major, mut minor) = (0, 0);
-        if unsafe { (fns.initialize)(dpy, &mut major, &mut minor) } != VA_STATUS_SUCCESS {
-            unsafe { (fns.terminate)(dpy) };
-            continue;
-        }
-        let max_ep = unsafe { (fns.max_num_entrypoints)(dpy) }.max(1) as usize;
-        let mut eps = vec![0 as c_int; max_ep];
-        for &profile in profiles {
-            let mut count = 0;
-            let qst = unsafe {
-                (fns.query_config_entrypoints)(dpy, profile, eps.as_mut_ptr(), &mut count)
-            };
-            if qst != VA_STATUS_SUCCESS || count <= 0 {
-                continue;
-            }
-            let slice = &eps[..(count as usize).min(max_ep)];
-            let chosen = if slice.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
-                Some(VA_ENTRYPOINT_ENC_SLICE_LP)
-            } else if slice.contains(&VA_ENTRYPOINT_ENC_SLICE) {
-                Some(VA_ENTRYPOINT_ENC_SLICE)
-            } else {
-                None
-            };
-            if let Some(ep) = chosen {
-                return Ok((file, dpy, profile, ep));
-            }
-        }
-        unsafe { (fns.terminate)(dpy) };
-    }
-
-    Err(EncoderError::UnsupportedDevice(
-        "no DRM render node with VA-API hardware video encode support found".to_string(),
-    ))
-}
 
 pub fn probe_vaapi_available() -> bool {
     let Ok(fns) = VaApiFns::load() else {
@@ -175,134 +19,6 @@ pub fn probe_vaapi_available() -> bool {
         return true;
     }
     false
-}
-
-struct BitWriter {
-    bytes: Vec<u8>,
-    cur: u8,
-    bits: u8,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::with_capacity(64),
-            cur: 0,
-            bits: 0,
-        }
-    }
-
-    fn put_bits(&mut self, val: u32, count: u8) {
-        for i in (0..count).rev() {
-            self.cur = (self.cur << 1) | (((val >> i) & 1) as u8);
-            self.bits += 1;
-            if self.bits == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.bits = 0;
-            }
-        }
-    }
-
-    fn put_ue(&mut self, val: u32) {
-        let code = val + 1;
-        let leading = 31 - code.leading_zeros();
-        self.put_bits(0, leading as u8);
-        self.put_bits(code, (leading + 1) as u8);
-    }
-
-    fn put_se(&mut self, val: i32) {
-        let mapped = if val <= 0 {
-            (-2 * val) as u32
-        } else {
-            (2 * val - 1) as u32
-        };
-        self.put_ue(mapped);
-    }
-
-    fn finish_annex_b(mut self, nal_header: u8) -> Vec<u8> {
-        self.put_bits(1, 1);
-        if self.bits > 0 {
-            self.put_bits(0, 8 - self.bits);
-        }
-        let mut out = Vec::with_capacity(self.bytes.len() + 8);
-        out.extend_from_slice(&[0, 0, 0, 1, nal_header]);
-        let mut zeros = 0u8;
-        for b in self.bytes {
-            if zeros == 2 && b <= 3 {
-                out.push(3);
-                zeros = 0;
-            }
-            out.push(b);
-            zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
-        }
-        out
-    }
-}
-
-fn build_h264_sps_nal(profile_idc: u8, width: u32, height: u32, fps: u32) -> Vec<u8> {
-    let mut bw = BitWriter::new();
-    bw.put_bits(u32::from(profile_idc), 8);
-    bw.put_bits(0, 8);
-    bw.put_bits(52, 8);
-    bw.put_ue(0);
-    if profile_idc == 100 {
-        bw.put_ue(1);
-        bw.put_ue(0);
-        bw.put_ue(0);
-        bw.put_bits(0, 1);
-        bw.put_bits(0, 1);
-    }
-    bw.put_ue(0);
-    bw.put_ue(0);
-    bw.put_ue(0);
-    bw.put_ue(1);
-    bw.put_bits(0, 1);
-    bw.put_ue((width / 16).saturating_sub(1));
-    bw.put_ue((height / 16).saturating_sub(1));
-    bw.put_bits(1, 1);
-    bw.put_bits(1, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(1, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(1, 1);
-    bw.put_bits(5, 3);
-    bw.put_bits(u32::from(VUI_VIDEO_FULL_RANGE_FLAG), 1);
-    bw.put_bits(1, 1);
-    bw.put_bits(u32::from(VUI_COLOUR_PRIMARIES_BT709), 8);
-    bw.put_bits(u32::from(VUI_TRANSFER_BT709), 8);
-    bw.put_bits(u32::from(VUI_MATRIX_BT709), 8);
-    bw.put_bits(0, 1);
-    bw.put_bits(1, 1);
-    bw.put_bits(1, 32);
-    bw.put_bits(fps.saturating_mul(2), 32);
-    bw.put_bits(1, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 1);
-    bw.finish_annex_b(0x67)
-}
-
-fn build_h264_pps_nal() -> Vec<u8> {
-    let mut bw = BitWriter::new();
-    bw.put_ue(0);
-    bw.put_ue(0);
-    bw.put_bits(1, 1);
-    bw.put_bits(0, 1);
-    bw.put_ue(0);
-    bw.put_ue(0);
-    bw.put_ue(0);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 2);
-    bw.put_se(-2);
-    bw.put_se(-2);
-    bw.put_se(0);
-    bw.put_bits(1, 1);
-    bw.put_bits(0, 1);
-    bw.put_bits(0, 1);
-    bw.finish_annex_b(0x68)
 }
 
 pub struct VaApiEncoder {
@@ -316,11 +32,7 @@ pub struct VaApiEncoder {
     profile_idc: u8,
     packed_headers: c_uint,
     config: EncoderConfig,
-    gop_frame_num: u16,
-    prev_frame_num: u16,
-    prev_poc: c_int,
-    idr_pic_id: u16,
-    pending_idr: bool,
+    gop: H264GopState,
     ref_slot: usize,
 }
 
@@ -502,11 +214,7 @@ impl VaApiEncoder {
             profile_idc,
             packed_headers,
             config,
-            gop_frame_num: 0,
-            prev_frame_num: 0,
-            prev_poc: 0,
-            idr_pic_id: 0,
-            pending_idr: true,
+            gop: H264GopState::new(),
             ref_slot: 0,
         })
     }
@@ -554,9 +262,20 @@ impl VaApiEncoder {
             )));
         }
 
+        let (y_pitch, y_off) = (img.pitches[0] as usize, img.offsets[0] as usize);
+        let (uv_pitch, uv_off) = (img.pitches[1] as usize, img.offsets[1] as usize);
+        if raw_ptr.is_null() || y_pitch < w || uv_pitch < w {
+            unsafe {
+                (self.fns.unmap_buffer)(self.display, img.buf);
+                (self.fns.destroy_image)(self.display, img.image_id);
+            }
+            return Err(EncoderError::EncodeFailed(
+                "VA image buffer returned null pointer or invalid plane pitch".to_string(),
+            ));
+        }
+
         unsafe {
             let dst_base = raw_ptr as *mut u8;
-            let (y_pitch, y_off) = (img.pitches[0] as usize, img.offsets[0] as usize);
             for row in 0..h {
                 ptr::copy_nonoverlapping(
                     nv12.as_ptr().add(row * w),
@@ -564,7 +283,6 @@ impl VaApiEncoder {
                     w,
                 );
             }
-            let (uv_pitch, uv_off) = (img.pitches[1] as usize, img.offsets[1] as usize);
             let uv_src = nv12.as_ptr().add(w * h);
             for row in 0..(h / 2) {
                 ptr::copy_nonoverlapping(
@@ -615,7 +333,7 @@ impl VaApiEncoder {
                 &mut id,
             )
         };
-        if st != VA_STATUS_SUCCESS {
+        if st != VA_STATUS_SUCCESS || id == VA_INVALID_ID {
             return Err(EncoderError::EncodeFailed(format!(
                 "vaCreateBuffer({buf_type}) failed: {}",
                 self.fns.status_string(st)
@@ -626,7 +344,7 @@ impl VaApiEncoder {
 
     fn push_packed_header(
         &self,
-        bufs: &mut Vec<VaBufferId>,
+        bufs: &mut VaBufferList<'_>,
         header_type: c_uint,
         bytes: &[u8],
     ) -> Result<(), EncoderError> {
@@ -649,7 +367,7 @@ impl VaApiEncoder {
                 &mut data_id,
             )
         };
-        if st != VA_STATUS_SUCCESS {
+        if st != VA_STATUS_SUCCESS || data_id == VA_INVALID_ID {
             return Err(EncoderError::EncodeFailed(format!(
                 "vaCreateBuffer(packed-data) failed: {}",
                 self.fns.status_string(st)
@@ -694,7 +412,11 @@ impl VideoEncoder for VaApiEncoder {
     }
 
     fn encode_nv12(&mut self, nv12: &[u8], force_idr: bool) -> Result<EncodedPacket, EncoderError> {
-        let is_idr = force_idr || self.pending_idr;
+        if force_idr {
+            self.gop.force_idr();
+        }
+        let pic_state = self.gop.prepare_picture(force_idr);
+        let is_idr = pic_state.is_idr;
         let input_surface = self.surfaces[0];
         let curr_recon = self.surfaces[1 + self.ref_slot];
         let prev_recon = self.surfaces[1 + (1 - self.ref_slot)];
@@ -703,10 +425,8 @@ impl VideoEncoder for VaApiEncoder {
 
         let mb_w = (self.config.width / 16) as u16;
         let mb_h = (self.config.height / 16) as u16;
-        let frame_num = if is_idr { 0 } else { self.gop_frame_num % 16 };
-        let poc = (c_int::from(frame_num % 8)) * 2;
 
-        let mut bufs: Vec<VaBufferId> = Vec::with_capacity(9);
+        let mut bufs = VaBufferList::new(&self.fns, self.display, 9);
         if is_idr {
             let intra = self.config.fps.saturating_mul(10).max(60);
             let seq = VaEncSeqParamH264 {
@@ -761,14 +481,14 @@ impl VideoEncoder for VaApiEncoder {
         let mut pic = VaEncPicParamH264 {
             curr_pic: VaPictureH264 {
                 picture_id: curr_recon,
-                frame_idx: c_uint::from(frame_num),
+                frame_idx: c_uint::from(pic_state.frame_num),
                 flags: 0,
-                top_field_order_cnt: poc,
-                bottom_field_order_cnt: poc,
+                top_field_order_cnt: pic_state.poc,
+                bottom_field_order_cnt: pic_state.poc,
                 va_reserved: [0; 4],
             },
             coded_buf: self.coded_buf,
-            frame_num,
+            frame_num: pic_state.frame_num,
             pic_init_qp: 24,
             pic_fields: u32::from(is_idr) | (1 << 1) | (1 << 2) | (1 << 4),
             ..Default::default()
@@ -776,10 +496,10 @@ impl VideoEncoder for VaApiEncoder {
         if !is_idr {
             pic.reference_frames[0] = VaPictureH264 {
                 picture_id: prev_recon,
-                frame_idx: c_uint::from(self.prev_frame_num),
+                frame_idx: c_uint::from(pic_state.prev_frame_num),
                 flags: 0x0000_0008,
-                top_field_order_cnt: self.prev_poc,
-                bottom_field_order_cnt: self.prev_poc,
+                top_field_order_cnt: pic_state.prev_poc,
+                bottom_field_order_cnt: pic_state.prev_poc,
                 va_reserved: [0; 4],
             };
         }
@@ -789,8 +509,8 @@ impl VideoEncoder for VaApiEncoder {
             macroblock_address: 0,
             num_macroblocks: c_uint::from(mb_w) * c_uint::from(mb_h),
             slice_type: if is_idr { 2 } else { 0 },
-            idr_pic_id: self.idr_pic_id,
-            pic_order_cnt_lsb: (poc as u16) & 0x000F,
+            idr_pic_id: pic_state.idr_pic_id,
+            pic_order_cnt_lsb: pic_state.pic_order_cnt_lsb,
             ..Default::default()
         };
         if !is_idr {
@@ -798,87 +518,78 @@ impl VideoEncoder for VaApiEncoder {
         }
         bufs.push(self.create_param_buffer(VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &slice)?);
 
-        let exec_res = (|| -> Result<Vec<u8>, EncoderError> {
-            let st =
-                unsafe { (self.fns.begin_picture)(self.display, self.context_id, input_surface) };
-            if st != VA_STATUS_SUCCESS {
-                return Err(EncoderError::EncodeFailed(format!(
-                    "vaBeginPicture failed: {}",
-                    self.fns.status_string(st)
-                )));
-            }
-            let st = unsafe {
-                (self.fns.render_picture)(
-                    self.display,
-                    self.context_id,
-                    bufs.as_mut_ptr(),
-                    bufs.len() as c_int,
-                )
-            };
-            if st != VA_STATUS_SUCCESS {
-                return Err(EncoderError::EncodeFailed(format!(
-                    "vaRenderPicture failed: {}",
-                    self.fns.status_string(st)
-                )));
-            }
-            let st = unsafe { (self.fns.end_picture)(self.display, self.context_id) };
-            if st != VA_STATUS_SUCCESS {
-                return Err(EncoderError::EncodeFailed(format!(
-                    "vaEndPicture failed: {}",
-                    self.fns.status_string(st)
-                )));
-            }
-            let st = unsafe { (self.fns.sync_surface)(self.display, input_surface) };
-            if st != VA_STATUS_SUCCESS {
-                return Err(EncoderError::EncodeFailed(format!(
-                    "vaSyncSurface failed: {}",
-                    self.fns.status_string(st)
-                )));
-            }
-            let mut seg_ptr: *mut c_void = ptr::null_mut();
-            let st = unsafe { (self.fns.map_buffer)(self.display, self.coded_buf, &mut seg_ptr) };
-            if st != VA_STATUS_SUCCESS {
-                return Err(EncoderError::EncodeFailed(format!(
-                    "vaMapBuffer(coded) failed: {}",
-                    self.fns.status_string(st)
-                )));
-            }
-            let mut out = Vec::new();
-            let mut cur = seg_ptr as *const VaCodedBufferSegment;
-            while !cur.is_null() {
-                unsafe {
-                    let seg = &*cur;
-                    if !seg.buf.is_null() && seg.size > 0 {
-                        out.extend_from_slice(std::slice::from_raw_parts(
-                            seg.buf as *const u8,
-                            seg.size as usize,
-                        ));
-                    }
-                    cur = seg.next;
+        let pic_guard =
+            VaPictureGuard::begin(&self.fns, self.display, self.context_id, input_surface)?;
+        let render_st = unsafe {
+            (self.fns.render_picture)(
+                self.display,
+                self.context_id,
+                bufs.as_mut_ptr(),
+                bufs.len() as c_int,
+            )
+        };
+        if render_st != VA_STATUS_SUCCESS {
+            drop(pic_guard);
+            self.gop.force_idr();
+            return Err(EncoderError::EncodeFailed(format!(
+                "vaRenderPicture failed: {}",
+                self.fns.status_string(render_st)
+            )));
+        }
+        if let Err(err) = pic_guard.end() {
+            self.gop.force_idr();
+            return Err(err);
+        }
+
+        let sync_st = unsafe { (self.fns.sync_surface)(self.display, input_surface) };
+        if sync_st != VA_STATUS_SUCCESS {
+            self.gop.force_idr();
+            return Err(EncoderError::EncodeFailed(format!(
+                "vaSyncSurface failed: {}",
+                self.fns.status_string(sync_st)
+            )));
+        }
+
+        let mut seg_ptr: *mut c_void = ptr::null_mut();
+        let map_st = unsafe { (self.fns.map_buffer)(self.display, self.coded_buf, &mut seg_ptr) };
+        if map_st != VA_STATUS_SUCCESS {
+            self.gop.force_idr();
+            return Err(EncoderError::EncodeFailed(format!(
+                "vaMapBuffer(coded) failed: {}",
+                self.fns.status_string(map_st)
+            )));
+        }
+
+        let mut data = Vec::new();
+        let mut cur = seg_ptr as *const VaCodedBufferSegment;
+        while !cur.is_null() {
+            unsafe {
+                let seg = &*cur;
+                if !seg.buf.is_null() && seg.size > 0 {
+                    data.extend_from_slice(std::slice::from_raw_parts(
+                        seg.buf as *const u8,
+                        seg.size as usize,
+                    ));
                 }
+                cur = seg.next;
             }
-            unsafe { (self.fns.unmap_buffer)(self.display, self.coded_buf) };
-            Ok(out)
-        })();
+        }
+        unsafe { (self.fns.unmap_buffer)(self.display, self.coded_buf) };
+        drop(bufs);
 
-        for id in bufs {
-            unsafe { (self.fns.destroy_buffer)(self.display, id) };
+        if data.is_empty() {
+            self.gop.force_idr();
+            return Err(EncoderError::EncodeFailed(
+                "VA-API returned empty bitstream".to_string(),
+            ));
         }
 
-        let data = exec_res?;
-        if is_idr {
-            self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
-            self.pending_idr = false;
-            self.gop_frame_num = 1;
-        } else {
-            self.gop_frame_num = (frame_num + 1) % 16;
-        }
-        self.prev_frame_num = frame_num;
-        self.prev_poc = poc;
+        let keyframe = is_idr || annex_b_contains_idr(&data, self.config.codec);
+        self.gop.commit_picture(&pic_state);
         self.ref_slot = 1 - self.ref_slot;
         Ok(EncodedPacket {
             data,
-            is_keyframe: is_idr,
+            is_keyframe: keyframe,
             codec: self.config.codec,
             backend: EncoderBackendKind::VaApi,
         })
@@ -891,6 +602,6 @@ impl VideoEncoder for VaApiEncoder {
     }
 
     fn force_idr(&mut self) {
-        self.pending_idr = true;
+        self.gop.force_idr();
     }
 }

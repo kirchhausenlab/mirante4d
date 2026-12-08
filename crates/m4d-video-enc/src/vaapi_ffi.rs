@@ -1,6 +1,10 @@
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use crate::{EncoderError, VideoCodec};
+use libloading::Library;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
 
 pub type VaDisplay = *mut c_void;
 pub type VaStatus = c_int;
@@ -374,3 +378,249 @@ pub type FnVaEndPicture = unsafe extern "C" fn(dpy: VaDisplay, context: VaContex
 pub type FnVaSyncSurface =
     unsafe extern "C" fn(dpy: VaDisplay, render_target: VaSurfaceId) -> VaStatus;
 pub type FnVaErrorStr = unsafe extern "C" fn(error_status: VaStatus) -> *const c_char;
+
+pub(crate) struct VaApiFns {
+    _libva: Library,
+    _libva_drm: Library,
+    pub get_display_drm: FnVaGetDisplayDrm,
+    pub initialize: FnVaInitialize,
+    pub terminate: FnVaTerminate,
+    pub query_config_entrypoints: FnVaQueryConfigEntrypoints,
+    pub max_num_entrypoints: FnVaMaxNumEntrypoints,
+    pub get_config_attributes: FnVaGetConfigAttributes,
+    pub create_config: FnVaCreateConfig,
+    pub destroy_config: FnVaDestroyConfig,
+    pub create_surfaces: FnVaCreateSurfaces,
+    pub destroy_surfaces: FnVaDestroySurfaces,
+    pub create_context: FnVaCreateContext,
+    pub destroy_context: FnVaDestroyContext,
+    pub create_buffer: FnVaCreateBuffer,
+    pub destroy_buffer: FnVaDestroyBuffer,
+    pub map_buffer: FnVaMapBuffer,
+    pub unmap_buffer: FnVaUnmapBuffer,
+    pub derive_image: FnVaDeriveImage,
+    pub create_image: FnVaCreateImage,
+    pub put_image: FnVaPutImage,
+    pub destroy_image: FnVaDestroyImage,
+    pub begin_picture: FnVaBeginPicture,
+    pub render_picture: FnVaRenderPicture,
+    pub end_picture: FnVaEndPicture,
+    pub sync_surface: FnVaSyncSurface,
+    pub error_str: Option<FnVaErrorStr>,
+}
+
+impl VaApiFns {
+    pub(crate) fn load() -> Result<Self, EncoderError> {
+        let libva = unsafe { Library::new("libva.so.2") }
+            .map_err(|e| EncoderError::LibraryNotFound(format!("libva.so.2: {e}")))?;
+        let libva_drm = unsafe { Library::new("libva-drm.so.2") }
+            .map_err(|e| EncoderError::LibraryNotFound(format!("libva-drm.so.2: {e}")))?;
+        macro_rules! sym {
+            ($lib:expr, $ty:ty, $name:literal) => {
+                *$lib
+                    .get::<$ty>($name)
+                    .map_err(|e| EncoderError::LibraryNotFound(e.to_string()))?
+            };
+        }
+        unsafe {
+            Ok(Self {
+                get_display_drm: sym!(libva_drm, FnVaGetDisplayDrm, b"vaGetDisplayDRM\0"),
+                initialize: sym!(libva, FnVaInitialize, b"vaInitialize\0"),
+                terminate: sym!(libva, FnVaTerminate, b"vaTerminate\0"),
+                query_config_entrypoints: sym!(
+                    libva,
+                    FnVaQueryConfigEntrypoints,
+                    b"vaQueryConfigEntrypoints\0"
+                ),
+                max_num_entrypoints: sym!(libva, FnVaMaxNumEntrypoints, b"vaMaxNumEntrypoints\0"),
+                get_config_attributes: sym!(
+                    libva,
+                    FnVaGetConfigAttributes,
+                    b"vaGetConfigAttributes\0"
+                ),
+                create_config: sym!(libva, FnVaCreateConfig, b"vaCreateConfig\0"),
+                destroy_config: sym!(libva, FnVaDestroyConfig, b"vaDestroyConfig\0"),
+                create_surfaces: sym!(libva, FnVaCreateSurfaces, b"vaCreateSurfaces\0"),
+                destroy_surfaces: sym!(libva, FnVaDestroySurfaces, b"vaDestroySurfaces\0"),
+                create_context: sym!(libva, FnVaCreateContext, b"vaCreateContext\0"),
+                destroy_context: sym!(libva, FnVaDestroyContext, b"vaDestroyContext\0"),
+                create_buffer: sym!(libva, FnVaCreateBuffer, b"vaCreateBuffer\0"),
+                destroy_buffer: sym!(libva, FnVaDestroyBuffer, b"vaDestroyBuffer\0"),
+                map_buffer: sym!(libva, FnVaMapBuffer, b"vaMapBuffer\0"),
+                unmap_buffer: sym!(libva, FnVaUnmapBuffer, b"vaUnmapBuffer\0"),
+                derive_image: sym!(libva, FnVaDeriveImage, b"vaDeriveImage\0"),
+                create_image: sym!(libva, FnVaCreateImage, b"vaCreateImage\0"),
+                put_image: sym!(libva, FnVaPutImage, b"vaPutImage\0"),
+                destroy_image: sym!(libva, FnVaDestroyImage, b"vaDestroyImage\0"),
+                begin_picture: sym!(libva, FnVaBeginPicture, b"vaBeginPicture\0"),
+                render_picture: sym!(libva, FnVaRenderPicture, b"vaRenderPicture\0"),
+                end_picture: sym!(libva, FnVaEndPicture, b"vaEndPicture\0"),
+                sync_surface: sym!(libva, FnVaSyncSurface, b"vaSyncSurface\0"),
+                error_str: libva.get::<FnVaErrorStr>(b"vaErrorStr\0").ok().map(|f| *f),
+                _libva: libva,
+                _libva_drm: libva_drm,
+            })
+        }
+    }
+
+    pub(crate) fn status_string(&self, st: VaStatus) -> String {
+        if let Some(f) = self.error_str {
+            let p = unsafe { f(st) };
+            if !p.is_null()
+                && let Ok(s) = unsafe { CStr::from_ptr(p) }.to_str()
+            {
+                return format!("{s} ({st})");
+            }
+        }
+        format!("VAStatus({st})")
+    }
+}
+
+pub(crate) struct VaBufferList<'a> {
+    fns: &'a VaApiFns,
+    display: VaDisplay,
+    ids: Vec<VaBufferId>,
+}
+
+impl<'a> VaBufferList<'a> {
+    pub(crate) fn new(fns: &'a VaApiFns, display: VaDisplay, cap: usize) -> Self {
+        Self {
+            fns,
+            display,
+            ids: Vec::with_capacity(cap),
+        }
+    }
+
+    pub(crate) fn push(&mut self, id: VaBufferId) {
+        self.ids.push(id);
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut VaBufferId {
+        self.ids.as_mut_ptr()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+impl Drop for VaBufferList<'_> {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            if id != VA_INVALID_ID {
+                unsafe { (self.fns.destroy_buffer)(self.display, id) };
+            }
+        }
+    }
+}
+
+pub(crate) struct VaPictureGuard<'a> {
+    fns: &'a VaApiFns,
+    display: VaDisplay,
+    context_id: VaContextId,
+    active: bool,
+}
+
+impl<'a> VaPictureGuard<'a> {
+    pub(crate) fn begin(
+        fns: &'a VaApiFns,
+        display: VaDisplay,
+        context_id: VaContextId,
+        surface: VaSurfaceId,
+    ) -> Result<Self, EncoderError> {
+        let st = unsafe { (fns.begin_picture)(display, context_id, surface) };
+        if st != VA_STATUS_SUCCESS {
+            return Err(EncoderError::EncodeFailed(format!(
+                "vaBeginPicture failed: {}",
+                fns.status_string(st)
+            )));
+        }
+        Ok(Self {
+            fns,
+            display,
+            context_id,
+            active: true,
+        })
+    }
+
+    pub(crate) fn end(mut self) -> Result<(), EncoderError> {
+        self.active = false;
+        let st = unsafe { (self.fns.end_picture)(self.display, self.context_id) };
+        if st != VA_STATUS_SUCCESS {
+            return Err(EncoderError::EncodeFailed(format!(
+                "vaEndPicture failed: {}",
+                self.fns.status_string(st)
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VaPictureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = (self.fns.end_picture)(self.display, self.context_id);
+            }
+            self.active = false;
+        }
+    }
+}
+
+pub(crate) fn open_va_encode_display(
+    fns: &VaApiFns,
+    codec: VideoCodec,
+) -> Result<(File, VaDisplay, c_int, c_int), EncoderError> {
+    let profiles: &[c_int] = match codec {
+        VideoCodec::H264 => &[VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN],
+        VideoCodec::Hevc => &[VA_PROFILE_HEVC_MAIN],
+        VideoCodec::LosslessZstd => {
+            return Err(EncoderError::InvalidConfig(
+                "VA-API does not encode LosslessZstd".to_string(),
+            ));
+        }
+    };
+
+    for idx in 128..136u32 {
+        let path = format!("/dev/dri/renderD{idx}");
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        let dpy = unsafe { (fns.get_display_drm)(file.as_raw_fd()) };
+        if dpy.is_null() {
+            continue;
+        }
+        let (mut major, mut minor) = (0, 0);
+        if unsafe { (fns.initialize)(dpy, &mut major, &mut minor) } != VA_STATUS_SUCCESS {
+            unsafe { (fns.terminate)(dpy) };
+            continue;
+        }
+        let max_ep = unsafe { (fns.max_num_entrypoints)(dpy) }.max(1) as usize;
+        let mut eps = vec![0 as c_int; max_ep];
+        for &profile in profiles {
+            let mut count = 0;
+            let qst = unsafe {
+                (fns.query_config_entrypoints)(dpy, profile, eps.as_mut_ptr(), &mut count)
+            };
+            if qst != VA_STATUS_SUCCESS || count <= 0 {
+                continue;
+            }
+            let slice = &eps[..(count as usize).min(max_ep)];
+            let chosen = if slice.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
+                Some(VA_ENTRYPOINT_ENC_SLICE_LP)
+            } else if slice.contains(&VA_ENTRYPOINT_ENC_SLICE) {
+                Some(VA_ENTRYPOINT_ENC_SLICE)
+            } else {
+                None
+            };
+            if let Some(ep) = chosen {
+                return Ok((file, dpy, profile, ep));
+            }
+        }
+        unsafe { (fns.terminate)(dpy) };
+    }
+
+    Err(EncoderError::UnsupportedDevice(
+        "no DRM render node with VA-API hardware video encode support found".to_string(),
+    ))
+}
