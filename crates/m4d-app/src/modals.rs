@@ -1,6 +1,6 @@
-use crate::theme::{UiPalette, semibold_text};
+use crate::theme::{UiPalette, section_heading, semibold_text};
 use crate::widgets::segmented_button;
-use egui::RichText;
+use egui::{CornerRadius, RichText, Stroke};
 use m4d_annotations::TiffExportLayout;
 use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
 use std::collections::HashSet;
@@ -38,9 +38,17 @@ pub enum ConfirmAction {
     ClearAllTracks(u32),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ControlsTab {
+    #[default]
+    Desktop,
+    VirtualReality,
+}
+
 #[derive(Default)]
 pub struct ModalState {
     pub show_controls: bool,
+    pub controls_tab: ControlsTab,
     pub show_about: bool,
     pub copy_seg: Option<CopySegModal>,
     pub export_tiff: Option<ExportTiffModal>,
@@ -100,37 +108,113 @@ pub fn show_modals(
         let mut open = modals.show_controls;
         egui::Window::new("Controls")
             .open(&mut open)
+            .collapsible(false)
             .resizable(true)
-            .default_width(400.0)
+            .default_width(440.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 let pal = UiPalette::from_visuals(ui.visuals());
-                egui::Grid::new("controls-cheat")
-                    .num_columns(2)
-                    .spacing([16.0, 5.0])
-                    .show(ui, |ui| {
-                        let rows = [
-                            ("3D Left-drag", "Orbit"),
-                            ("3D Shift+Left-drag", "Pan"),
-                            ("3D Wheel", "Zoom"),
-                            ("2D Left-drag", "Pan"),
-                            ("2D Shift+Left-drag", "Oblique rotate slices"),
-                            ("2D Wheel / Shift+Wheel", "Step slice ±1 / ±10"),
-                            ("2D Ctrl+Wheel", "Zoom around pointer"),
-                            ("Right-click", "Center view on point"),
-                            ("Left-click", "Pick track"),
-                            ("Ctrl+Left click/drag", "Execute active tool"),
-                            ("W/S, A/D, Q/E", "Forward/back, left/right, up/down"),
-                            ("Z / C", "Roll 3D camera"),
-                            ("Space / Left-Right", "Play-pause / step timepoint"),
-                            ("PageUp / PageDown", "Step label or object"),
-                            ("1 – 8", "Select channel"),
-                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
-                            ("Esc", "Switch to Hand tool"),
-                        ];
-                        for (k, v) in rows {
-                            ui.label(semibold_text(k, 12.5).color(pal.text_primary));
-                            ui.label(RichText::new(v).color(pal.text_secondary));
-                            ui.end_row();
+                let half_w = ((ui.available_width() - 4.0) * 0.5).max(100.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if segmented_button(
+                        ui,
+                        "Desktop",
+                        modals.controls_tab == ControlsTab::Desktop,
+                        half_w,
+                    )
+                    .clicked()
+                    {
+                        modals.controls_tab = ControlsTab::Desktop;
+                    }
+                    if segmented_button(
+                        ui,
+                        "Virtual Reality",
+                        modals.controls_tab == ControlsTab::VirtualReality,
+                        half_w,
+                    )
+                    .clicked()
+                    {
+                        modals.controls_tab = ControlsTab::VirtualReality;
+                    }
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(440.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match modals.controls_tab {
+                        ControlsTab::Desktop => {
+                            let sections: [(&str, &[(&str, &str)]); 4] = [
+                                (
+                                    "3D Panel",
+                                    &[
+                                        ("Left-drag", "Rotate volume"),
+                                        ("Shift + Left-drag", "Pan volume"),
+                                        ("Wheel", "Zoom in / out"),
+                                        ("Right-click", "Center on point"),
+                                        ("W / S, A / D, Q / E", "Move camera"),
+                                        ("Z / C", "Roll camera"),
+                                    ],
+                                ),
+                                (
+                                    "Slice Panels",
+                                    &[
+                                        ("Left-drag", "Pan slices"),
+                                        ("Shift + Left-drag", "Oblique rotate slices"),
+                                        ("Wheel / Shift + Wheel", "Step slice ±1 / ±10"),
+                                        ("Ctrl + Wheel", "Zoom around pointer"),
+                                        ("Right-click", "Center slices on point"),
+                                    ],
+                                ),
+                                (
+                                    "Annotations",
+                                    &[
+                                        ("Left-click", "Pick track"),
+                                        ("Ctrl + Left-click / drag", "Apply active tool"),
+                                        ("PageUp / PageDown", "Previous / next label or object"),
+                                        ("Ctrl + Z / Ctrl + Shift + Z", "Undo / Redo"),
+                                        ("Esc", "Cancel edit / switch to Hand tool"),
+                                    ],
+                                ),
+                                (
+                                    "General",
+                                    &[
+                                        ("Space", "Play / Stop"),
+                                        ("← / →", "Previous / next timepoint"),
+                                        ("1 – 8", "Select channel"),
+                                        ("Ctrl + T / Ctrl + W", "New / close tab"),
+                                    ],
+                                ),
+                            ];
+                            draw_controls_sections(ui, &pal, "desktop-controls", &sections);
+                        }
+                        ControlsTab::VirtualReality => {
+                            let sections: [(&str, &[(&str, &str)]); 3] = [
+                                (
+                                    "Volume & Slice",
+                                    &[
+                                        ("Hold Trigger", "Grab and rotate dataset"),
+                                        ("Both Triggers", "Scale dataset"),
+                                        ("Right Stick", "Move and turn"),
+                                    ],
+                                ),
+                                (
+                                    "Annotations",
+                                    &[(
+                                        "Trigger (tool active)",
+                                        "Paint, erase, fill, pick, or place",
+                                    )],
+                                ),
+                                (
+                                    "Menu",
+                                    &[
+                                        ("Menu / Left Wrist", "Toggle in-headset menu"),
+                                        ("Point + Trigger", "Interact with controls"),
+                                    ],
+                                ),
+                            ];
+                            draw_controls_sections(ui, &pal, "vr-controls", &sections);
                         }
                     });
             });
@@ -143,6 +227,8 @@ pub fn show_modals(
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 let pal = UiPalette::from_visuals(ui.visuals());
                 ui.label(semibold_text("Mirante4D", 18.0).color(pal.text_primary));
@@ -150,13 +236,35 @@ pub fn show_modals(
                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                         .color(pal.text_secondary),
                 );
-                ui.add_space(6.0);
-                ui.label("4D Microscopy Volume & Slice Viewer");
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("Developed by ");
+                    ui.hyperlink_to(
+                        "Jose Inacio Costa-Filho",
+                        "https://github.com/josedacostafilho",
+                    );
+                    ui.label(" in the ");
+                    ui.hyperlink_to("Kirchhausen Lab", "https://kirchhausen.hms.harvard.edu/");
+                    ui.label(".");
+                });
                 ui.add_space(4.0);
-                ui.hyperlink_to(
-                    "github.com/mirante4d/mirante4d",
-                    "https://github.com/mirante4d/mirante4d",
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("Source code on ");
+                    ui.hyperlink_to("GitHub", "https://github.com/kirchhausenlab/mirante4d");
+                    ui.label(".");
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("If you use Mirante4D in academic work, please cite ");
+                    ui.hyperlink_to(
+                        "SpatialDINO",
+                        "https://www.biorxiv.org/content/10.64898/2025.12.31.697247v2",
+                    );
+                    ui.label(".");
+                });
             });
         modals.show_about = open;
     }
@@ -505,4 +613,38 @@ pub fn show_modals(
     }
 
     output
+}
+
+fn draw_controls_sections(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    id_prefix: &str,
+    sections: &[(&str, &[(&str, &str)])],
+) {
+    for (idx, (heading, rows)) in sections.iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
+        section_heading(ui, heading);
+        ui.add_space(4.0);
+        egui::Grid::new((id_prefix, idx))
+            .num_columns(2)
+            .spacing([16.0, 5.0])
+            .show(ui, |ui| {
+                for (k, v) in *rows {
+                    egui::Frame::new()
+                        .fill(pal.control)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(semibold_text(*k, 11.5).color(pal.text_primary));
+                        });
+                    ui.label(RichText::new(*v).size(12.5).color(pal.text_secondary));
+                    ui.end_row();
+                }
+            });
+    }
 }

@@ -266,7 +266,8 @@ fn playback_forward_reverse_wrap_layout_switch_hidden_stop_keyboard_and_lod_refi
         app.wheel(xy_c, 6.0, ctrl);
     }
     app.settle(15);
-    assert!(app.find_text_containing("2D:L0/").is_some());
+    assert!(app.find_exact_text("Slices").is_some());
+    assert!(app.find_exact_text("L0").is_some());
     let (_, _, xy_zoomed) = app.read_panel_rgba8(PanelKind::Xy);
     let lit = xy_zoomed
         .as_chunks::<4>()

@@ -25,7 +25,7 @@ fn hover_2d_3d_readouts_visual_aids_pointer_leave_and_hidden_channels() {
     app.move_pointer(q0);
     app.step();
     let txt_q0 = app.all_text_joined();
-    assert!(!txt_q0.contains("NaN") && txt_q0.contains("XYZ ("));
+    assert!(!txt_q0.contains("NaN") && txt_q0.contains("Mouse"));
     let hover0 = app.app.session().unwrap().state().hover.clone().unwrap();
     assert!(hover0.hit);
     assert_eq!(
@@ -74,7 +74,9 @@ fn hover_2d_3d_readouts_visual_aids_pointer_leave_and_hidden_channels() {
 
     app.leave_pointer();
     assert!(app.app.session().unwrap().state().hover.is_none());
-    assert!(app.find_text_containing("XYZ (   -").is_some());
+    assert!(app.find_exact_text("Mouse").is_some());
+    assert!(app.find_exact_text("—").is_some());
+    assert!(app.find_exact_text("(—)").is_some());
 
     {
         let s = app.app.session_mut().unwrap();
@@ -341,6 +343,250 @@ fn float_range_domains_background_presets_theme_and_overlays() {
             && px[2] < 80),
         0
     );
+}
+
+#[test]
+fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
+    let fx = shared_fixtures();
+    let dir = tempdir().unwrap();
+    let mut app = E2eApp::new(1280, 800);
+    app.open_package(&fx.multi_2lod);
+
+    let r488_idle = app.find_accessible("488").expect("488 channel tab");
+    let r560_idle = app.find_accessible("560").expect("560 channel tab");
+    let e488_idle = app.find_accessible("Hide 488").expect("Hide 488 eye");
+    let e560_idle = app.find_accessible("Hide 560").expect("Hide 560 eye");
+    let slices_idle = app.find_exact_text("Slices").expect("Slices LOD heading");
+    let vol3d_idle = app.find_exact_text("3D").expect("3D LOD heading");
+
+    let help_rect = app.find_exact_text("Help").expect("Help menu");
+    let enter_vr_rect = app.find_exact_text("Enter VR").expect("Enter VR button");
+    let summary_rect = app
+        .last_texts
+        .iter()
+        .filter(|(t, _)| t == "Multi2Lod")
+        .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+        .expect("Dataset summary button")
+        .1;
+    assert!(
+        summary_rect.left() > help_rect.right() + 40.0
+            && summary_rect.right() < enter_vr_rect.left() - 40.0,
+        "dataset summary must be centered between Help and Enter VR: help={help_rect:?} summary={summary_rect:?} vr={enter_vr_rect:?}"
+    );
+
+    let xy_rect = app.panel_rect(PanelKind::Xy);
+    let q0 = Pos2::new(
+        xy_rect.left() + xy_rect.width() * 0.42,
+        xy_rect.top() + xy_rect.height() * 0.42,
+    );
+    let q1 = Pos2::new(
+        xy_rect.left() + xy_rect.width() * 0.58,
+        xy_rect.top() + xy_rect.height() * 0.58,
+    );
+    for pt in [
+        q0,
+        q1,
+        app.panel_center(PanelKind::Volume3D),
+        r560_idle.center(),
+    ] {
+        app.move_pointer(pt);
+        app.step();
+        assert_eq!(app.find_accessible("488"), Some(r488_idle));
+        assert_eq!(app.find_accessible("560"), Some(r560_idle));
+        assert_eq!(app.find_accessible("Hide 488"), Some(e488_idle));
+        assert_eq!(app.find_accessible("Hide 560"), Some(e560_idle));
+        let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
+        assert!((slices_cur.left() - slices_idle.left()).abs() < 0.5);
+        let vol3d_cur = app.find_exact_text("3D").expect("3D heading");
+        assert!((vol3d_cur.left() - vol3d_idle.left()).abs() < 0.5);
+    }
+
+    for unit in [
+        m4d_format::PhysicalUnit::Nanometer,
+        m4d_format::PhysicalUnit::Millimeter,
+        m4d_format::PhysicalUnit::Angstrom,
+        m4d_format::PhysicalUnit::Micrometer,
+    ] {
+        app.app
+            .session_mut()
+            .unwrap()
+            .dispatch(ViewerCommand::SetPhysicalUnit(Some(unit)));
+        app.step();
+        let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
+        assert!(
+            (slices_cur.left() - slices_idle.left()).abs() < 0.5,
+            "switching physical unit to {unit:?} must not shift readouts layout"
+        );
+    }
+
+    let val_region_click = Pos2::new(r560_idle.right() - 8.0, r560_idle.center().y);
+    app.click_pos(val_region_click);
+    app.step();
+    assert_eq!(app.app.session().unwrap().state().active_channel, 1);
+    assert_eq!(app.find_accessible("488"), Some(r488_idle));
+    assert_eq!(app.find_accessible("560"), Some(r560_idle));
+
+    app.click_accessible("Hide 560");
+    app.step();
+    assert!(!app.app.session().unwrap().state().channels[1].visible);
+    assert_eq!(app.app.session().unwrap().state().active_channel, 1);
+    assert_eq!(app.find_accessible("560"), Some(r560_idle));
+
+    app.click_accessible("488");
+    app.step();
+    assert_eq!(app.app.session().unwrap().state().active_channel, 0);
+    app.click_accessible("Show 560");
+    app.step();
+    assert!(app.app.session().unwrap().state().channels[1].visible);
+    assert_eq!(app.app.session().unwrap().state().active_channel, 1);
+    assert_eq!(app.find_accessible("560"), Some(r560_idle));
+
+    assert!(app.find_exact_text("Ideal").is_some());
+    assert!(app.find_exact_text("Resident").is_some());
+    assert!(app.find_exact_text("Shown").is_some());
+
+    app.click_accessible("Hide 488");
+    app.click_accessible("Hide 560");
+    app.step();
+    assert!(app.find_exact_text("LOD").is_some());
+    app.click_accessible("Show 488");
+    app.click_accessible("Show 560");
+    app.step();
+
+    app.click_pos(summary_rect.center());
+    app.step();
+    assert!(app.find_exact_text("Voxels").is_some());
+    assert!(app.find_exact_text("LOD levels").is_some());
+    app.click_pos(app.panel_center(PanelKind::Xy));
+    app.step();
+
+    app.click_accessible("Add annotation channel");
+    app.click_exact_text("Add segmentation channel");
+    app.step();
+    {
+        let s = app.app.session_mut().unwrap();
+        s.annotations_mut().brush_3d = true;
+        s.annotations_mut().brush_radius = 10.0;
+        s.annotations_mut()
+            .begin_seg_stroke_3d_sphere(0, [32.0, 32.0, 16.0], false)
+            .unwrap();
+        s.annotations_mut().finish_seg_stroke(false).unwrap();
+        s.mark_all_dirty();
+    }
+    app.step();
+    assert_eq!(
+        app.app
+            .session_mut()
+            .unwrap()
+            .annotations_mut()
+            .pick_label_at(0, [32, 32, 16])
+            .unwrap(),
+        1
+    );
+
+    app.click_exact_text("Edit");
+    app.step();
+    app.click_exact_text("Undo");
+    app.step();
+    assert_eq!(
+        app.app
+            .session_mut()
+            .unwrap()
+            .annotations_mut()
+            .pick_label_at(0, [32, 32, 16])
+            .unwrap(),
+        0
+    );
+
+    app.click_exact_text("Edit");
+    app.step();
+    app.click_exact_text("Redo");
+    app.step();
+    assert_eq!(
+        app.app
+            .session_mut()
+            .unwrap()
+            .annotations_mut()
+            .pick_label_at(0, [32, 32, 16])
+            .unwrap(),
+        1
+    );
+
+    let seg_path = dir.path().join("saved_seg.sqlite");
+    app.dialogs
+        .queue
+        .lock()
+        .unwrap()
+        .save_file
+        .push_back(Some(seg_path.clone()));
+    app.click_exact_text("File");
+    app.move_pointer(app.find_exact_text("Segmentation").unwrap().center());
+    app.step();
+    app.click_exact_text("Save");
+    app.step();
+    assert!(seg_path.exists());
+    assert!(
+        !app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .has_unsaved_changes()
+    );
+
+    {
+        let s = app.app.session_mut().unwrap();
+        s.annotations_mut()
+            .begin_seg_stroke_3d_sphere(0, [40.0, 40.0, 16.0], false)
+            .unwrap();
+        s.annotations_mut().finish_seg_stroke(false).unwrap();
+    }
+    assert!(
+        app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .has_unsaved_changes()
+    );
+    app.click_exact_text("File");
+    app.move_pointer(app.find_exact_text("Segmentation").unwrap().center());
+    app.step();
+    app.click_exact_text("Save");
+    app.step();
+    assert!(
+        !app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .has_unsaved_changes(),
+        "second Save must write directly to last saved path without prompting"
+    );
+
+    app.click_exact_text("Help");
+    app.step();
+    app.click_exact_text("Controls");
+    app.step();
+    app.step();
+    assert!(app.find_exact_text("Desktop").is_some());
+    assert!(app.find_exact_text("Virtual Reality").is_some());
+    app.click_exact_text("Virtual Reality");
+    app.step();
+    assert!(app.find_exact_text("Volume & Slice").is_some());
+    app.key_tap(egui::Key::Escape, egui::Modifiers::NONE);
+    app.step();
+
+    app.click_exact_text("Help");
+    app.step();
+    app.click_exact_text("About");
+    app.step();
+    assert!(app.find_exact_text("About Mirante4D").is_some());
+    assert!(app.find_exact_text("Kirchhausen Lab").is_some());
+    assert!(app.find_exact_text("SpatialDINO").is_some());
+
+    app.resize(960, 640);
+    app.step();
+    let help_narrow = app.find_exact_text("Help").expect("Help at 960px");
+    let vr_narrow = app.find_exact_text("Enter VR").expect("Enter VR at 960px");
+    assert!(help_narrow.right() < vr_narrow.left());
 }
 
 fn count_diff_pixels_in_rect(a: &[u8], b: &[u8], width: u32, rect: egui::Rect) -> usize {

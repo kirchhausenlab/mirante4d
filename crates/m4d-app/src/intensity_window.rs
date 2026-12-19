@@ -62,6 +62,182 @@ pub fn format_source_value(ch: &ChannelInfo, val: f64) -> String {
     }
 }
 
+pub fn format_compact_number(val: f64, resolution: Option<f64>) -> String {
+    if !val.is_finite() {
+        return "—".to_string();
+    }
+    let context_exp = resolution
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| r.log10().floor() as i32);
+    let rounded = match context_exp {
+        Some(exp) => round_to_pow10(val, exp),
+        None => val,
+    };
+    if rounded == 0.0 {
+        return "0".to_string();
+    }
+    let abs_v = rounded.abs();
+    if (1e-7..1e8).contains(&abs_v) {
+        let e = abs_v.log10().floor() as i32;
+        let max_frac = (7 - e.max(0)).max(0);
+        let frac = match context_exp {
+            Some(ce) => (-ce).max(0).min(max_frac),
+            None => max_frac,
+        };
+        let adj = round_to_pow10(rounded, -frac);
+        if adj == 0.0 {
+            return "0".to_string();
+        }
+        if adj.abs() < 1e8 {
+            return trim_fixed_zeros(format!("{adj:.*}", frac as usize));
+        }
+    }
+    format_compact_scientific(rounded, context_exp)
+}
+
+fn round_to_pow10(val: f64, exp: i32) -> f64 {
+    if exp >= 0 {
+        let step = 10f64.powi(exp);
+        if !step.is_finite() || step == 0.0 {
+            return val;
+        }
+        (val / step).round() * step
+    } else {
+        let scale = 10f64.powi(-exp);
+        if !scale.is_finite() || scale == 0.0 {
+            return val;
+        }
+        (val * scale).round() / scale
+    }
+}
+
+fn trim_fixed_zeros(mut s: String) -> String {
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" {
+        return "0".to_string();
+    }
+    s
+}
+
+fn format_compact_scientific(val: f64, context_exp: Option<i32>) -> String {
+    let sign = if val < 0.0 { "-" } else { "" };
+    let abs_v = val.abs();
+    let mut exp = abs_v.log10().floor() as i32;
+    loop {
+        let exp_digits = exp.unsigned_abs().to_string().len() as i32;
+        let mantissa_digits = (6 - exp_digits).max(1);
+        let target_exp = match context_exp {
+            Some(ce) => ce.max(exp - mantissa_digits + 1),
+            None => exp - mantissa_digits + 1,
+        };
+        let rounded = round_to_pow10(abs_v, target_exp);
+        if rounded == 0.0 {
+            return "0".to_string();
+        }
+        let next_exp = rounded.log10().floor() as i32;
+        if next_exp != exp {
+            exp = next_exp;
+            continue;
+        }
+        if (1e-7..1e8).contains(&rounded) {
+            let max_frac = (7 - exp.max(0)).max(0);
+            let frac = (-target_exp).max(0).min(max_frac);
+            return format!(
+                "{sign}{}",
+                trim_fixed_zeros(format!("{rounded:.*}", frac as usize))
+            );
+        }
+        let mantissa = rounded / 10f64.powi(exp);
+        let frac = (exp - target_exp).clamp(0, (mantissa_digits - 1).max(0)) as usize;
+        let m_str = trim_fixed_zeros(format!("{mantissa:.frac$}"));
+        let exp_sign = if exp >= 0 { '+' } else { '-' };
+        return format!("{sign}{m_str}e{exp_sign}{}", exp.unsigned_abs());
+    }
+}
+
+pub fn format_channel_readout(ch: &ChannelInfo, src_val: f64) -> String {
+    if !src_val.is_finite() {
+        return "—".to_string();
+    }
+    if is_integer_source(ch) {
+        format_compact_number(src_val, Some(1.0))
+    } else {
+        let step = (min_source_width(ch) * 0.1).max(1e-12);
+        format_compact_number(src_val, Some(step))
+    }
+}
+
+pub fn integer_reserve(max_val: f64) -> String {
+    if !max_val.is_finite() || max_val < 0.0 {
+        return "00000000.".to_string();
+    }
+    if max_val < 1e8 {
+        let digits = (max_val.round() as u64).to_string().len().max(1);
+        "0".repeat(digits)
+    } else {
+        "00000000.".to_string()
+    }
+}
+
+pub fn channel_value_reserve(ch: &ChannelInfo) -> String {
+    let [lo, hi] = if ch.valid_observed_range[0].is_finite()
+        && ch.valid_observed_range[1].is_finite()
+        && ch.valid_observed_range[1] >= ch.valid_observed_range[0]
+    {
+        ch.valid_observed_range
+    } else if ch.source_range[0].is_finite() && ch.source_range[1].is_finite() {
+        ch.source_range
+    } else {
+        [
+            f64::from(ch.package_range[0]),
+            f64::from(ch.package_range[1]).max(1.0),
+        ]
+    };
+    let sign = if lo < 0.0 { "-" } else { "" };
+    if is_integer_source(ch) {
+        let max_abs = lo.abs().max(hi.abs()).round();
+        format!("{sign}{}", integer_reserve(max_abs))
+    } else {
+        format!("{sign}00000000.")
+    }
+}
+
+pub fn physical_coord_reserve(
+    extent_um: f64,
+    spacing_um: f64,
+    unit: m4d_format::PhysicalUnit,
+) -> String {
+    let sym = unit.symbol();
+    let scale = 1.0 / unit.micrometers_per_unit();
+    let ext = (extent_um * scale).abs();
+    let sp = (spacing_um * scale).abs();
+    let res = (sp * 0.1).max(1e-12);
+    if !ext.is_finite() || !res.is_finite() || ext >= 1e8 || (ext > 0.0 && ext < 1e-7) {
+        return format!("(00000000. {sym})");
+    }
+    let hi = (ext + sp).max(res);
+    if hi >= 1e8 {
+        return format!("(00000000. {sym})");
+    }
+    let context_exp = res.log10().floor() as i32;
+    let hi_exp = hi.max(1.0).log10().floor() as i32;
+    let int_digits = if hi >= 1.0 { (hi_exp as usize) + 1 } else { 1 };
+    let max_frac = (7 - hi_exp.max(0)).max(0) as usize;
+    let frac = ((-context_exp).max(0) as usize).min(max_frac);
+    if frac > 0 {
+        format!("({}.{} {sym})", "0".repeat(int_digits), "0".repeat(frac))
+    } else {
+        format!("({} {sym})", "0".repeat(int_digits))
+    }
+}
+
 pub fn min_source_width(ch: &ChannelInfo) -> f64 {
     let p_span = f64::from(ch.package_range[1].saturating_sub(ch.package_range[0])).max(1.0);
     let step = ((ch.source_range[1] - ch.source_range[0]).abs() / p_span).max(1e-6);

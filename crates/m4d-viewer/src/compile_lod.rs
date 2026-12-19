@@ -24,6 +24,7 @@ pub struct VolumeLodOptions {
 }
 
 pub(crate) struct SharedSliceSelection {
+    pub ideal_lod: u32,
     pub lod: u32,
     pub per_plane_bricks: Vec<Vec<BrickKey>>,
     pub unique_non_const_keys: HashSet<BrickKey>,
@@ -104,6 +105,7 @@ pub(crate) fn choose_shared_slice_lod(
     let ideal = compute_ideal_2d_lod(manifest, planes);
     if visible_channels.is_empty() || planes.is_empty() {
         return SharedSliceSelection {
+            ideal_lod: ideal,
             lod: ideal,
             per_plane_bricks: vec![Vec::new(); planes.len()],
             unique_non_const_keys: HashSet::new(),
@@ -184,6 +186,7 @@ pub(crate) fn choose_shared_slice_lod(
             || lod == max_lod
         {
             return SharedSliceSelection {
+                ideal_lod: ideal,
                 lod,
                 per_plane_bricks,
                 unique_non_const_keys,
@@ -192,6 +195,7 @@ pub(crate) fn choose_shared_slice_lod(
     }
 
     SharedSliceSelection {
+        ideal_lod: ideal,
         lod: max_lod,
         per_plane_bricks: vec![Vec::new(); planes.len()],
         unique_non_const_keys: HashSet::new(),
@@ -428,6 +432,44 @@ pub(crate) fn choose_volume_lod_for_views(
     )
 }
 
+fn target_volume_vox_per_px(
+    manifest: &Manifest,
+    views: &[&CameraView],
+    focus_bounds: Option<ClipBounds>,
+) -> f64 {
+    let world_per_px = views
+        .iter()
+        .map(|v| view_world_per_px(manifest, v, focus_bounds))
+        .fold(f64::INFINITY, f64::min);
+    let world_per_px = if world_per_px.is_finite() {
+        world_per_px
+    } else {
+        1.0
+    };
+    let sp = manifest.effective_spacing_micrometers();
+    let min_sp = sp[0].min(sp[1]).min(sp[2]).max(1e-9);
+    (world_per_px / min_sp * 0.65).max(1.0)
+}
+
+pub(crate) fn compute_ideal_volume_lod(
+    manifest: &Manifest,
+    views: &[&CameraView],
+    focus_bounds: Option<ClipBounds>,
+) -> u32 {
+    let max_lod = manifest.levels.len().saturating_sub(1) as u32;
+    let target_vox_per_px = target_volume_vox_per_px(manifest, views, focus_bounds);
+    let mut chosen = 0u32;
+    for lod in 0..=max_lod {
+        let lvl = &manifest.levels[lod as usize];
+        let scale =
+            f64::from(lvl.scale_xyz[0].max(lvl.scale_xyz[1]).max(lvl.scale_xyz[2])).max(1.0);
+        if scale <= target_vox_per_px {
+            chosen = lod;
+        }
+    }
+    chosen
+}
+
 pub(crate) fn choose_volume_lod_for_views_with_budget(
     manifest: &Manifest,
     non_const_per_lod: &[usize],
@@ -452,18 +494,7 @@ pub(crate) fn choose_volume_lod_for_views_with_budget(
         }
     }
 
-    let world_per_px = views
-        .iter()
-        .map(|v| view_world_per_px(manifest, v, focus_bounds))
-        .fold(f64::INFINITY, f64::min);
-    let world_per_px = if world_per_px.is_finite() {
-        world_per_px
-    } else {
-        1.0
-    };
-    let sp = manifest.effective_spacing_micrometers();
-    let min_sp = sp[0].min(sp[1]).min(sp[2]).max(1e-9);
-    let target_vox_per_px = (world_per_px / min_sp * 0.65).max(1.0);
+    let target_vox_per_px = target_volume_vox_per_px(manifest, views, focus_bounds);
     let level_scale = |lod: u32| -> f64 {
         let lvl = &manifest.levels[lod as usize];
         f64::from(lvl.scale_xyz[0].max(lvl.scale_xyz[1]).max(lvl.scale_xyz[2])).max(1.0)

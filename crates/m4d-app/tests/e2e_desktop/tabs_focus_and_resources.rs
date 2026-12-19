@@ -231,7 +231,8 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     assert!(app.app.session().unwrap().state().focus_roi.active);
     assert_eq!(app.app.session().unwrap().last_published_volume_lod(), 0);
     assert!(app.find_exact_text("Exit Focus").is_some());
-    assert!(app.find_text_containing("Focus 3D:L0").is_some());
+    assert!(app.find_exact_text("Focus 3D").is_some());
+    assert!(app.find_exact_text("L0").is_some());
 
     let xy_rect = app.panel_rect(PanelKind::Xy);
     let frame = app.read_frame_rgba8();

@@ -1,7 +1,7 @@
 use crate::compile_lod::{
     SharedSliceOptions, choose_coarse_base_lod_for_budget, choose_resident_tail_floor_with_counts,
     choose_shared_slice_lod, choose_volume_lod_for_views_with_budget, compute_extra_3d_per_lod,
-    leftover_3d_slot_budget,
+    compute_ideal_volume_lod, leftover_3d_slot_budget,
 };
 use crate::focus::{focus_bounds_signature, level_brick_range_for_bounds, quantize_focus_bounds};
 use crate::state::{PanelKind, ViewerState};
@@ -163,10 +163,13 @@ pub struct FrameBrickPlan {
     pub coarse_lod: Option<u32>,
     pub coarse_bricks: Arc<Vec<BrickKey>>,
     pub slice_visible: [bool; 3],
+    pub ideal_slice_lod: Option<u32>,
+    pub planned_slice_lod: Option<u32>,
     pub slice_lods: [u32; 3],
     pub slice_bricks: [Vec<BrickKey>; 3],
     pub slice_non_const_slots: usize,
     pub show_3d: bool,
+    pub ideal_volume_lod: Option<u32>,
     pub volume_lod: u32,
     pub volume_bricks: Arc<Vec<BrickKey>>,
     pub tail_floor: Option<u32>,
@@ -312,6 +315,7 @@ pub fn compile_frame_plan_cached(
         vis_planes.push(state.slices.to_slice_plane(*kind, *vp));
     }
 
+    let mut ideal_slice_lod: Option<u32> = None;
     let mut shared_slice_lod: Option<u32> = None;
     let mut slice_non_const_keys = HashSet::new();
     if !vis_planes.is_empty() {
@@ -335,6 +339,7 @@ pub fn compile_frame_plan_cached(
                 focus_bounds,
             },
         );
+        ideal_slice_lod = Some(sel.ideal_lod);
         shared_slice_lod = Some(sel.lod);
         slice_non_const_keys = sel.unique_non_const_keys;
         for (&idx, bricks) in vis_indices.iter().zip(sel.per_plane_bricks) {
@@ -344,8 +349,9 @@ pub fn compile_frame_plan_cached(
     }
     let slice_non_const_slots = slice_non_const_keys.len();
 
-    let (volume_lod, volume_bricks, tail_floor, tail_levels) = if show_3d {
+    let (ideal_volume_lod, volume_lod, volume_bricks, tail_floor, tail_levels) = if show_3d {
         let vol_view = state.camera.to_camera_view(viewports.vol3d);
+        let ideal_vlod = compute_ideal_volume_lod(manifest, &[&vol_view], focus_bounds);
         let extra_3d = compute_extra_3d_per_lod(
             manifest,
             brick_cache.non_const_counts(),
@@ -395,9 +401,10 @@ pub fn compile_frame_plan_cached(
                 tlevels.push((lod, bricks));
             }
         }
-        (vlod, vbricks, tfloor, tlevels)
+        (Some(ideal_vlod), vlod, vbricks, tfloor, tlevels)
     } else {
         (
+            None,
             manifest.levels.len().saturating_sub(1) as u32,
             Arc::new(Vec::new()),
             None,
@@ -465,10 +472,13 @@ pub fn compile_frame_plan_cached(
         coarse_lod,
         coarse_bricks,
         slice_visible,
+        ideal_slice_lod,
+        planned_slice_lod: shared_slice_lod,
         slice_lods,
         slice_bricks,
         slice_non_const_slots,
         show_3d,
+        ideal_volume_lod,
         volume_lod,
         volume_bricks,
         tail_floor,

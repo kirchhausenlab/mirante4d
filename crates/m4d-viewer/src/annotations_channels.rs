@@ -115,6 +115,7 @@ impl AnnotationBridge {
             .as_mut()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let loaded = seg.import_sqlite(path, None, false)?;
+        self.last_seg_save_path = Some(path.to_path_buf());
         if let Some(first) = loaded.first() {
             self.select_seg_channel(first.id);
         }

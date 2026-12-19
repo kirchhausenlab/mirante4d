@@ -68,6 +68,8 @@ pub struct ParkedAnnotations {
     pub(crate) expand_shrink_overwrite_others: bool,
     pub(crate) morph_radius: f64,
     pub(crate) morph_physical: bool,
+    pub(crate) last_seg_save_path: Option<PathBuf>,
+    pub(crate) last_tracks_save_path: Option<PathBuf>,
 }
 
 impl ParkedAnnotations {
@@ -131,6 +133,8 @@ pub struct AnnotationBridge {
     pub(crate) cached_visible_labels: HashSet<u16>,
     pub(crate) cached_label_names: HashMap<u16, String>,
     pub(crate) cached_label_colors: HashMap<u16, [f32; 3]>,
+    pub(crate) last_seg_save_path: Option<PathBuf>,
+    pub(crate) last_tracks_save_path: Option<PathBuf>,
     init_error: Option<String>,
     session_dir: Option<AnnotationSessionDir>,
 }
@@ -172,6 +176,8 @@ impl AnnotationBridge {
             expand_shrink_overwrite_others: false,
             morph_radius: 2.0,
             morph_physical: false,
+            last_seg_save_path: None,
+            last_tracks_save_path: None,
             last_op_summary: None,
             active_stroke: None,
             pending_fill: None,
@@ -440,6 +446,8 @@ impl AnnotationBridge {
             expand_shrink_overwrite_others: self.expand_shrink_overwrite_others,
             morph_radius: self.morph_radius,
             morph_physical: self.morph_physical,
+            last_seg_save_path: self.last_seg_save_path.take(),
+            last_tracks_save_path: self.last_tracks_save_path.take(),
         }
     }
 
@@ -544,6 +552,8 @@ impl AnnotationBridge {
             cached_visible_labels: HashSet::new(),
             cached_label_names: HashMap::new(),
             cached_label_colors: HashMap::new(),
+            last_seg_save_path: parked.last_seg_save_path,
+            last_tracks_save_path: parked.last_tracks_save_path,
             init_error: None,
         };
         if bridge.session_dir.is_none()
@@ -573,6 +583,14 @@ impl AnnotationBridge {
 
     pub fn has_active_seg_stroke(&self) -> bool {
         self.active_stroke.is_some()
+    }
+
+    pub fn last_seg_save_path(&self) -> Option<&std::path::Path> {
+        self.last_seg_save_path.as_deref()
+    }
+
+    pub fn last_tracks_save_path(&self) -> Option<&std::path::Path> {
+        self.last_tracks_save_path.as_deref()
     }
 }
 

@@ -22,6 +22,7 @@ impl AnnotationBridge {
             .as_mut()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let loaded = tracks.import_sqlite(path)?;
+        self.last_tracks_save_path = Some(path.to_path_buf());
         if let Some(first) = loaded.first() {
             self.select_track_channel(first.id);
         }
@@ -64,6 +65,7 @@ impl AnnotationBridge {
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         tracks.save_atomic(dest)?;
         tracks.mark_all_clean();
+        self.last_tracks_save_path = Some(dest.to_path_buf());
         Ok(())
     }
 

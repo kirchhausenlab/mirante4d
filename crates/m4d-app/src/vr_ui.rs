@@ -1,6 +1,7 @@
 use crate::app::SidebarTab;
 use crate::app_shell::draw_sidebar_tabs;
 use crate::channel_ui::show_channel_panel;
+use crate::channels_bar::show_channels_bar;
 use crate::config::{AppConfig, ThemeMode};
 use crate::render_ui::{show_render_tab, show_settings_tab};
 use crate::seg_ui::{SegUiAction, show_seg_panel};
@@ -8,7 +9,7 @@ use crate::theme::{
     UiPalette, UiSurface, apply_theme, install_fonts, section_heading, semibold_text,
 };
 use crate::tracks_ui::{TracksUiAction, show_tracks_panel};
-use crate::viewer_bar::{TopBarAction, show_channels_bar};
+use crate::viewer_bar::TopBarAction;
 use crate::widgets::{labeled_row, segmented_button};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use m4d_video_enc::EncoderBackendKind;

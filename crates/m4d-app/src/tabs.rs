@@ -1,9 +1,10 @@
 use crate::app::SidebarTab;
-use crate::icons::{Icon, icon_button};
+use crate::icons::{Icon, icon_button, paint_icon, toolbar_icon_button};
 use crate::import_state::ImportWizardState;
 use crate::start_ui::OpenDatasetState;
-use crate::theme::{UiPalette, semibold_text};
-use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
+use crate::theme::{UiPalette, semibold_family};
+use crate::viewer_bar::{measure_text_width, truncate_to_width};
+use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use m4d_viewer::{ParkedSession, ViewerSession};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -147,13 +148,16 @@ pub(crate) fn show_tab_bar(
     pal: &UiPalette,
 ) -> Option<TabBarAction> {
     let mut action = None;
+    let tab_h = 26.0;
+    let close_w = 22.0;
+    let label_font = FontId::new(12.0, semibold_family());
     ui.horizontal(|ui| {
         ui.set_height(28.0);
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let plus_w = 28.0;
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let plus_w = 26.0;
         let scroll_w = (ui.available_width() - plus_w - 6.0).max(80.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(scroll_w, 26.0),
+            Vec2::new(scroll_w, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 egui::ScrollArea::horizontal()
@@ -161,72 +165,139 @@ pub(crate) fn show_tab_bar(
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.set_height(tab_h);
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for (idx, tab) in tabs.iter().enumerate() {
-                                ui.push_id(tab.id, |ui| {
-                                    let is_active = idx == active_idx;
-                                    let dirty = tab.has_unsaved_changes(if is_active {
-                                        active_session
-                                    } else {
-                                        None
-                                    });
-                                    let base_title = tab.title();
-                                    let label = if tab.is_preprocessing() {
-                                        format!("{base_title} …")
-                                    } else if dirty {
-                                        format!("{base_title}*")
-                                    } else {
-                                        base_title
-                                    };
+                                let is_active = idx == active_idx;
+                                let dirty = tab.has_unsaved_changes(if is_active {
+                                    active_session
+                                } else {
+                                    None
+                                });
+                                let base_title = tab.title();
+                                let label = if tab.is_preprocessing() {
+                                    format!("{base_title} …")
+                                } else if dirty {
+                                    format!("{base_title}*")
+                                } else {
+                                    base_title.clone()
+                                };
+                                let label_w = measure_text_width(ui.painter(), &label, &label_font)
+                                    .clamp(42.0, 180.0);
+                                let tab_w = 9.0 + label_w + 4.0 + close_w;
+                                let (_, tab_rect) = ui.allocate_space(Vec2::new(tab_w, tab_h));
+                                let id = ui.scope_id().with(("dataset-tab", tab.id));
+
+                                let close_rect = Rect::from_min_max(
+                                    Pos2::new(tab_rect.right() - close_w, tab_rect.top()),
+                                    tab_rect.max,
+                                );
+                                let body_rect = Rect::from_min_max(
+                                    tab_rect.min,
+                                    Pos2::new(close_rect.left(), tab_rect.bottom()),
+                                );
+
+                                let body_resp =
+                                    ui.interact(body_rect, id.with("body"), Sense::click());
+                                body_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Tab, true, &base_title)
+                                });
+                                let close_tip = format!("Close {base_title}");
+                                let close_resp =
+                                    ui.interact(close_rect, id.with("close"), Sense::click());
+                                close_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Button, true, &close_tip)
+                                });
+
+                                if ui.is_rect_visible(tab_rect) {
+                                    let painter = ui.painter();
                                     let bg = if is_active {
                                         pal.highlight
+                                    } else if body_resp.hovered() {
+                                        pal.control_hover
                                     } else {
                                         pal.control
                                     };
-                                    let border = if is_active { pal.indicator } else { pal.border };
-                                    egui::Frame::new()
-                                        .fill(bg)
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(CornerRadius::same(3))
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                let txt = if is_active {
-                                                    semibold_text(&label, 12.0)
-                                                        .color(pal.text_primary)
-                                                } else {
-                                                    RichText::new(&label)
-                                                        .size(12.0)
-                                                        .color(pal.text_secondary)
-                                                };
-                                                let lbl_resp = ui.add(
-                                                    egui::Label::new(txt).sense(Sense::click()),
-                                                );
-                                                if lbl_resp.clicked() && !is_active {
-                                                    action = Some(TabBarAction::Select(idx));
-                                                }
-                                                if icon_button(
-                                                    ui,
-                                                    Icon::Close,
-                                                    16.0,
-                                                    false,
-                                                    true,
-                                                    &format!("Close {}", tab.title()),
-                                                )
-                                                .clicked()
-                                                {
-                                                    action = Some(TabBarAction::Close(idx));
-                                                }
-                                            });
-                                        });
-                                });
+                                    let border = if is_active {
+                                        pal.indicator
+                                    } else if body_resp.hovered() || close_resp.hovered() {
+                                        pal.border_strong
+                                    } else {
+                                        pal.border
+                                    };
+                                    painter.rect_filled(tab_rect, CornerRadius::same(3), bg);
+                                    if close_resp.hovered() {
+                                        painter.rect_filled(
+                                            close_rect.shrink2(Vec2::new(1.0, 1.0)),
+                                            CornerRadius::same(2),
+                                            pal.control_hover,
+                                        );
+                                    }
+                                    painter.rect_stroke(
+                                        tab_rect,
+                                        CornerRadius::same(3),
+                                        Stroke::new(1.0, border),
+                                        StrokeKind::Inside,
+                                    );
+                                    if is_active {
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(
+                                                tab_rect.left() + 1.0,
+                                                tab_rect.bottom() - 2.0,
+                                            ),
+                                            Pos2::new(tab_rect.right() - 1.0, tab_rect.bottom()),
+                                        );
+                                        painter.rect_filled(bar, 0.0, pal.indicator);
+                                    }
+                                    let (shown, _) =
+                                        truncate_to_width(painter, &label, &label_font, label_w);
+                                    let txt_rect = Rect::from_min_max(
+                                        Pos2::new(tab_rect.left() + 9.0, tab_rect.top()),
+                                        Pos2::new(
+                                            tab_rect.left() + 9.0 + label_w + 1.0,
+                                            tab_rect.bottom(),
+                                        ),
+                                    );
+                                    let fg = if is_active {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    ui.painter_at(txt_rect).text(
+                                        Pos2::new(txt_rect.left(), tab_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &shown,
+                                        label_font.clone(),
+                                        fg,
+                                    );
+                                    let close_fg = if close_resp.hovered() {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    };
+                                    paint_icon(
+                                        painter,
+                                        Rect::from_center_size(
+                                            close_rect.center(),
+                                            Vec2::splat(10.0),
+                                        ),
+                                        Icon::Close,
+                                        close_fg,
+                                    );
+                                }
+
+                                if body_resp.on_hover_text(&base_title).clicked() && !is_active {
+                                    action = Some(TabBarAction::Select(idx));
+                                }
+                                if close_resp.on_hover_text(close_tip).clicked() {
+                                    action = Some(TabBarAction::Close(idx));
+                                }
                             }
                         });
                     });
             },
         );
-        if icon_button(ui, Icon::Plus, 24.0, false, true, "New tab").clicked() {
+        if toolbar_icon_button(ui, Icon::Plus, tab_h, false, true, "New tab").clicked() {
             action = Some(TabBarAction::NewTab);
         }
     });

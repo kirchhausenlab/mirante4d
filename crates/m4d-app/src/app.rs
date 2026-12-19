@@ -2,10 +2,12 @@ use crate::app_shell::{
     PanelTargetSlot, draw_hairline, draw_recovery_modal, draw_sidebar_tabs, draw_status_error_toast,
 };
 use crate::channel_ui::show_channel_panel;
+use crate::channels_bar::show_channels_bar;
 use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
 use crate::modals::{ModalState, show_modals};
+use crate::readouts_bar::show_readouts_bar;
 use crate::render_ui::{show_render_tab, show_settings_tab};
 use crate::resource_ui::ResourceViewData;
 use crate::seg_ui::show_seg_panel;
@@ -15,7 +17,7 @@ use crate::tabs::{
 };
 use crate::theme::{UiPalette, UiSurface, apply_theme, install_fonts};
 use crate::tracks_ui::show_tracks_panel;
-use crate::viewer_bar::{show_channels_bar, show_menu_bar, show_readouts_bar};
+use crate::viewer_bar::show_menu_bar;
 use crate::viewer_ui::show_viewports;
 use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
 use egui::{Rect, Vec2};
@@ -542,7 +544,7 @@ impl AppUi {
 
             let top_frame = egui::Frame::new()
                 .fill(pal.surface)
-                .inner_margin(egui::Margin::symmetric(8, 2));
+                .inner_margin(egui::Margin::symmetric(8, 3));
             egui::Panel::top("topbar-menu")
                 .frame(top_frame)
                 .show_separator_line(true)
@@ -634,7 +636,7 @@ impl AppUi {
 
                         egui::Frame::new()
                             .fill(pal.surface)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 show_readouts_bar(
                                     ui,
@@ -648,7 +650,7 @@ impl AppUi {
 
                         egui::Frame::new()
                             .fill(pal.surface)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 if let Some(ch_act) =
                                     show_channels_bar(ui, session, UiSurface::Desktop)

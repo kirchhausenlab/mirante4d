@@ -586,6 +586,7 @@ impl AnnotationBridge {
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.save_atomic(dest)?;
         seg.mark_all_clean();
+        self.last_seg_save_path = Some(dest.to_path_buf());
         Ok(())
     }
 

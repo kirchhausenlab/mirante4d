@@ -2,7 +2,7 @@ use crate::compile::{FrameBrickPlan, PlanBrickCache};
 use crate::compile_lod::{
     SharedSliceOptions, choose_coarse_base_lod_for_budget, choose_resident_tail_floor_with_counts,
     choose_shared_slice_lod, choose_volume_lod_for_views_with_budget, compute_extra_3d_per_lod,
-    leftover_3d_slot_budget,
+    compute_ideal_volume_lod, leftover_3d_slot_budget,
 };
 use crate::focus::focus_bounds_signature;
 use crate::playback::{PlaybackPhase, PlaybackPreference};
@@ -70,6 +70,7 @@ pub fn compile_stereo_frame_plan_cached(
     let mut slice_visible = [false; 3];
     let mut slice_lods = [0u32; 3];
     let mut slice_bricks: [Vec<BrickKey>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut ideal_slice_lod: Option<u32> = None;
     let mut shared_slice_lod: Option<u32> = None;
     let mut slice_non_const_keys = HashSet::new();
 
@@ -93,12 +94,19 @@ pub fn compile_stereo_frame_plan_cached(
                 focus_bounds,
             },
         );
+        ideal_slice_lod = Some(sel.ideal_lod);
         shared_slice_lod = Some(sel.lod);
         slice_lods[0] = sel.lod;
         slice_bricks[0] = sel.per_plane_bricks.into_iter().next().unwrap_or_default();
         slice_non_const_keys = sel.unique_non_const_keys;
     }
     let slice_non_const_slots = slice_non_const_keys.len();
+
+    let ideal_volume_lod = Some(compute_ideal_volume_lod(
+        manifest,
+        &opts.eye_views,
+        focus_bounds,
+    ));
 
     let extra_3d = compute_extra_3d_per_lod(
         manifest,
@@ -191,10 +199,13 @@ pub fn compile_stereo_frame_plan_cached(
         coarse_lod,
         coarse_bricks,
         slice_visible,
+        ideal_slice_lod,
+        planned_slice_lod: shared_slice_lod,
         slice_lods,
         slice_bricks,
         slice_non_const_slots,
         show_3d: true,
+        ideal_volume_lod,
         volume_lod,
         volume_bricks,
         tail_floor,

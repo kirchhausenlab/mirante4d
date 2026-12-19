@@ -78,6 +78,46 @@ impl AppUi {
                 TopBarAction::ToggleTheme => self.toggle_theme(),
                 TopBarAction::ShowControlsWindow => self.modals.show_controls = true,
                 TopBarAction::ShowAboutWindow => self.modals.show_about = true,
+                TopBarAction::Undo => {
+                    if let Some(session) = self.session.as_mut()
+                        && !session.annotations().has_active_seg_stroke()
+                    {
+                        match session.state().selection {
+                            ChannelSelection::Tracks(_) => {
+                                if let Some(tracks) = session.annotations_mut().tracks_mut()
+                                    && tracks.undo().unwrap_or(false)
+                                {
+                                    session.mark_all_dirty();
+                                }
+                            }
+                            _ => {
+                                if session.annotations_mut().undo_seg().unwrap_or(false) {
+                                    session.mark_all_dirty();
+                                }
+                            }
+                        }
+                    }
+                }
+                TopBarAction::Redo => {
+                    if let Some(session) = self.session.as_mut()
+                        && !session.annotations().has_active_seg_stroke()
+                    {
+                        match session.state().selection {
+                            ChannelSelection::Tracks(_) => {
+                                if let Some(tracks) = session.annotations_mut().tracks_mut()
+                                    && tracks.redo().unwrap_or(false)
+                                {
+                                    session.mark_all_dirty();
+                                }
+                            }
+                            _ => {
+                                if session.annotations_mut().redo_seg().unwrap_or(false) {
+                                    session.mark_all_dirty();
+                                }
+                            }
+                        }
+                    }
+                }
                 TopBarAction::LoadSegSqlite => self.dialogs.open_file_as(
                     "Load Segmentation SQLite",
                     "sqlite",
@@ -85,7 +125,29 @@ impl AppUi {
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::LoadSegSqlite),
                 ),
-                TopBarAction::SaveSegSqlite => self.dialogs.save_file_as(
+                TopBarAction::SaveSegSqlite => {
+                    let existing = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.annotations().last_seg_save_path().map(PathBuf::from));
+                    if let Some(path) = existing {
+                        if let Some(session) = self.session.as_mut()
+                            && let Err(err) = session.annotations_mut().save_seg_sqlite(&path)
+                        {
+                            self.status_error = Some(err.to_string());
+                        }
+                    } else {
+                        self.dialogs.save_file_as(
+                            "Save Segmentation SQLite",
+                            "sqlite",
+                            self.config.last_directory.as_deref(),
+                            &format!("{ds}_seg.sqlite"),
+                            self.dialog_ch.tx.clone(),
+                            Box::new(DialogResult::SaveSegSqlite),
+                        );
+                    }
+                }
+                TopBarAction::SaveSegSqliteAs => self.dialogs.save_file_as(
                     "Save Segmentation SQLite",
                     "sqlite",
                     self.config.last_directory.as_deref(),
@@ -115,7 +177,29 @@ impl AppUi {
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::LoadTracksSqlite),
                 ),
-                TopBarAction::SaveTracksSqlite => self.dialogs.save_file_as(
+                TopBarAction::SaveTracksSqlite => {
+                    let existing = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.annotations().last_tracks_save_path().map(PathBuf::from));
+                    if let Some(path) = existing {
+                        if let Some(session) = self.session.as_mut()
+                            && let Err(err) = session.annotations_mut().save_tracks_sqlite(&path)
+                        {
+                            self.status_error = Some(err.to_string());
+                        }
+                    } else {
+                        self.dialogs.save_file_as(
+                            "Save Tracks SQLite",
+                            "sqlite",
+                            self.config.last_directory.as_deref(),
+                            &format!("{ds}_tracks.sqlite"),
+                            self.dialog_ch.tx.clone(),
+                            Box::new(DialogResult::SaveTracksSqlite),
+                        );
+                    }
+                }
+                TopBarAction::SaveTracksSqliteAs => self.dialogs.save_file_as(
                     "Save Tracks SQLite",
                     "sqlite",
                     self.config.last_directory.as_deref(),
