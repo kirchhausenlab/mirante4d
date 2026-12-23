@@ -1,4 +1,5 @@
-use crate::background_flood::{build_mask_for_volume, dilate_separable};
+use crate::background_dilate::dilate_separable;
+use crate::background_flood::build_mask_for_volume;
 use crate::error::PackagingError;
 use crate::source::SourceDataset;
 use m4d_format::{BRICK_CORE_DIM, BRICK_MASK_WORDS};

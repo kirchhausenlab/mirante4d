@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct PackagedSegSpec<'a> {
     pub db_path: &'a Path,
     pub label_name: &'a str,
+    pub src_c: u32,
     pub dims: [u32; 3],
     pub levels: &'a [LevelInfo],
     pub target_timepoints: u32,
@@ -26,6 +27,7 @@ pub(crate) fn write_packaged_segmentation(
     let PackagedSegSpec {
         db_path,
         label_name,
+        src_c,
         dims,
         levels,
         target_timepoints,
@@ -57,7 +59,7 @@ pub(crate) fn write_packaged_segmentation(
             if cancel.load(Ordering::Relaxed) {
                 return Err(PackagingError::Cancelled);
             }
-            let plane = source.read_plane_f32(src_t, 0, z)?;
+            let plane = source.read_plane_f32(src_t, src_c, z)?;
             let bz = z / LABEL_CHUNK_DIM;
             let lz = (z % LABEL_CHUNK_DIM) as usize;
             for y in 0..ny {
@@ -94,10 +96,12 @@ pub(crate) fn write_packaged_segmentation(
                     buf[(lz * 64 + ly) * 64 + lx] = lid;
                 }
             }
+            if (z % LABEL_CHUNK_DIM == LABEL_CHUNK_DIM - 1 || z + 1 == nz) && !chunks.is_empty() {
+                store
+                    .write_l0_chunks_no_undo(std::mem::take(&mut chunks))
+                    .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
+            }
         }
-        store
-            .apply_l0_edits("Package", chunks)
-            .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
     }
 
     let mut sorted_ids: Vec<u16> = seen_labels.into_iter().collect();

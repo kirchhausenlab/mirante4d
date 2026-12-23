@@ -10,12 +10,33 @@ use crate::index::{
 use crate::manifest::{BRICK_CORE_DIM, BRICK_HALO, Manifest};
 use crate::os::{read_exact_at, sync_dir, sync_parent_dir, write_file_atomic};
 use crate::package::{BrickData, decode_to_brick_data};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_TARGET_SHARD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHED_WRITER_READ_FDS: usize = 64;
+
+struct WriterFdCache {
+    files: HashMap<u32, Arc<File>>,
+    order: VecDeque<u32>,
+}
+
+impl WriterFdCache {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.files.clear();
+        self.order.clear();
+    }
+}
 
 pub struct PackageWriter {
     temp_dir: PathBuf,
@@ -25,6 +46,7 @@ pub struct PackageWriter {
     current_shard_id: u32,
     current_shard_offset: u64,
     current_shard_writer: Option<BufWriter<File>>,
+    read_fd_cache: Mutex<WriterFdCache>,
     sections: HashMap<(u32, u32, u32), Vec<BrickRecord>>,
     zstd_level: i32,
 }
@@ -66,6 +88,7 @@ impl PackageWriter {
             current_shard_id: 0,
             current_shard_offset: 0,
             current_shard_writer: None,
+            read_fd_cache: Mutex::new(WriterFdCache::new()),
             sections,
             zstd_level: 1,
         })
@@ -242,11 +265,11 @@ impl PackageWriter {
         if record.is_constant() {
             return Ok(BrickData::Constant(record.min_val));
         }
+        let file = self.open_shard_for_read(record.shard_id)?;
         let shard_path = self
             .temp_dir
             .join("shards")
             .join(format!("s{:06}.bin", record.shard_id));
-        let file = File::open(&shard_path).map_err(|e| FormatError::io(&shard_path, e))?;
         let mut encoded = vec![0u8; record.payload_len() as usize];
         read_exact_at(&file, &mut encoded, record.offset)
             .map_err(|e| FormatError::io(&shard_path, e))?;
@@ -266,6 +289,39 @@ impl PackageWriter {
         ))
     }
 
+    fn open_shard_for_read(&self, shard_id: u32) -> Result<Arc<File>, FormatError> {
+        {
+            let cache = self
+                .read_fd_cache
+                .lock()
+                .map_err(|_| FormatError::InvalidIndex("writer fd cache poisoned".into()))?;
+            if let Some(existing) = cache.files.get(&shard_id) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let shard_path = self
+            .temp_dir
+            .join("shards")
+            .join(format!("s{:06}.bin", shard_id));
+        let opened =
+            Arc::new(File::open(&shard_path).map_err(|e| FormatError::io(&shard_path, e))?);
+        let mut cache = self
+            .read_fd_cache
+            .lock()
+            .map_err(|_| FormatError::InvalidIndex("writer fd cache poisoned".into()))?;
+        if let Some(existing) = cache.files.get(&shard_id) {
+            return Ok(Arc::clone(existing));
+        }
+        while cache.order.len() >= MAX_CACHED_WRITER_READ_FDS {
+            if let Some(evict) = cache.order.pop_front() {
+                cache.files.remove(&evict);
+            }
+        }
+        cache.order.push_back(shard_id);
+        cache.files.insert(shard_id, Arc::clone(&opened));
+        Ok(opened)
+    }
+
     pub fn finish(
         mut self,
         histograms: &[Vec<u64>],
@@ -281,6 +337,10 @@ impl PackageWriter {
             ));
         }
         self.start_new_shard()?;
+        self.read_fd_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let shard_count = self.current_shard_id;
         self.manifest.shard_count = shard_count;
 
@@ -362,6 +422,10 @@ impl PackageWriter {
 impl Drop for PackageWriter {
     fn drop(&mut self) {
         self.current_shard_writer = None;
+        self.read_fd_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.temp_dir.exists() {
             let _ = fs::remove_dir_all(&self.temp_dir);
         }

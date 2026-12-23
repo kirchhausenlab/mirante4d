@@ -128,7 +128,7 @@ pub fn calibrate_channels(
             .unwrap_or("");
         let identity = matches!(
             (native, target_type),
-            ("u8" | "i8/u8", IntensityType::U8) | ("u16", IntensityType::U16)
+            ("u8", IntensityType::U8) | ("u16", IntensityType::U16)
         ) && src_min >= 0.0
             && src_max <= f64::from(target_type.max_value());
 

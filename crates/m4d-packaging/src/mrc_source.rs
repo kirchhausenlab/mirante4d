@@ -39,7 +39,7 @@ impl MrcMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Int8 => "i8/u8",
+            Self::Int8 => "i8",
             Self::Int16 => "i16",
             Self::Float32 => "f32",
             Self::Uint16 => "u16",
@@ -348,7 +348,7 @@ impl MrcSource {
         match hdr.mode {
             MrcMode::Int8 => {
                 for &b in &raw {
-                    out.push(f32::from(b));
+                    out.push(f32::from(b as i8));
                 }
             }
             MrcMode::Int16 => {

@@ -192,7 +192,7 @@ pub fn run_packaging(
     );
 
     let mut intensity_entries: Vec<IntensityEntry> = Vec::new();
-    let mut seg_rows: Vec<(usize, String)> = Vec::new();
+    let mut seg_rows: Vec<(usize, u32, String)> = Vec::new();
     let mut warnings = Vec::new();
     let mut global_ch_idx = 0usize;
 
@@ -266,12 +266,22 @@ pub fn run_packaging(
                 }
             }
             ChannelSourceKind::Segmentation => {
-                let lbl = if !row.cfg.label.trim().is_empty() {
-                    row.cfg.label.trim().to_string()
-                } else {
-                    format!("Segmentation {}", seg_rows.len() + 1)
-                };
-                seg_rows.push((row_idx, lbl));
+                let row_ch_count = row.inspection.channels.len();
+                let custom_lbl = row.cfg.label.trim();
+                for (sub_c, ch) in row.inspection.channels.iter().enumerate() {
+                    let lbl = if !custom_lbl.is_empty() {
+                        if row_ch_count == 1 {
+                            custom_lbl.to_string()
+                        } else {
+                            format!("{custom_lbl} {}", sub_c + 1)
+                        }
+                    } else if row_ch_count > 1 && !ch.label.trim().is_empty() {
+                        ch.label.trim().to_string()
+                    } else {
+                        format!("Segmentation {}", seg_rows.len() + 1)
+                    };
+                    seg_rows.push((row_idx, sub_c as u32, lbl));
+                }
             }
         }
     }
@@ -296,7 +306,7 @@ pub fn run_packaging(
     let packaged_segmentations: Vec<PackagedSegmentationInfo> = seg_rows
         .iter()
         .enumerate()
-        .map(|(i, (_, lbl))| PackagedSegmentationInfo {
+        .map(|(i, (_, _, lbl))| PackagedSegmentationInfo {
             label: lbl.clone(),
             relative_path: format!("labels/seg_{i}.sqlite"),
         })
@@ -328,6 +338,7 @@ pub fn run_packaging(
         u64::from(timepoint_count) * (intensity_entries.len() as u64) + (seg_rows.len() as u64);
     let hist_len = config.target_intensity.histogram_bins();
     let mut global_histograms = vec![vec![0u64; hist_len]; intensity_entries.len()];
+    let mut nonfinite_counts = vec![0u64; intensity_entries.len()];
     let mut used_mode_b = false;
     let mut done_vols = 0u64;
 
@@ -369,6 +380,7 @@ pub fn run_packaging(
                 },
             )?;
             used_mode_b |= stats.used_mode_b;
+            nonfinite_counts[out_c] += stats.nonfinite_replacements;
             for (dst, &cnt) in global_histograms[out_c].iter_mut().zip(&stats.histogram) {
                 *dst += cnt;
             }
@@ -376,14 +388,24 @@ pub fn run_packaging(
         }
     }
 
-    for (seg_idx, (r_idx, seg_label)) in seg_rows.iter().enumerate() {
+    for (out_c, &count) in nonfinite_counts.iter().enumerate() {
+        if count > 0 {
+            warnings.push(PackagingWarning::NonfiniteReplacements {
+                channel: intensity_entries[out_c].label.clone(),
+                count,
+            });
+        }
+    }
+
+    for (seg_idx, (r_idx, src_c, seg_label)) in seg_rows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(PackagingError::Cancelled);
         }
+        let frac = 0.15 + 0.80 * (done_vols as f32 / total_vols.max(1) as f32);
         emit_progress(
             progress,
             PackagingPhase::Building,
-            0.90,
+            frac,
             done_vols,
             total_vols,
             start_time,
@@ -397,6 +419,7 @@ pub fn run_packaging(
             &PackagedSegSpec {
                 db_path: &db_path,
                 label_name: seg_label,
+                src_c: *src_c,
                 dims: first_dims,
                 levels: &levels,
                 target_timepoints: timepoint_count,

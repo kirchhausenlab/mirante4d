@@ -221,6 +221,8 @@ fn tiff_export_sanitizes_base_name_and_atomic_saves_overwrite_cleanly() {
     let stack_path = dir.path().join("stack.tif");
     fs::write(&stack_path, b"stale").unwrap();
     export_labels_tiff_16bit(&mut seg, ch.id, 0, &stack_path).unwrap();
+    let stack_hdr = fs::read(&stack_path).unwrap();
+    assert_eq!(u16::from_le_bytes([stack_hdr[2], stack_hdr[3]]), 42);
     let mut stack_dec = Decoder::new(File::open(&stack_path).unwrap()).unwrap();
     stack_dec.seek_to_image(2).unwrap();
     match stack_dec.read_image().unwrap() {

@@ -3,11 +3,13 @@ use crate::labels::{LABEL_CHUNK_DIM, LabelChunkKey, SegmentationStore};
 use m4d_format::os::sync_parent_dir;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
-use tiff::encoder::TiffEncoder;
 use tiff::encoder::colortype::Gray16;
+use tiff::encoder::{TiffEncoder, TiffKind, TiffKindBig, TiffKindStandard};
+
+const BIGTIFF_THRESHOLD_BYTES: u64 = 3_500_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TiffExportLayout {
@@ -34,22 +36,22 @@ pub fn export_labels_tiff_16bit(
         .map(|k| [k.bx, k.by, k.bz])
         .collect();
 
+    let estimated_bytes = u64::from(nx)
+        .saturating_mul(u64::from(ny))
+        .saturating_mul(u64::from(nz))
+        .saturating_mul(2)
+        .saturating_add(u64::from(nz).saturating_mul(512));
     let mut tmp = NamedTempFile::new_in(parent).map_err(|e| AnnotationError::io(parent, e))?;
     {
         let mut bw = BufWriter::new(tmp.as_file_mut());
-        {
-            let mut enc =
-                TiffEncoder::new(&mut bw).map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-
-            let mut plane = vec![0u16; (nx as usize) * (ny as usize)];
-            for z in 0..nz {
-                fill_label_plane(store, channel_id, t, z, &occupied, &mut plane)?;
-                let img = enc
-                    .new_image::<Gray16>(nx, ny)
-                    .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-                img.write_data(&plane)
-                    .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-            }
+        if estimated_bytes > BIGTIFF_THRESHOLD_BYTES {
+            write_label_stack::<_, TiffKindBig>(
+                &mut bw, store, channel_id, t, nx, ny, nz, &occupied,
+            )?;
+        } else {
+            write_label_stack::<_, TiffKindStandard>(
+                &mut bw, store, channel_id, t, nx, ny, nz, &occupied,
+            )?;
         }
         bw.flush()
             .map_err(|e| AnnotationError::io(destination, e))?;
@@ -119,6 +121,46 @@ pub fn export_labels_tiff_range(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_label_stack<W: Write + Seek, K: TiffKind>(
+    writer: &mut W,
+    store: &mut SegmentationStore,
+    channel_id: u32,
+    t: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    occupied: &HashSet<[u32; 3]>,
+) -> Result<(), AnnotationError> {
+    let mut enc = TiffEncoder::<_, K>::new_generic(writer)
+        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+    let mut plane = vec![0u16; (nx as usize) * (ny as usize)];
+    for z in 0..nz {
+        fill_label_plane(store, channel_id, t, z, occupied, &mut plane)?;
+        let img = enc
+            .new_image::<Gray16>(nx, ny)
+            .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+        img.write_data(&plane)
+            .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn write_single_plane<W: Write + Seek, K: TiffKind>(
+    writer: &mut W,
+    nx: u32,
+    ny: u32,
+    plane: &[u16],
+) -> Result<(), AnnotationError> {
+    let mut enc = TiffEncoder::<_, K>::new_generic(writer)
+        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+    let img = enc
+        .new_image::<Gray16>(nx, ny)
+        .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+    img.write_data(plane)
+        .map_err(|e| AnnotationError::Tiff(e.to_string()))
+}
+
 fn write_single_plane_tiff_atomic(
     dir: &Path,
     destination: &Path,
@@ -126,17 +168,17 @@ fn write_single_plane_tiff_atomic(
     ny: u32,
     plane: &[u16],
 ) -> Result<(), AnnotationError> {
+    let estimated_bytes = u64::from(nx)
+        .saturating_mul(u64::from(ny))
+        .saturating_mul(2)
+        .saturating_add(512);
     let mut tmp = NamedTempFile::new_in(dir).map_err(|e| AnnotationError::io(dir, e))?;
     {
         let mut bw = BufWriter::new(tmp.as_file_mut());
-        {
-            let mut enc =
-                TiffEncoder::new(&mut bw).map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-            let img = enc
-                .new_image::<Gray16>(nx, ny)
-                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
-            img.write_data(plane)
-                .map_err(|e| AnnotationError::Tiff(e.to_string()))?;
+        if estimated_bytes > BIGTIFF_THRESHOLD_BYTES {
+            write_single_plane::<_, TiffKindBig>(&mut bw, nx, ny, plane)?;
+        } else {
+            write_single_plane::<_, TiffKindStandard>(&mut bw, nx, ny, plane)?;
         }
         bw.flush()
             .map_err(|e| AnnotationError::io(destination, e))?;

@@ -1,5 +1,8 @@
 use crate::error::PackagingError;
-use crate::tiff_meta::{SingleFileSpec, build_single_file_layout, parse_description_hints};
+use crate::tiff_band::read_band_from_decoder;
+use crate::tiff_meta::{
+    SingleFileSpec, TiffResolution, build_single_file_layout, parse_description_hints,
+};
 use m4d_format::{IntensityType, PhysicalUnit};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -18,6 +21,7 @@ pub enum TiffSampleType {
     I8,
     U16,
     I16,
+    F16,
     F32,
 }
 
@@ -28,6 +32,7 @@ impl TiffSampleType {
             Self::I8 => "i8",
             Self::U16 => "u16",
             Self::I16 => "i16",
+            Self::F16 => "f16",
             Self::F32 => "f32",
         }
     }
@@ -35,7 +40,7 @@ impl TiffSampleType {
     pub fn recommended_intensity(self) -> IntensityType {
         match self {
             Self::U8 | Self::I8 => IntensityType::U8,
-            Self::U16 | Self::I16 | Self::F32 => IntensityType::U16,
+            Self::U16 | Self::I16 | Self::F16 | Self::F32 => IntensityType::U16,
         }
     }
 }
@@ -220,10 +225,10 @@ impl TiffSource {
         }
         let sample_type = detect_sample_type(&mut dec, first_path)?;
         let desc = dec.get_tag_ascii_string(Tag::ImageDescription).ok();
-        let x_res = read_tiff_resolution_um(&mut dec, Tag::XResolution);
-        let y_res = read_tiff_resolution_um(&mut dec, Tag::YResolution);
+        let x_res = read_tiff_resolution(&mut dec, Tag::XResolution);
+        let y_res = read_tiff_resolution(&mut dec, Tag::YResolution);
 
-        let pages_first = count_ifds(&mut dec);
+        let pages_first = count_ifds(&mut dec, first_path)?;
         if pages_first == 0 {
             return Err(PackagingError::Tiff {
                 path: first_path.clone(),
@@ -264,7 +269,7 @@ impl TiffSource {
                     message: format!("dimension mismatch ({w}x{h} != {width}x{height})"),
                 });
             }
-            per_file_pages.push(count_ifds(&mut d));
+            per_file_pages.push(count_ifds(&mut d, p)?);
         }
 
         let uniform_pages = per_file_pages.iter().all(|&n| n == pages_first);
@@ -307,11 +312,19 @@ impl TiffSource {
                 path: first_path.clone(),
                 message: "TIFF sequence length overflow".into(),
             })?;
+            let z_faster_than_c = hints
+                .dimension_order
+                .as_deref()
+                .is_some_and(|ord| matches!(ord, "XYZCT" | "XYZTC" | "XYTZC"));
             let mut map = Vec::with_capacity((nt as usize) * (c as usize) * (z as usize));
             for t in 0..nt {
                 for ch in 0..c {
                     for zi in 0..z {
-                        let ifd = (zi * c + ch) as usize;
+                        let ifd = if z_faster_than_c {
+                            (ch * z + zi) as usize
+                        } else {
+                            (zi * c + ch) as usize
+                        };
                         map.push(TiffPlaneRef {
                             file_idx: t as usize,
                             ifd_idx: ifd,
@@ -352,7 +365,7 @@ impl TiffSource {
         &self.metadata
     }
 
-    pub fn read_plane_f32(&self, t: u32, c: u32, z: u32) -> Result<Vec<f32>, PackagingError> {
+    fn plane_ref(&self, t: u32, c: u32, z: u32) -> Result<&TiffPlaneRef, PackagingError> {
         if t >= self.metadata.timepoint_count
             || c >= self.metadata.channel_count
             || z >= self.metadata.dimensions_xyz[2]
@@ -370,30 +383,25 @@ impl TiffSource {
         let nc = self.metadata.channel_count as usize;
         let nz = self.metadata.dimensions_xyz[2] as usize;
         let idx = ((t as usize) * nc + (c as usize)) * nz + (z as usize);
-        let pref = &self.plane_map[idx];
+        Ok(&self.plane_map[idx])
+    }
+
+    fn with_decoder<T>(
+        &self,
+        pref: &TiffPlaneRef,
+        f: impl FnOnce(&mut Decoder<BufReader<File>>, &Path) -> Result<T, PackagingError>,
+    ) -> Result<T, PackagingError> {
         let path = &self.files[pref.file_idx];
         let target_ifd = pref.ifd_idx;
-
-        let expected_pixels = (self.metadata.dimensions_xyz[0] as usize)
-            .checked_mul(self.metadata.dimensions_xyz[1] as usize)
-            .ok_or_else(|| PackagingError::Tiff {
-                path: path.clone(),
-                message: "plane pixel count overflow".into(),
-            })?;
-
-        let decoded = if self.pages_per_file <= 1 {
+        if self.pages_per_file <= 1 {
             let _permit = self.decoder_pool.acquire_slot();
             let mut dec = open_decoder(path)?;
-            let result = dec.read_image().map_err(|e| PackagingError::Tiff {
-                path: path.clone(),
-                message: e.to_string(),
-            })?;
-            decode_result_to_f32(result, path)?
+            f(&mut dec, path)
         } else {
             let (permit, mut dec, cur_ifd) =
                 self.decoder_pool
                     .checkout_multipage(pref.file_idx, path, target_ifd)?;
-            let read_res = (|| -> Result<DecodingResult, PackagingError> {
+            let res = (|| -> Result<T, PackagingError> {
                 if cur_ifd != target_ifd {
                     dec.seek_to_image(target_ifd)
                         .map_err(|e| PackagingError::Tiff {
@@ -401,24 +409,41 @@ impl TiffSource {
                             message: e.to_string(),
                         })?;
                 }
-                dec.read_image().map_err(|e| PackagingError::Tiff {
-                    path: path.clone(),
-                    message: e.to_string(),
-                })
+                f(&mut dec, path)
             })();
-            match read_res {
-                Ok(result) => {
+            match res {
+                Ok(val) => {
                     self.decoder_pool
                         .release_multipage(permit, pref.file_idx, dec, target_ifd);
-                    decode_result_to_f32(result, path)?
+                    Ok(val)
                 }
                 Err(err) => {
                     drop(dec);
                     drop(permit);
-                    return Err(err);
+                    Err(err)
                 }
             }
-        };
+        }
+    }
+
+    pub fn read_plane_f32(&self, t: u32, c: u32, z: u32) -> Result<Vec<f32>, PackagingError> {
+        let pref = self.plane_ref(t, c, z)?;
+        let path = &self.files[pref.file_idx];
+        let target_ifd = pref.ifd_idx;
+        let expected_pixels = (self.metadata.dimensions_xyz[0] as usize)
+            .checked_mul(self.metadata.dimensions_xyz[1] as usize)
+            .ok_or_else(|| PackagingError::Tiff {
+                path: path.clone(),
+                message: "plane pixel count overflow".into(),
+            })?;
+
+        let result = self.with_decoder(pref, |dec, p| {
+            dec.read_image().map_err(|e| PackagingError::Tiff {
+                path: p.to_path_buf(),
+                message: e.to_string(),
+            })
+        })?;
+        let decoded = decode_result_to_f32(result, path)?;
         if decoded.len() != expected_pixels {
             return Err(PackagingError::Tiff {
                 path: path.clone(),
@@ -441,18 +466,24 @@ impl TiffSource {
         y_start: u32,
         y_end: u32,
     ) -> Result<Vec<f32>, PackagingError> {
-        let height = self.metadata.dimensions_xyz[1];
+        let [width, height, _] = self.metadata.dimensions_xyz;
         if y_start > y_end || y_end > height {
             return Err(PackagingError::Tiff {
                 path: self.files[0].clone(),
                 message: format!("invalid y band {y_start}..{y_end} for height {height}"),
             });
         }
-        let full = self.read_plane_f32(t, c, z)?;
-        let w = self.metadata.dimensions_xyz[0] as usize;
-        let s = (y_start as usize) * w;
-        let e = (y_end as usize) * w;
-        Ok(full[s..e].to_vec())
+        let pref = self.plane_ref(t, c, z)?;
+        if y_start == y_end {
+            return Ok(Vec::new());
+        }
+        if y_start == 0 && y_end == height {
+            return self.read_plane_f32(t, c, z);
+        }
+        let target_ifd = pref.ifd_idx;
+        self.with_decoder(pref, |dec, p| {
+            read_band_from_decoder(dec, p, width, height, target_ifd, y_start, y_end)
+        })
     }
 }
 
@@ -466,16 +497,20 @@ fn open_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, PackagingError>
     Ok(dec)
 }
 
-fn count_ifds(dec: &mut Decoder<BufReader<File>>) -> usize {
+fn count_ifds(dec: &mut Decoder<BufReader<File>>, path: &Path) -> Result<usize, PackagingError> {
     let mut n = 1usize;
     while dec.more_images() {
-        if dec.next_image().is_err() {
-            break;
-        }
+        dec.next_image().map_err(|e| PackagingError::Tiff {
+            path: path.to_path_buf(),
+            message: format!("corrupt TIFF IFD chain after page {n}: {e}"),
+        })?;
         n += 1;
     }
-    let _ = dec.seek_to_image(0);
-    n
+    dec.seek_to_image(0).map_err(|e| PackagingError::Tiff {
+        path: path.to_path_buf(),
+        message: format!("failed seeking back to first TIFF page: {e}"),
+    })?;
+    Ok(n)
 }
 
 fn detect_sample_type(
@@ -493,10 +528,10 @@ fn detect_sample_type(
         } else {
             TiffSampleType::U8
         }),
-        tiff::ColorType::Gray(16) => Ok(if sample_fmt == 2 {
-            TiffSampleType::I16
-        } else {
-            TiffSampleType::U16
+        tiff::ColorType::Gray(16) => Ok(match sample_fmt {
+            2 => TiffSampleType::I16,
+            3 => TiffSampleType::F16,
+            _ => TiffSampleType::U16,
         }),
         tiff::ColorType::Gray(32) if sample_fmt == 3 => Ok(TiffSampleType::F32),
         other => Err(PackagingError::Tiff {
@@ -506,12 +541,16 @@ fn detect_sample_type(
     }
 }
 
-fn decode_result_to_f32(res: DecodingResult, path: &Path) -> Result<Vec<f32>, PackagingError> {
+pub(crate) fn decode_result_to_f32(
+    res: DecodingResult,
+    path: &Path,
+) -> Result<Vec<f32>, PackagingError> {
     match res {
         DecodingResult::U8(v) => Ok(v.into_iter().map(f32::from).collect()),
         DecodingResult::I8(v) => Ok(v.into_iter().map(f32::from).collect()),
         DecodingResult::U16(v) => Ok(v.into_iter().map(f32::from).collect()),
         DecodingResult::I16(v) => Ok(v.into_iter().map(f32::from).collect()),
+        DecodingResult::F16(v) => Ok(v.into_iter().map(f32::from).collect()),
         DecodingResult::F32(v) => Ok(v),
         _ => Err(PackagingError::Tiff {
             path: path.to_path_buf(),
@@ -520,7 +559,7 @@ fn decode_result_to_f32(res: DecodingResult, path: &Path) -> Result<Vec<f32>, Pa
     }
 }
 
-fn read_tiff_resolution_um(dec: &mut Decoder<BufReader<File>>, tag: Tag) -> Option<f64> {
+fn read_tiff_resolution(dec: &mut Decoder<BufReader<File>>, tag: Tag) -> Option<TiffResolution> {
     let val = dec.get_tag(tag).ok()?;
     let px_per_unit = match val {
         tiff::decoder::ifd::Value::Rational(num, den) if den > 0 => f64::from(num) / f64::from(den),
@@ -530,9 +569,12 @@ fn read_tiff_resolution_um(dec: &mut Decoder<BufReader<File>>, tag: Tag) -> Opti
         return None;
     }
     let unit = dec.get_tag_u32(Tag::ResolutionUnit).unwrap_or(1);
-    match unit {
-        2 => Some(25_400.0 / px_per_unit),
-        3 => Some(10_000.0 / px_per_unit),
-        _ => Some(1.0 / px_per_unit),
-    }
+    let (value, unit_is_um) = match unit {
+        2 => (25_400.0 / px_per_unit, true),
+        3 => (10_000.0 / px_per_unit, true),
+        _ => (1.0 / px_per_unit, false),
+    };
+    value
+        .is_finite()
+        .then_some(TiffResolution { value, unit_is_um })
 }

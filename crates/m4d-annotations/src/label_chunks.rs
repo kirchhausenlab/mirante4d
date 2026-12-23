@@ -186,6 +186,21 @@ impl SegmentationStore {
         step_label: &str,
         modified_chunks: HashMap<LabelChunkKey, Vec<u16>>,
     ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
+        self.apply_l0_edits_inner(Some(step_label), modified_chunks)
+    }
+
+    pub fn write_l0_chunks_no_undo(
+        &mut self,
+        modified_chunks: HashMap<LabelChunkKey, Vec<u16>>,
+    ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
+        self.apply_l0_edits_inner(None, modified_chunks)
+    }
+
+    fn apply_l0_edits_inner(
+        &mut self,
+        step_label: Option<&str>,
+        modified_chunks: HashMap<LabelChunkKey, Vec<u16>>,
+    ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
         if modified_chunks.is_empty() {
             return Ok(Vec::new());
         }
@@ -204,7 +219,12 @@ impl SegmentationStore {
             }
         }
 
-        let mut deltas = Vec::with_capacity(modified_chunks.len());
+        let record_undo = step_label.is_some();
+        let mut deltas = if record_undo {
+            Vec::with_capacity(modified_chunks.len())
+        } else {
+            Vec::new()
+        };
         let mut l0_keys = Vec::with_capacity(modified_chunks.len());
         let mut staged: HashMap<LabelChunkKey, Vec<u16>> =
             HashMap::with_capacity(modified_chunks.len());
@@ -230,7 +250,9 @@ impl SegmentationStore {
                     continue;
                 }
                 write_raw_blob_tx(&tx, key, after.as_deref())?;
-                deltas.push(ChunkDelta { key, before, after });
+                if record_undo {
+                    deltas.push(ChunkDelta { key, before, after });
+                }
                 l0_keys.push(key);
                 touched_channels.insert(key.channel);
                 staged.insert(key, voxels);
@@ -251,8 +273,10 @@ impl SegmentationStore {
         for ch in touched_channels {
             self.dirty_channels.insert(ch);
         }
-        if !deltas.is_empty() {
-            self.undo.push(SegUndoStep::new(step_label, deltas));
+        if let Some(label) = step_label
+            && !deltas.is_empty()
+        {
+            self.undo.push(SegUndoStep::new(label, deltas));
         }
         Ok(all_dirty)
     }

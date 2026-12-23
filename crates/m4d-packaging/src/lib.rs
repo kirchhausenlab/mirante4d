@@ -1,13 +1,16 @@
 mod background;
+mod background_dilate;
 mod background_flood;
 mod calibration;
 mod error;
 mod hierarchy;
+mod hierarchy_coarse;
 mod mrc_source;
 mod pipeline;
 mod pipeline_seg;
 mod pipeline_types;
 mod source;
+mod tiff_band;
 mod tiff_meta;
 mod tiff_source;
 

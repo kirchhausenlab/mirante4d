@@ -1,19 +1,20 @@
 use crate::background::{BrickBackgroundMask, MaskBrickKind};
 use crate::calibration::ChannelCalibration;
 use crate::error::PackagingError;
+use crate::hierarchy_coarse::build_coarse_level;
 use crate::source::SourceDataset;
 use m4d_format::{
-    BRICK_CORE_DIM, BRICK_MASK_WORDS, BRICK_PAYLOAD_DIM, BRICK_PAYLOAD_VOXELS, BrickData, BrickKey,
+    BRICK_CORE_DIM, BRICK_MASK_WORDS, BRICK_PAYLOAD_DIM, BRICK_PAYLOAD_VOXELS, BrickKey,
     EncodedBrickKind, EncodedBrickPayload, IntensityType, LevelInfo, PackageWriter,
     encode_brick_u8, encode_brick_u16, encode_masked_brick_u8, encode_masked_brick_u16,
 };
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct LevelBuildStats {
     pub histogram: Vec<u64>,
     pub used_mode_b: bool,
+    pub nonfinite_replacements: u64,
 }
 
 pub(crate) struct HierarchyBuildParams<'a> {
@@ -37,12 +38,16 @@ pub(crate) fn build_volume_hierarchy(
     params: &HierarchyBuildParams<'_>,
 ) -> Result<LevelBuildStats, PackagingError> {
     let [nx, ny, _nz] = source.dimensions_xyz();
-    let bpp = params.target_type.bytes_per_voxel() as u64;
-    let mode_a_slab_bytes = u64::from(nx) * u64::from(ny) * 66 * bpp;
+    let track_validity = !params.bg_mask.is_empty() || params.remove_nonfinite;
+    let voxel_bytes = if track_validity { 7u64 } else { 6u64 };
+    let mode_a_slab_bytes = u64::from(nx)
+        .saturating_mul(u64::from(ny))
+        .saturating_mul(u64::from(BRICK_PAYLOAD_DIM))
+        .saturating_mul(voxel_bytes);
     let use_mode_b = params.force_mode_b
         || mode_a_slab_bytes > (params.ram_budget_bytes / 4).max(32 * 1024 * 1024);
 
-    let histogram = build_l0_bricks(source, writer, params, use_mode_b)?;
+    let (histogram, nonfinite_replacements) = build_l0_bricks(source, writer, params, use_mode_b)?;
 
     writer.flush_current_shard()?;
 
@@ -57,10 +62,11 @@ pub(crate) fn build_volume_hierarchy(
     Ok(LevelBuildStats {
         histogram,
         used_mode_b: use_mode_b,
+        nonfinite_replacements,
     })
 }
 
-fn push_pull_fill_66(payload: &mut [u16], valid_66: &[bool]) {
+pub(crate) fn push_pull_fill_66(payload: &mut [u16], valid_66: &[bool]) {
     let dim = BRICK_PAYLOAD_DIM as usize;
     let dim2 = dim * dim;
     let mut pass1_vals = payload.to_vec();
@@ -142,7 +148,7 @@ fn push_pull_fill_66(payload: &mut [u16], valid_66: &[bool]) {
     }
 }
 
-fn encode_payload(
+pub(crate) fn encode_payload(
     target_type: IntensityType,
     payload: &[u16],
     valid_mask: Option<&[u32; BRICK_MASK_WORDS]>,
@@ -163,7 +169,7 @@ fn encode_payload(
     Ok(enc)
 }
 
-fn build_clamped_core_mask(
+pub(crate) fn build_clamped_core_mask(
     valid_66: &[bool],
     lim_x: u32,
     lim_y: u32,
@@ -196,7 +202,7 @@ fn build_clamped_core_mask(
     (mask, valid_in_bounds)
 }
 
-fn void_payload() -> EncodedBrickPayload {
+pub(crate) fn void_payload() -> EncodedBrickPayload {
     EncodedBrickPayload {
         kind: EncodedBrickKind::Void,
         bytes: None,
@@ -210,7 +216,7 @@ fn build_l0_bricks(
     writer: &mut PackageWriter,
     params: &HierarchyBuildParams<'_>,
     use_mode_b: bool,
-) -> Result<Vec<u64>, PackagingError> {
+) -> Result<(Vec<u64>, u64), PackagingError> {
     let HierarchyBuildParams {
         t,
         src_c,
@@ -219,6 +225,8 @@ fn build_l0_bricks(
         target_type,
         bg_mask,
         remove_nonfinite,
+        ram_budget_bytes,
+        force_mode_b,
         zstd_level,
         cancel,
         ..
@@ -232,9 +240,23 @@ fn build_l0_bricks(
         IntensityType::U16 => 65536,
     };
     let mut histogram = vec![0u64; hist_len];
+    let mut nonfinite_replacements = 0u64;
 
-    let y_band_bricks = if use_mode_b { 1u32 } else { gy.max(1) };
     let track_validity = !bg_mask.is_empty() || remove_nonfinite;
+    let y_band_bricks = if force_mode_b {
+        1u32
+    } else if use_mode_b {
+        let slab_budget = (ram_budget_bytes / 4).max(32 * 1024 * 1024);
+        let voxel_bytes = if track_validity { 7u64 } else { 6u64 };
+        let bytes_per_brick_row = u64::from(nx)
+            .saturating_mul(u64::from(BRICK_CORE_DIM))
+            .saturating_mul(u64::from(BRICK_PAYLOAD_DIM))
+            .saturating_mul(voxel_bytes)
+            .max(1);
+        ((slab_budget / bytes_per_brick_row) as u32).clamp(1, gy.max(1))
+    } else {
+        gy.max(1)
+    };
 
     for bz in 0..gz {
         if cancel.load(Ordering::Relaxed) {
@@ -279,6 +301,7 @@ fn build_l0_bricks(
                 voxels: Vec<u16>,
                 valid: Option<Vec<bool>>,
                 any_invalid: bool,
+                nonfinite_core_replacements: u64,
             }
 
             let planes_q: Vec<QuantizedPlane> = (0..z_count)
@@ -292,9 +315,11 @@ fn build_l0_bricks(
                     let mut q = Vec::with_capacity(band.len());
                     let mut valid_buf = track_validity.then(|| Vec::with_capacity(band.len()));
                     let mut any_invalid = false;
+                    let mut nonfinite_core_replacements = 0u64;
                     let bg_active = !bg_mask.is_empty();
                     for ly in 0..band_h {
                         let gy_i = y_read_start + ly as u32;
+                        let in_y_core = gy_i >= y_core_start && gy_i < y_core_end;
                         let row = &band[ly * (nx as usize)..(ly + 1) * (nx as usize)];
                         for (gx_i, &v) in row.iter().enumerate() {
                             let is_masked = (bg_active
@@ -307,6 +332,9 @@ fn build_l0_bricks(
                                 any_invalid = true;
                                 q.push(0);
                             } else {
+                                if !v.is_finite() && in_y_core {
+                                    nonfinite_core_replacements += 1;
+                                }
                                 let val = match target_type {
                                     IntensityType::U8 => u16::from(cal.quantize_u8(v)),
                                     IntensityType::U16 => cal.quantize_u16(v),
@@ -319,6 +347,7 @@ fn build_l0_bricks(
                         voxels: q,
                         valid: valid_buf,
                         any_invalid,
+                        nonfinite_core_replacements,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -327,6 +356,7 @@ fn build_l0_bricks(
 
             for gz_i in z_core_start..z_core_end {
                 let pq = &planes_q[(gz_i - z_read_start) as usize];
+                nonfinite_replacements += pq.nonfinite_core_replacements;
                 let plane = &pq.voxels;
                 let vbuf = &pq.valid;
                 for gy_i in y_core_start..y_core_end {
@@ -452,194 +482,5 @@ fn build_l0_bricks(
         }
     }
 
-    Ok(histogram)
-}
-
-fn build_coarse_level(
-    writer: &mut PackageWriter,
-    params: &HierarchyBuildParams<'_>,
-    lod: usize,
-) -> Result<(), PackagingError> {
-    let HierarchyBuildParams {
-        levels,
-        t,
-        dst_c: c,
-        target_type,
-        zstd_level,
-        cancel,
-        ..
-    } = *params;
-    let prev = &levels[lod - 1];
-    let cur = &levels[lod];
-    let ratio = [
-        (cur.scale_xyz[0] / prev.scale_xyz[0]).max(1),
-        (cur.scale_xyz[1] / prev.scale_xyz[1]).max(1),
-        (cur.scale_xyz[2] / prev.scale_xyz[2]).max(1),
-    ];
-    let [pnx, pny, pnz] = prev.dimensions_xyz;
-    let [cnx, cny, cnz] = cur.dimensions_xyz;
-    let prev_grid = prev.brick_grid_xyz();
-    let cur_grid = cur.brick_grid_xyz();
-    let prev_lod = (lod - 1) as u32;
-
-    let coords: Vec<(u32, u32, u32)> = (0..cur_grid[2])
-        .flat_map(|bz| {
-            (0..cur_grid[1]).flat_map(move |by| (0..cur_grid[0]).map(move |bx| (bx, by, bz)))
-        })
-        .collect();
-
-    let encoded: Vec<(BrickKey, EncodedBrickPayload)> = coords
-        .par_iter()
-        .map(|&(bx, by, bz)| -> Result<_, PackagingError> {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(PackagingError::Cancelled);
-            }
-            let key = BrickKey {
-                t,
-                c,
-                lod: lod as u32,
-                bx,
-                by,
-                bz,
-            };
-            let mut local_cache: HashMap<[u32; 3], BrickData> = HashMap::new();
-            let cx_lo = (bx * BRICK_CORE_DIM).saturating_sub(1);
-            let cx_hi = (bx * BRICK_CORE_DIM + BRICK_CORE_DIM).min(cnx - 1);
-            let cy_lo = (by * BRICK_CORE_DIM).saturating_sub(1);
-            let cy_hi = (by * BRICK_CORE_DIM + BRICK_CORE_DIM).min(cny - 1);
-            let cz_lo = (bz * BRICK_CORE_DIM).saturating_sub(1);
-            let cz_hi = (bz * BRICK_CORE_DIM + BRICK_CORE_DIM).min(cnz - 1);
-            let pbx0 = ((cx_lo * ratio[0]) / BRICK_CORE_DIM).min(prev_grid[0] - 1);
-            let pbx1 = (((cx_hi * ratio[0] + ratio[0] - 1).min(pnx - 1)) / BRICK_CORE_DIM)
-                .min(prev_grid[0] - 1);
-            let pby0 = ((cy_lo * ratio[1]) / BRICK_CORE_DIM).min(prev_grid[1] - 1);
-            let pby1 = (((cy_hi * ratio[1] + ratio[1] - 1).min(pny - 1)) / BRICK_CORE_DIM)
-                .min(prev_grid[1] - 1);
-            let pbz0 = ((cz_lo * ratio[2]) / BRICK_CORE_DIM).min(prev_grid[2] - 1);
-            let pbz1 = (((cz_hi * ratio[2] + ratio[2] - 1).min(pnz - 1)) / BRICK_CORE_DIM)
-                .min(prev_grid[2] - 1);
-            let mut any_non_void_child = false;
-            for pbz in pbz0..=pbz1 {
-                for pby in pby0..=pby1 {
-                    for pbx in pbx0..=pbx1 {
-                        let data = writer.read_written_brick(BrickKey {
-                            t,
-                            c,
-                            lod: prev_lod,
-                            bx: pbx,
-                            by: pby,
-                            bz: pbz,
-                        })?;
-                        if !matches!(data, BrickData::Void) {
-                            any_non_void_child = true;
-                        }
-                        local_cache.insert([pbx, pby, pbz], data);
-                    }
-                }
-            }
-            if !any_non_void_child {
-                return Ok((key, void_payload()));
-            }
-            let mut payload = vec![0u16; BRICK_PAYLOAD_VOXELS];
-            let mut valid_66 = vec![true; BRICK_PAYLOAD_VOXELS];
-            let mut any_invalid_66 = false;
-
-            for lz in 0..BRICK_PAYLOAD_DIM {
-                let cz = ((bz * BRICK_CORE_DIM) as i64 + i64::from(lz) - 1)
-                    .clamp(0, i64::from(cnz - 1)) as u32;
-                let pz0 = cz * ratio[2];
-                let pz1 = (pz0 + ratio[2]).min(pnz);
-                for ly in 0..BRICK_PAYLOAD_DIM {
-                    let cy = ((by * BRICK_CORE_DIM) as i64 + i64::from(ly) - 1)
-                        .clamp(0, i64::from(cny - 1)) as u32;
-                    let py0 = cy * ratio[1];
-                    let py1 = (py0 + ratio[1]).min(pny);
-                    let dst_row = ((lz * BRICK_PAYLOAD_DIM + ly) * BRICK_PAYLOAD_DIM) as usize;
-                    for lx in 0..BRICK_PAYLOAD_DIM {
-                        let cx = ((bx * BRICK_CORE_DIM) as i64 + i64::from(lx) - 1)
-                            .clamp(0, i64::from(cnx - 1)) as u32;
-                        let px0 = cx * ratio[0];
-                        let px1 = (px0 + ratio[0]).min(pnx);
-                        let mut sum = 0u64;
-                        let mut valid_count = 0u64;
-                        let mut total_count = 0u64;
-                        for pz in pz0..pz1 {
-                            let pbz = (pz / BRICK_CORE_DIM).min(prev_grid[2] - 1);
-                            let pc_z = pz % BRICK_CORE_DIM;
-                            let plz = pc_z as usize + 1;
-                            for py in py0..py1 {
-                                let pby = (py / BRICK_CORE_DIM).min(prev_grid[1] - 1);
-                                let pc_y = py % BRICK_CORE_DIM;
-                                let ply = pc_y as usize + 1;
-                                for px in px0..px1 {
-                                    let pbx = (px / BRICK_CORE_DIM).min(prev_grid[0] - 1);
-                                    let pc_x = px % BRICK_CORE_DIM;
-                                    let plx = pc_x as usize + 1;
-                                    total_count += 1;
-                                    let bdata = match local_cache.entry([pbx, pby, pbz]) {
-                                        std::collections::hash_map::Entry::Occupied(o) => {
-                                            o.into_mut()
-                                        }
-                                        std::collections::hash_map::Entry::Vacant(v) => {
-                                            let data = writer.read_written_brick(BrickKey {
-                                                t,
-                                                c,
-                                                lod: prev_lod,
-                                                bx: pbx,
-                                                by: pby,
-                                                bz: pbz,
-                                            })?;
-                                            v.insert(data)
-                                        }
-                                    };
-                                    if !bdata.is_core_voxel_valid(pc_x, pc_y, pc_z) {
-                                        continue;
-                                    }
-                                    let idx = (plz * 66 + ply) * 66 + plx;
-                                    let sample = match bdata {
-                                        BrickData::Void => continue,
-                                        BrickData::Constant(v) => u64::from(*v),
-                                        BrickData::U8 { voxels, .. } => u64::from(voxels[idx]),
-                                        BrickData::U16 { voxels, .. } => u64::from(voxels[idx]),
-                                    };
-                                    sum += sample;
-                                    valid_count += 1;
-                                }
-                            }
-                        }
-                        if valid_count > 0 && valid_count * 2 >= total_count {
-                            payload[dst_row + lx as usize] =
-                                ((sum + valid_count / 2) / valid_count) as u16;
-                        } else {
-                            payload[dst_row + lx as usize] = 0;
-                            valid_66[dst_row + lx as usize] = false;
-                            any_invalid_66 = true;
-                        }
-                    }
-                }
-            }
-
-            if !any_invalid_66 {
-                let enc = encode_payload(target_type, &payload, None, zstd_level)?;
-                return Ok((key, enc));
-            }
-            let lim_x = cnx.saturating_sub(bx * BRICK_CORE_DIM).min(BRICK_CORE_DIM);
-            let lim_y = cny.saturating_sub(by * BRICK_CORE_DIM).min(BRICK_CORE_DIM);
-            let lim_z = cnz.saturating_sub(bz * BRICK_CORE_DIM).min(BRICK_CORE_DIM);
-            let (core_mask, valid_in_bounds) =
-                build_clamped_core_mask(&valid_66, lim_x, lim_y, lim_z);
-            if valid_in_bounds == 0 {
-                return Ok((key, void_payload()));
-            }
-            push_pull_fill_66(&mut payload, &valid_66);
-            let enc = encode_payload(target_type, &payload, Some(&core_mask), zstd_level)?;
-            Ok((key, enc))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (key, enc) in encoded {
-        writer.write_encoded_brick(key, &enc)?;
-    }
-
-    Ok(())
+    Ok((histogram, nonfinite_replacements))
 }

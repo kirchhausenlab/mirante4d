@@ -2,20 +2,27 @@ use crate::error::PackagingError;
 use crate::tiff_source::{TiffMetadata, TiffPlaneRef, TiffSampleType};
 use m4d_format::PhysicalUnit;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TiffResolution {
+    pub value: f64,
+    pub unit_is_um: bool,
+}
+
 pub(crate) struct SingleFileSpec<'a> {
     pub width: u32,
     pub height: u32,
     pub total_pages: usize,
     pub sample_type: TiffSampleType,
     pub desc: Option<&'a str>,
-    pub x_res: Option<f64>,
-    pub y_res: Option<f64>,
+    pub x_res: Option<TiffResolution>,
+    pub y_res: Option<TiffResolution>,
 }
 
 #[derive(Default)]
 pub(crate) struct DescriptionHints {
     pub channels: Option<u32>,
     pub slices: Option<u32>,
+    pub dimension_order: Option<String>,
     pub spacing: Option<[f64; 3]>,
     pub unit: Option<PhysicalUnit>,
     pub time_step: Option<f64>,
@@ -37,10 +44,12 @@ pub(crate) fn build_single_file_layout(
         .map_err(|_| PackagingError::InvalidConfig("TIFF page count overflow".into()))?;
     let (size_c, size_z, size_t, order) = if let Some(d) = spec.desc {
         if d.contains("<OME") || d.contains("<Pixels") {
-            let c = extract_xml_u32(d, "SizeC").unwrap_or(1).max(1);
-            let z = extract_xml_u32(d, "SizeZ").unwrap_or(1).max(1);
-            let t = extract_xml_u32(d, "SizeT").unwrap_or(1).max(1);
-            let ord = extract_xml_attr(d, "DimensionOrder").unwrap_or_else(|| "XYZCT".to_string());
+            let pixels = first_xml_element(d, "Pixels").unwrap_or(d);
+            let c = extract_xml_u32(pixels, "SizeC").unwrap_or(1).max(1);
+            let z = extract_xml_u32(pixels, "SizeZ").unwrap_or(1).max(1);
+            let t = extract_xml_u32(pixels, "SizeT").unwrap_or(1).max(1);
+            let ord =
+                extract_xml_attr(pixels, "DimensionOrder").unwrap_or_else(|| "XYZCT".to_string());
             let prod = (c as usize)
                 .checked_mul(z as usize)
                 .and_then(|v| v.checked_mul(t as usize));
@@ -117,34 +126,61 @@ pub(crate) fn build_single_file_layout(
 
 pub(crate) fn parse_description_hints(
     desc: Option<&str>,
-    x_res: Option<f64>,
-    y_res: Option<f64>,
+    x_res: Option<TiffResolution>,
+    y_res: Option<TiffResolution>,
 ) -> DescriptionHints {
     let Some(d) = desc else {
         return DescriptionHints::default();
     };
     if d.contains("<OME") || d.contains("<Pixels") {
-        let channels = extract_xml_u32(d, "SizeC");
-        let slices = extract_xml_u32(d, "SizeZ");
-        let px = extract_xml_f64(d, "PhysicalSizeX");
-        let py = extract_xml_f64(d, "PhysicalSizeY");
-        let pz = extract_xml_f64(d, "PhysicalSizeZ");
-        let ux = extract_xml_attr(d, "PhysicalSizeXUnit");
-        let unit = ux.as_deref().and_then(parse_unit_str);
-        let mult = unit_to_um_multiplier(ux.as_deref());
-        let spacing = match (px, py, pz) {
-            (Some(x), Some(y), Some(z)) if x > 0.0 && y > 0.0 && z > 0.0 => {
-                Some([x * mult, y * mult, z * mult])
+        let pixels = first_xml_element(d, "Pixels").unwrap_or(d);
+        let channels = extract_xml_u32(pixels, "SizeC");
+        let slices = extract_xml_u32(pixels, "SizeZ");
+        let dimension_order =
+            extract_xml_attr(pixels, "DimensionOrder").or_else(|| Some("XYZCT".to_string()));
+        let px = extract_xml_f64(pixels, "PhysicalSizeX");
+        let py = extract_xml_f64(pixels, "PhysicalSizeY");
+        let pz = extract_xml_f64(pixels, "PhysicalSizeZ");
+        let ux = extract_xml_attr(pixels, "PhysicalSizeXUnit");
+        let uy = extract_xml_attr(pixels, "PhysicalSizeYUnit");
+        let uz = extract_xml_attr(pixels, "PhysicalSizeZUnit");
+        let unit = ux
+            .as_deref()
+            .and_then(parse_unit_str)
+            .or_else(|| uy.as_deref().and_then(parse_unit_str))
+            .or_else(|| uz.as_deref().and_then(parse_unit_str));
+        let mx = unit_to_um_multiplier_opt(ux.as_deref());
+        let my = unit_to_um_multiplier_opt(uy.as_deref());
+        let mz = unit_to_um_multiplier_opt(uz.as_deref());
+        let spacing = match (px, py, pz, mx, my, mz) {
+            (Some(x), Some(y), Some(z), Some(mx), Some(my), Some(mz))
+                if x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+                    && x > 0.0
+                    && y > 0.0
+                    && z > 0.0 =>
+            {
+                let sp = [x * mx, y * my, z * mz];
+                sp.iter().all(|v| v.is_finite() && *v > 0.0).then_some(sp)
             }
             _ => None,
         };
-        let time_step = extract_xml_f64(d, "TimeIncrement").filter(|&v| v > 0.0);
+        let dt_unit = extract_xml_attr(pixels, "TimeIncrementUnit");
+        let dt_mult = time_unit_to_seconds(dt_unit.as_deref());
+        let time_step = extract_xml_f64(pixels, "TimeIncrement")
+            .map(|v| v * dt_mult)
+            .filter(|&v| v.is_finite() && v > 0.0);
         let labels = extract_ome_channel_names(d);
         return DescriptionHints {
             channels,
             slices,
+            dimension_order,
             spacing,
-            unit: unit.or(Some(PhysicalUnit::Micrometer)),
+            unit: spacing
+                .is_some()
+                .then_some(unit.unwrap_or(PhysicalUnit::Micrometer))
+                .or(unit),
             time_step,
             labels,
         };
@@ -153,17 +189,39 @@ pub(crate) fn parse_description_hints(
         let channels = extract_kv_u32(d, "channels");
         let slices = extract_kv_u32(d, "slices");
         let sz = extract_kv_f64(d, "spacing");
-        let time_step = extract_kv_f64(d, "finterval").filter(|&v| v > 0.0);
+        let time_step = extract_kv_f64(d, "finterval").filter(|&v| v.is_finite() && v > 0.0);
         let unit_str = extract_kv_str(d, "unit");
         let unit = unit_str.as_deref().and_then(parse_unit_str);
-        let mult = unit_to_um_multiplier(unit_str.as_deref());
-        let spacing = match (x_res, y_res, sz) {
-            (Some(x), Some(y), Some(z)) if x > 0.0 && y > 0.0 && z > 0.0 => Some([x, y, z * mult]),
+        let mult_opt = unit_to_um_multiplier_opt(unit_str.as_deref());
+        let spacing = match (x_res, y_res, sz, mult_opt) {
+            (Some(rx), Some(ry), Some(z), Some(mult))
+                if rx.value.is_finite()
+                    && ry.value.is_finite()
+                    && z.is_finite()
+                    && rx.value > 0.0
+                    && ry.value > 0.0
+                    && z > 0.0 =>
+            {
+                let x_um = if rx.unit_is_um {
+                    rx.value
+                } else {
+                    rx.value * mult
+                };
+                let y_um = if ry.unit_is_um {
+                    ry.value
+                } else {
+                    ry.value * mult
+                };
+                let z_um = z * mult;
+                let sp = [x_um, y_um, z_um];
+                sp.iter().all(|v| v.is_finite() && *v > 0.0).then_some(sp)
+            }
             _ => None,
         };
         return DescriptionHints {
             channels,
             slices,
+            dimension_order: Some("XYCZT".to_string()),
             spacing,
             unit,
             time_step,
@@ -173,11 +231,56 @@ pub(crate) fn parse_description_hints(
     DescriptionHints::default()
 }
 
+fn first_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let mut offset = 0usize;
+    let needle = format!("<{tag}");
+    while let Some(rel) = xml[offset..].find(&needle) {
+        let start = offset + rel;
+        let after = start + needle.len();
+        let boundary_ok = xml
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if boundary_ok {
+            let end = xml[after..].find('>')?;
+            return Some(&xml[start..after + end]);
+        }
+        offset = after;
+    }
+    None
+}
+
 fn extract_xml_attr(xml: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = xml.find(&needle)? + needle.len();
-    let end = xml[start..].find('"')?;
-    Some(xml[start..start + end].to_string())
+    let bytes = xml.as_bytes();
+    let needle = name.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = xml[offset..].find(name) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0 || {
+            let prev = bytes[pos - 1];
+            prev.is_ascii_whitespace() || prev == b'<'
+        };
+        let mut cursor = pos + needle.len();
+        if boundary_ok {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'=' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                    let quote = bytes[cursor] as char;
+                    let val_start = cursor + 1;
+                    let end = xml[val_start..].find(quote)?;
+                    return Some(xml[val_start..val_start + end].to_string());
+                }
+            }
+        }
+        offset = pos + needle.len();
+    }
+    None
 }
 
 fn extract_xml_u32(xml: &str, name: &str) -> Option<u32> {
@@ -226,20 +329,54 @@ fn extract_kv_f64(text: &str, key: &str) -> Option<f64> {
 }
 
 fn parse_unit_str(raw: &str) -> Option<PhysicalUnit> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "nm" | "nanometer" | "nanometers" => Some(PhysicalUnit::Nanometer),
-        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" => {
-            Some(PhysicalUnit::Micrometer)
+    match raw.trim().to_lowercase().as_str() {
+        "å" | "Å" | "angstrom" | "angstroms" | "a" => Some(PhysicalUnit::Angstrom),
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => {
+            Some(PhysicalUnit::Nanometer)
         }
-        "mm" | "millimeter" | "millimeters" => Some(PhysicalUnit::Millimeter),
+        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre"
+        | "micrometres" => Some(PhysicalUnit::Micrometer),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => {
+            Some(PhysicalUnit::Millimeter)
+        }
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => {
+            Some(PhysicalUnit::Centimeter)
+        }
         _ => None,
     }
 }
 
-fn unit_to_um_multiplier(raw: Option<&str>) -> f64 {
-    match raw.and_then(parse_unit_str) {
-        Some(PhysicalUnit::Nanometer) => 1e-3,
-        Some(PhysicalUnit::Millimeter) => 1e3,
+fn unit_to_um_multiplier_opt(raw: Option<&str>) -> Option<f64> {
+    let Some(s) = raw else {
+        return Some(1.0);
+    };
+    if matches!(
+        s.trim().to_lowercase().as_str(),
+        "m" | "meter" | "meters" | "metre" | "metres"
+    ) {
+        return Some(1e6);
+    }
+    match parse_unit_str(s)? {
+        PhysicalUnit::Angstrom => Some(1e-4),
+        PhysicalUnit::Nanometer => Some(1e-3),
+        PhysicalUnit::Micrometer => Some(1.0),
+        PhysicalUnit::Millimeter => Some(1e3),
+        PhysicalUnit::Centimeter => Some(1e4),
+    }
+}
+
+fn time_unit_to_seconds(raw: Option<&str>) -> f64 {
+    let Some(s) = raw else {
+        return 1.0;
+    };
+    match s.trim().to_lowercase().as_str() {
+        "ps" | "picosecond" | "picoseconds" => 1e-12,
+        "ns" | "nanosecond" | "nanoseconds" => 1e-9,
+        "us" | "µs" | "μs" | "microsecond" | "microseconds" => 1e-6,
+        "ms" | "millisecond" | "milliseconds" => 1e-3,
+        "s" | "sec" | "second" | "seconds" => 1.0,
+        "min" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hour" | "hours" => 3600.0,
         _ => 1.0,
     }
 }

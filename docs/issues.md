@@ -1,6 +1,6 @@
 # Open Issues
 
-Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), and Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
+Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening), and Milestone 3 (`I-11`, `I-12`, and `I-19` packaging) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
 
 ## Summary
 
@@ -10,15 +10,12 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 | **I-06** | **P1** | `m4d-render` | Calling `Buffer::unmap()` after `map_async` error panics in `wgpu` (`BufferAccessError::NotMapped`) |
 | **I-09** | **P1** | `m4d-viewer` / `m4d-app` | Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import, and residency prefetch |
 | **I-10** | **P1** | `m4d-app` | `egui` keyboard zoom misaligns hit-testing; 2D/3D viewports render at 1× logical points on HiDPI |
-| **I-11** | **P1** | `m4d-packaging` | Large-volume packaging OOMs across 3 phases and Mode B re-decodes full TIFF planes `gy`× per Z-slice |
-| **I-12** | **P1** | `m4d-packaging` / `m4d-annotations` | ImageJ XY spacing 1000× off, OME unit/order gaps, MRC Mode 0 `Int8` decoded as `u8`, 4 GiB Classic TIFF export cap |
 | **I-13** | **P1** | `m4d-vr` | 2-hand grab 180° flip, clipped virtual keyboard, overlay channel starvation, incomplete `PoseInput` finiteness checks |
 | **I-14** | **P1** | `m4d-vr` (LAN security) | 64 MiB default WS message allocation (1 GiB LAN DoS), unbounded `event_tx`, per-connection-only PIN throttling |
 | **I-17** | **P1** | `m4d-annotations` | `MorphOp::Close`/`Erode`/`Open` erase volume borders / 2D stacks, violate `A ⊆ Close(A)`, and freeze the UI thread synchronously |
 | **I-15** | **P2** | `m4d-vr` (receiver / TLS) | Passthrough AR negotiation bugs, HEVC Level 4.0 ceiling, WebGL2 resource leaks, IPv6 URL/SAN & cert-churn bugs |
 | **I-16** | **P2** | `m4d-render` (shaders / picking) | ISO lighting `NaN`, track sphere behind-camera depth wrap, `JitterMode::PerSample` hit offset, anisotropic label normals, `>12` LOD OOB, 64-probe hash cap |
 | **I-18** | **P2** | `m4d-viewer` / `m4d-app` | Tracks undo dangling `active_track_id` spin, minimized `0×0` config clobber, hidden decode errors, HardSwap black flash, swallowed errors |
-| **I-19** | **P2** | `m4d-packaging` | TIFF truncation/`f16`, missing `NonfiniteReplacements` warning, multi-channel seg drop, flood-fill bugs |
 | **I-20** | **P3** | Workspace-wide | Minor UX, validation, and robustness edge cases |
 
 ---
@@ -49,26 +46,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 - **Fix & Perf/Regression Guardrails:**
   - **Picking & calibration invariant:** Keep `[full_w, full_h]` in **logical egui points** for all UI overlays, picking, focus handles, scale bars, and brush cursors — scaling `full_w`/`full_h` to physical pixels breaks 2D/3D scale bar calibration and brush cursor size by 2× in `viewer_overlays.rs` and halves track pick radii in `viewer_input.rs`. Multiply **only** `out.viewports` (`[px_w, px_h]`, clamped to `gpu.capabilities.max_texture_dimension_2d`) by `pixels_per_point`.
   - **3D raymarching regression trap:** Scaling `Volume3D` by `2×` means **4× fragment rays**, **4× RGBA8+depth VRAM**, and up to **8× brick demand** (1 LOD finer). Scale 2D slices at native DPI, and benchmark `Volume3D` HiDPI scaling with `m4d-bench` plus HiDPI-aware interactive `motion_scale`.
-
-### I-11: Large-volume packaging OOMs and Mode B `gy`× TIFF re-decoding
-- **Locations:** `crates/m4d-packaging/src/tiff_source.rs:436–456`, `crates/m4d-packaging/src/hierarchy.rs:236–292, 485–642`, `crates/m4d-packaging/src/background_flood.rs:108–123`, `crates/m4d-packaging/src/pipeline_seg.rs:49–95`, `crates/m4d-format/src/package.rs:506`
-- **Details:**
-  - `TiffSource::read_band_f32` decodes the full 2D plane on every Mode B Y-band call (`gy`× redundant decompression across Rayon workers, defeating Mode B's memory cap).
-  - `build_mask_for_volume` loads up to 64 full `f32` Z-planes concurrently; `build_coarse_level` buffers every encoded brick of a coarse level in memory (and calls uncached `File::open` per child brick); `write_packaged_segmentation` buffers all non-zero chunks for a 3D timepoint in one `HashMap`.
-- **Fix & Perf Guardrails:**
-  - `tiff 0.11.3` supports partial strip/tile reads (`chunk_dimensions()`, `chunk_data_dimensions()`, `read_chunk`). Use it for multi-strip/tiled TIFFs (note: `ChunkType::Tile` returns `(tile_w, tile_h)` tiles with `tiles_across = width.div_ceil(tile_w)` chunks per tile-row and smaller edge tiles, not full-width strips; bounds-check `chunk_index` because `chunk_dimensions()`/`chunk_data_dimensions()` unwrap internally), **and** compute `y_band_bricks` dynamically from `ram_budget_bytes` instead of hardcoding `1` (`hierarchy.rs:236`) because single-strip ImageJ/Fiji TIFFs still decode the full plane per `read_chunk(0)`.
-  - Stream `build_mask_for_volume` (bounded concurrent Z-planes or plane-by-plane compact bitmask), `build_coarse_level` (Z-slab streaming + cached shard `File` handles in `PackageWriter` + slab-local child-brick cache), and `write_packaged_segmentation` (flush per `bz` slab when `z % 64 == 63 || z + 1 == nz`).
-
-### I-12: Microscopy source metadata, channel-order, MRC `Int8`, and 4 GiB TIFF export bugs
-- **Locations:** `crates/m4d-packaging/src/tiff_meta.rs:126–163, 228–245`, `crates/m4d-packaging/src/tiff_source.rs:290–323, 523–538`, `crates/m4d-packaging/src/mrc_source.rs:348–353`, `crates/m4d-annotations/src/export_tiff.rs:41–52`
-- **Details:**
-  - ImageJ TIFFs with `ResolutionUnit = 1` scale only Z (`[x, y, z * mult]`), leaving XY off by 1000× for `nm`/`mm`; `parse_unit_str`/`unit_to_um_multiplier` omit `Å`/`angstrom`/`cm`/`m`; OME-TIFF applies `PhysicalSizeXUnit` to Y/Z and ignores `TimeIncrementUnit` (`ps`/`ns`/`us`/`ms`/`s`/`min`/`h`); both OME and ImageJ (`tiff_meta.rs:136, 141, 156, 161`) check `> 0.0` without `.is_finite()`.
-  - Multi-file multi-page TIFF sequences hardcode `XYCZT` (`zi * c + ch`), ignoring OME `DimensionOrder`.
-  - `MrcMode::Int8` (MRC2014 Mode 0, signed `i8`) decodes bytes as unsigned `u8`.
-  - `export_labels_tiff_16bit` uses uncompressed Classic 32-bit TIFF (`TiffEncoder::new`), overflowing 32-bit offsets above 4 GiB.
-- **Fix Guardrails:**
-  - **Double-scaling trap:** `read_tiff_resolution_um` already converts `ResolutionUnit == 2` (inch) and `3` (cm) to `µm`; pass unit provenance so XY is multiplied by `mult` **only** when `ResolutionUnit == 1`.
-  - Size-gate `TiffEncoder::new_big()` (e.g. estimated size `> 3.5 GiB`) so smaller stacks remain Classic TIFF compatible with older Fiji/ImageJ plugins.
 
 ### I-13: VR 2-hand grab 180° flip, clipped keyboard, overlay starvation & `PoseInput` finiteness
 - **Locations:** `crates/m4d-vr/src/rig.rs:405–422`, `crates/m4d-vr/src/menu/mod.rs:311–316`, `crates/m4d-app/src/vr_ui.rs:402–405`, `crates/m4d-vr/src/lib.rs:329–333, 600–610`, `crates/m4d-vr/src/lan/server.rs:218–222, 425`, `crates/m4d-vr/src/lan/protocol.rs:78–135`, `crates/m4d-vr/src/input.rs:88–95`, `crates/m4d-vr/src/slice.rs:144–150`
@@ -136,19 +113,13 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
   - **HardSwap black flash (two sites: `residency_gpu.rs:183–189` and `230–237`):** Do **not** remove `renderer.update_page_table(gpu, &[])` — keeping the old page table active while overwriting evicted atlas slots reintroduces P0 GPU brick aliasing/corruption. On desktop, track per-target validity (invalidated on tab/session change, resize, interactive-3D target swap in `app_viewer.rs:264–289`, layout show, and initial open) before skipping panel draws in `session_render.rs:143–145` while `!pub_report.has_published` so stale pixels from another tab, hidden panel, or blank target are never frozen on screen. On VR stereo (which bypasses `session_render.rs`), expose `has_published` on `StereoResidencyReport` (`stereo_session.rs:225–395`) so `controller_frame.rs:90–180` skips `render_and_encode` during HardSwap and holds the last stereo frame.
   - `finish_seg_stroke` SQLite commit errors leave uncommitted voxels in `LabelAtlas` (set `full_sync_needed = true` on error); `resize_atlas_budget` errors (`app_actions.rs:312`) are discarded after persisting `settings.json`; `status_error` is not drawn while the Import Wizard is open.
 
-### I-19: Packaging TIFF & flood-fill boundary gaps
-- **Locations:** `crates/m4d-packaging/src/tiff_source.rs:469–520`, `crates/m4d-packaging/src/pipeline_types.rs:25`, `crates/m4d-packaging/src/pipeline_seg.rs:60`, `crates/m4d-packaging/src/background_flood.rs:93–100, 148–150, 220`
-- **Details:**
-  - `count_ifds` silently truncates corrupt TIFFs; `f16` TIFFs (`DecodingResult::F16`) fail mid-packaging; `PackagingWarning::NonfiniteReplacements` is never emitted; multi-channel seg TIFF drops channels `>= 1`.
-  - `background_flood` forces `seed_from_border = true` when interior seeds combine with `remove_nonfinite`, uses hardcoded `1e-4` absolute tolerance (breaks on small normalized floats and large `f32` ULPs), and does not dilate interior non-finite voxels.
-
 ---
 
 ## P3 — Low (Minor Edge Cases & Polish)
 
 ### I-20: Minor cross-crate edge cases
 - **`m4d-app`:** `format_compact_scientific` loops infinitely for `f64 >= 1.795e308` (`intensity_window.rs:129–163`, trivial 2-line guard); `TrackTool::Edit` commits twice per drag (`viewer_input.rs:255, 498`; `viewer_ui.rs:144`); locked track buttons remain enabled (`tracks_ui.rs:193–213`); 2D `ExpandShrink` on empty background still mutates the active label (`viewer_input.rs:451–459`); `default_filtering`/`show_crosshairs` aren't saved back to `config`; releasing Focus drag over floating chrome leaves egui drag temp state until next frame off chrome; `seg_ui.rs:397` hardcodes `"µm"`; `vr_ui.rs:307` displays 0-based timepoints.
-- **`m4d-annotations` / `m4d-packaging` / `m4d-format` / `m4d-vr`:** Store-layer `locked` guard omitted in `delete_label`, `clear_label_at_t`, `delete_track`, and `TracksStore::undo`/`redo`; `append_shard_bytes` leaves dirty buffer on partial error (`package_writer.rs:182–193`); huge `dilation_radius` loops without clamping to grid bounds; `extract_xml_attr` ignores single-quoted XML attributes; `existing_ancestor` probes `/` for relative nonexistent paths (`os.rs:394–402`); `apply_brush_stroke` passes unchanged chunks to `apply_l0_edits`; `zstd-worker.js` caches a trapped WASM instance after `panic = "abort"` and omits `expectedLen <= i32::MAX`.
+- **`m4d-annotations` / `m4d-packaging` / `m4d-format` / `m4d-vr`:** Store-layer `locked` guard omitted in `delete_label`, `clear_label_at_t`, `delete_track`, and `TracksStore::undo`/`redo`; `append_shard_bytes` leaves dirty buffer on partial error (`package_writer.rs:205–216`); `existing_ancestor` probes `/` for relative nonexistent paths (`os.rs:394–402`); `apply_brush_stroke` passes unchanged chunks to `apply_l0_edits`; `zstd-worker.js` caches a trapped WASM instance after `panic = "abort"` and omits `expectedLen <= i32::MAX`.
 
 ---
 
