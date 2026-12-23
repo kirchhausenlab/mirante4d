@@ -1,8 +1,9 @@
 use crate::error::AnnotationError;
 use crate::label_io::{
     advance_meta_at_least_tx, alloc_label_id_tx, alloc_monotonic_u32_tx, ensure_channel_writable,
-    ensure_channel_writable_tx, save_sqlite_atomic, seed_seg_store_meta,
+    ensure_channel_writable_tx, seed_seg_store_meta,
 };
+use crate::sqlite_util::save_sqlite_atomic;
 use crate::undo::SegUndoHistory;
 use m4d_format::{BRICK_CORE_DIM, LevelInfo};
 use rusqlite::{Connection, params};
@@ -515,6 +516,28 @@ impl SegmentationStore {
 
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
         save_sqlite_atomic(&self.conn, destination)
+    }
+
+    pub fn finalize_for_distribution(self) -> Result<(), AnnotationError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(AnnotationError::InvalidInput(
+                "WAL checkpoint remained busy during finalize".into(),
+            ));
+        }
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(AnnotationError::InvalidInput(format!(
+                "expected DELETE journal mode after finalize, got {mode}"
+            )));
+        }
+        self.conn
+            .close()
+            .map_err(|(_, e)| AnnotationError::Sqlite(e))
     }
 }
 

@@ -116,5 +116,9 @@ pub(crate) fn write_packaged_segmentation(
             .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
     }
 
+    store
+        .finalize_for_distribution()
+        .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
+
     Ok(discarded)
 }

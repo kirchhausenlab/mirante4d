@@ -28,7 +28,15 @@ pub fn import_tracks_csv(
     let headers: Vec<String> = reader
         .headers()?
         .iter()
-        .map(|h| h.trim().to_ascii_lowercase())
+        .enumerate()
+        .map(|(i, h)| {
+            let s = if i == 0 {
+                h.trim_start_matches('\u{FEFF}')
+            } else {
+                h
+            };
+            s.trim().to_ascii_lowercase()
+        })
         .collect();
 
     let col_track = find_col(&headers, &["track_id", "trackid", "id"])
@@ -60,10 +68,13 @@ pub fn import_tracks_csv(
         let Ok(y) = rec.get(col_y).unwrap_or("").parse::<f64>() else {
             continue;
         };
-        let z = col_z
-            .and_then(|c| rec.get(c))
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let z = match col_z.and_then(|c| rec.get(c)).map(str::trim) {
+            None | Some("") => 0.0,
+            Some(s) => match s.parse::<f64>() {
+                Ok(v) if v.is_finite() => v,
+                _ => continue,
+            },
+        };
         if !t_f.is_finite()
             || !(0.0..=f64::from(u32::MAX)).contains(&t_f)
             || !x.is_finite()
@@ -118,7 +129,8 @@ pub fn import_tracks_csv(
         let parent_index = tr
             .parent_ext_id
             .as_deref()
-            .and_then(|pid| ext_to_idx.get(pid).copied());
+            .and_then(|pid| ext_to_idx.get(pid).copied())
+            .filter(|&pidx| pidx != idx);
         point_count += tr.points.len();
         track_specs.push(BulkTrackSpec {
             name: tr.name,

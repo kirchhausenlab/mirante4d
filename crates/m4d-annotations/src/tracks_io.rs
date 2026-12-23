@@ -1,8 +1,9 @@
 use crate::error::AnnotationError;
 use crate::label_io::alloc_monotonic_u32_tx;
 use crate::labels::deterministic_label_color;
+use crate::sqlite_util::open_sqlite_readonly;
 use crate::tracks::{TrackChannel, TrackPoint, TrackRecord, TrackUndoOp, TracksStore};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -53,16 +54,7 @@ impl BulkChannelSpec {
 
 impl TracksStore {
     pub fn import_sqlite(&mut self, src_db: &Path) -> Result<Vec<TrackChannel>, AnnotationError> {
-        if !src_db.exists() {
-            return Err(AnnotationError::io(
-                src_db,
-                std::io::Error::new(std::io::ErrorKind::NotFound, "sqlite file not found"),
-            ));
-        }
-        let src_conn = Connection::open_with_flags(
-            src_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let src_conn = open_sqlite_readonly(src_db)?;
         let mut ch_stmt = src_conn.prepare(
             "SELECT id, name, visible, r, g, b, override_color, point_radius, line_width, trail_length, all_past, show_past_centroids
              FROM track_channels ORDER BY id",

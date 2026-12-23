@@ -10,6 +10,7 @@ mod labels;
 mod morphology;
 mod seg_to_tracks;
 mod session;
+mod sqlite_util;
 mod tracks;
 mod tracks_csv;
 mod tracks_io;

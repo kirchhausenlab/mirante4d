@@ -1,6 +1,6 @@
 # Open Issues
 
-Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, and Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
+Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), and Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
 
 ## Summary
 
@@ -8,8 +8,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 | --- | --- | --- | --- |
 | **I-03** | **P2** | `m4d-video-enc` (Windows) | Follow-up: `MediaFoundationEncoder` uses sync MFTs only (no async AMD/Intel HW MFT encode yet) |
 | **I-06** | **P1** | `m4d-render` | Calling `Buffer::unmap()` after `map_async` error panics in `wgpu` (`BufferAccessError::NotMapped`) |
-| **I-07** | **P1** | `m4d-annotations` / `m4d-packaging` | Packaged & exported SQLite DBs remain in WAL mode, failing on read-only/NFS shares |
-| **I-08** | **P1** | `m4d-format` / `m4d-viewer` | Path traversal & symlink escape via unvalidated `Manifest::packaged_segmentations[].relative_path` |
 | **I-09** | **P1** | `m4d-viewer` / `m4d-app` | Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import, and residency prefetch |
 | **I-10** | **P1** | `m4d-app` | `egui` keyboard zoom misaligns hit-testing; 2D/3D viewports render at 1× logical points on HiDPI |
 | **I-11** | **P1** | `m4d-packaging` | Large-volume packaging OOMs across 3 phases and Mode B re-decodes full TIFF planes `gy`× per Z-slice |
@@ -20,7 +18,7 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 | **I-15** | **P2** | `m4d-vr` (receiver / TLS) | Passthrough AR negotiation bugs, HEVC Level 4.0 ceiling, WebGL2 resource leaks, IPv6 URL/SAN & cert-churn bugs |
 | **I-16** | **P2** | `m4d-render` (shaders / picking) | ISO lighting `NaN`, track sphere behind-camera depth wrap, `JitterMode::PerSample` hit offset, anisotropic label normals, `>12` LOD OOB, 64-probe hash cap |
 | **I-18** | **P2** | `m4d-viewer` / `m4d-app` | Tracks undo dangling `active_track_id` spin, minimized `0×0` config clobber, hidden decode errors, HardSwap black flash, swallowed errors |
-| **I-19** | **P2** | `m4d-format` / `m4d-packaging` / `m4d-annotations` | Boundary validation gaps (panics / 1 GiB alloc), CSV BOM/self-parent bugs, TIFF truncation/`f16`, flood-fill bugs, Linux cgroup telemetry bug |
+| **I-19** | **P2** | `m4d-packaging` | TIFF truncation/`f16`, missing `NonfiniteReplacements` warning, multi-channel seg drop, flood-fill bugs |
 | **I-20** | **P3** | Workspace-wide | Minor UX, validation, and robustness edge cases |
 
 ---
@@ -34,19 +32,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
   - `Idle` (`rx.recv()` returned `Ok(Err(_))` or `Err(_)`): **must not** call `unmap()`.
   - `Active` (`get_mapped_range()` returned `Err(_)` after `Ok(Ok(()))`): **must** still call `unmap()`.
   - `Waiting` (`device.poll` returned `Err(_)`): on reused staging rings (`nv12.rs`, `profiler.rs`), check `rx.try_recv()` and call `unmap()` only if `Err(TryRecvError::Empty)` or `Ok(Ok(()))` (never on `Err(TryRecvError::Disconnected)`) so the buffer is not wedged in `Waiting` on the next frame (the local `staging` buffer in `context.rs` drops immediately on return). Note that on device loss, `wgpu-core`'s `device.check_is_valid()` still errors if `unmap()` is called.
-
-### I-07: Packaged and exported SQLite DBs stay in WAL mode, breaking read-only & NFS access
-- **Locations:** `crates/m4d-annotations/src/labels.rs:76–78`, `crates/m4d-annotations/src/label_io.rs:69–103, 434–437`, `crates/m4d-annotations/src/tracks_io.rs:62–65`, `crates/m4d-annotations/src/tracks.rs:657`, `crates/m4d-packaging/src/pipeline_seg.rs:22–119`, `crates/m4d-viewer/src/annotations.rs:289–294`
-- **Details:** `write_packaged_segmentation` creates `.m4d/labels/seg_*.sqlite` in WAL mode without switching back to `DELETE`, and `save_sqlite_atomic` uses `rusqlite::backup::Backup`, which copies page 1 verbatim (retaining WAL header bytes `0x02, 0x02`). `import_sqlite` opens read-only without `immutable=1`, failing when SQLite tries to create/map `-shm` on read-only directories or NFS shares; `annotations.rs:292` silently drops the error (`let _ =`).
-- **Fix & Perf/Data-Loss Guardrails:**
-  - **Keep live session DBs in WAL** (`synchronous = NORMAL`) for interactive brush/undo speed.
-  - Only finalize distribution artifacts: use `VACUUM INTO` (writes a fresh `DELETE`-mode DB without opening WAL on `dst`) or convert in local temp before moving — running `PRAGMA journal_mode = DELETE;` on `tmp_path` inside `destination.parent()` triggers `sqlite3PagerOpenWal`, temporarily creating `-wal`/`-shm` on the destination share and still failing on NFS/FUSE. For packaged segmentations, expose a public finalize method on `SegmentationStore` (`conn` is private) for `pipeline_seg.rs:35` that runs `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;` before drop.
-  - Do **not** unconditionally pass `immutable=1` in `import_sqlite` (silently ignores uncheckpointed `-wal` sidecars on writable user files). Try normal read-only open first; fall back to `OpenFlags::SQLITE_OPEN_URI` with a cross-platform percent-encoded `file:...?immutable=1` URI (handling Windows `file:///C:/...` drives, UNC `file://server/share/...`, and `%`/`?`/`#` encoding) only on read-only/IO error when no non-empty `-wal` sidecar exists. Surface errors from `annotations.rs:292`.
-
-### I-08: Path traversal and symlink escape via `Manifest::packaged_segmentations[].relative_path`
-- **Locations:** `crates/m4d-format/src/manifest.rs:144–147, 171–262`, `crates/m4d-viewer/src/annotations.rs:289–294`
-- **Details:** `Manifest::validate()` does not validate `packaged_segmentations`. `self.package_dir.join(&pseg.relative_path)` replaces `package_dir` on absolute paths and allows `..` traversal or symlink escapes.
-- **Fix Guardrails:** In `Manifest::validate()`, reject empty/blank `label`, backslashes `\`, Windows drive prefixes (`Component::Prefix`), `RootDir`, `CurDir`, and `ParentDir` (require non-empty `Component::Normal(_)` segments, under `labels/` per `docs/format.md`). At load time in `annotations.rs:289–294`, verify `canonicalize()` containment inside `package_dir.canonicalize()` to defeat symlinks.
 
 ### I-09: Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import & prefetch
 - **Locations:** `crates/m4d-viewer/src/session_render.rs:310–317`, `crates/m4d-viewer/src/playback.rs:282`, `crates/m4d-viewer/src/session.rs:140, 567`, `crates/m4d-app/src/app.rs:255–281`, `crates/m4d-app/src/app_viewer.rs:313–317`, `crates/m4d-app/src/app_shell.rs:216–217`, `crates/m4d-app/src/main.rs:54–58, 339–345`
@@ -151,14 +136,11 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
   - **HardSwap black flash (two sites: `residency_gpu.rs:183–189` and `230–237`):** Do **not** remove `renderer.update_page_table(gpu, &[])` — keeping the old page table active while overwriting evicted atlas slots reintroduces P0 GPU brick aliasing/corruption. On desktop, track per-target validity (invalidated on tab/session change, resize, interactive-3D target swap in `app_viewer.rs:264–289`, layout show, and initial open) before skipping panel draws in `session_render.rs:143–145` while `!pub_report.has_published` so stale pixels from another tab, hidden panel, or blank target are never frozen on screen. On VR stereo (which bypasses `session_render.rs`), expose `has_published` on `StereoResidencyReport` (`stereo_session.rs:225–395`) so `controller_frame.rs:90–180` skips `render_and_encode` during HardSwap and holds the last stereo frame.
   - `finish_seg_stroke` SQLite commit errors leave uncommitted voxels in `LabelAtlas` (set `full_sync_needed = true` on error); `resize_atlas_budget` errors (`app_actions.rs:312`) are discarded after persisting `settings.json`; `status_error` is not drawn while the Import Wizard is open.
 
-### I-19: Boundary validation, TIFF/CSV/flood-fill & Linux cgroup telemetry gaps
-- **Locations:** `crates/m4d-format/src/manifest.rs:102–105, 139, 247–260, 340`, `crates/m4d-format/src/package.rs:179, 207`, `crates/m4d-format/src/index.rs:245–256`, `crates/m4d-annotations/src/label_io.rs:503–520`, `crates/m4d-packaging/src/tiff_source.rs:469–520`, `crates/m4d-packaging/src/pipeline_types.rs:25`, `crates/m4d-packaging/src/pipeline_seg.rs:60`, `crates/m4d-annotations/src/tracks_csv.rs:28–32, 63–66, 118–121`, `crates/m4d-packaging/src/background_flood.rs:93–100, 148–150, 220`, `crates/m4d-format/src/os.rs:145–156`, `crates/m4d-format/src/telemetry.rs:196–207`
+### I-19: Packaging TIFF & flood-fill boundary gaps
+- **Locations:** `crates/m4d-packaging/src/tiff_source.rs:469–520`, `crates/m4d-packaging/src/pipeline_types.rs:25`, `crates/m4d-packaging/src/pipeline_seg.rs:60`, `crates/m4d-packaging/src/background_flood.rs:93–100, 148–150, 220`
 - **Details:**
-  - `Manifest::validate()` omits `package_range[0] <= package_range[1]` (panics in `source_to_package`), `dimensions_xyz` overflow (panics in `brick_count`), and `auto_contrast_window` unchecked sum; `PackageReader` allocates up to 1 GiB before checking shard size / max plausible brick size; `IndexReader::open` omits header geometry/shard/kind-3 validation; `SegmentationStore::import_sqlite` doesn't validate `(lod, bx, by, bz)` bounds (allowing `u32` overflow panics).
   - `count_ifds` silently truncates corrupt TIFFs; `f16` TIFFs (`DecodingResult::F16`) fail mid-packaging; `PackagingWarning::NonfiniteReplacements` is never emitted; multi-channel seg TIFF drops channels `>= 1`.
-  - Track CSV import rejects UTF-8 BOM headers, fails on self-parenting root tracks (`parent_id == track_id`), and coerces invalid non-empty `z` text to `0.0` (keep empty `""` as `0.0` for 2D CSVs, reject/skip non-empty invalid text or `NaN`/`Inf`).
   - `background_flood` forces `seed_from_border = true` when interior seeds combine with `remove_nonfinite`, uses hardcoded `1e-4` absolute tolerance (breaks on small normalized floats and large `f32` ULPs), and does not dilate interior non-finite voxels.
-  - Linux cgroup telemetry clamps `available_bytes` to cgroup limits while keeping host `total_bytes`, reporting `host_total - cgroup_avail` as "used" (return `(cgroup_limit, cgroup_avail)` and clamp `total = host_total.min(cgroup_limit)`).
 
 ---
 
@@ -166,13 +148,12 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 
 ### I-20: Minor cross-crate edge cases
 - **`m4d-app`:** `format_compact_scientific` loops infinitely for `f64 >= 1.795e308` (`intensity_window.rs:129–163`, trivial 2-line guard); `TrackTool::Edit` commits twice per drag (`viewer_input.rs:255, 498`; `viewer_ui.rs:144`); locked track buttons remain enabled (`tracks_ui.rs:193–213`); 2D `ExpandShrink` on empty background still mutates the active label (`viewer_input.rs:451–459`); `default_filtering`/`show_crosshairs` aren't saved back to `config`; releasing Focus drag over floating chrome leaves egui drag temp state until next frame off chrome; `seg_ui.rs:397` hardcodes `"µm"`; `vr_ui.rs:307` displays 0-based timepoints.
-- **`m4d-annotations` / `m4d-packaging` / `m4d-format` / `m4d-vr`:** Store-layer `locked` guard omitted in `delete_label`, `clear_label_at_t`, `delete_track`, and `TracksStore::undo`/`redo`; `append_shard_bytes` leaves dirty buffer on partial error (`package.rs:439–450`); huge `dilation_radius` loops without clamping to grid bounds; `extract_xml_attr` ignores single-quoted XML attributes; `existing_ancestor` probes `/` for relative nonexistent paths (`os.rs:394–402`); `apply_brush_stroke` passes unchanged chunks to `apply_l0_edits`; `zstd-worker.js` caches a trapped WASM instance after `panic = "abort"` and omits `expectedLen <= i32::MAX`.
+- **`m4d-annotations` / `m4d-packaging` / `m4d-format` / `m4d-vr`:** Store-layer `locked` guard omitted in `delete_label`, `clear_label_at_t`, `delete_track`, and `TracksStore::undo`/`redo`; `append_shard_bytes` leaves dirty buffer on partial error (`package_writer.rs:182–193`); huge `dilation_radius` loops without clamping to grid bounds; `extract_xml_attr` ignores single-quoted XML attributes; `existing_ancestor` probes `/` for relative nonexistent paths (`os.rs:394–402`); `apply_brush_stroke` passes unchanged chunks to `apply_l0_edits`; `zstd-worker.js` caches a trapped WASM instance after `panic = "abort"` and omits `expectedLen <= i32::MAX`.
 
 ---
 
 ## Cross-Issue Dependencies
 
-- `I-07 ↔ I-08`: Both touch packaged-segmentation loading in `crates/m4d-viewer/src/annotations.rs:289–294`.
 - `I-09 ↔ I-18`: Both touch `app_shell.rs`, `session_render.rs`, and `track_pulse_wait`.
 - `I-10 ↔ I-09 & I-18`: HiDPI `Volume3D` scaling raises raymarch cost and brick pressure, interacting directly with `Mailbox` pacing and HardSwap thresholds.
 - `I-13 ↔ I-14`: Both refactor `crates/m4d-vr/src/lan/server.rs` channel topology (latest-wins `SceneOverlay` outbound + coalesced `PoseInput` / lossless control inbound).

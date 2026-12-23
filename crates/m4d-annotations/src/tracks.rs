@@ -1,6 +1,7 @@
 use crate::error::AnnotationError;
-use crate::label_io::{alloc_monotonic_u32_tx, save_sqlite_atomic, seed_tracks_store_meta};
+use crate::label_io::{alloc_monotonic_u32_tx, seed_tracks_store_meta};
 use crate::labels::deterministic_label_color;
+use crate::sqlite_util::save_sqlite_atomic;
 use crate::tracks_io::{insert_track_row, row_to_track, update_track_row};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

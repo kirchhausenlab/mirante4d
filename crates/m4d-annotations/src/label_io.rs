@@ -3,14 +3,10 @@ use crate::labels::{
     LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, LabelInfo, MAX_LABEL_ID,
     SegmentationChannel, SegmentationStore,
 };
-use m4d_format::os::sync_parent_dir;
-use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use crate::sqlite_util::open_sqlite_readonly;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
-use std::time::Duration;
-use tempfile::NamedTempFile;
 
 pub(crate) fn ensure_channel_writable_tx(
     tx: &Transaction<'_>,
@@ -64,42 +60,6 @@ pub(crate) fn locked_label_ids_tx(
         tx.prepare("SELECT label_id FROM labels WHERE channel_id = ?1 AND locked != 0")?;
     let rows = stmt.query_map(params![channel_id], |r| Ok(r.get::<_, u32>(0)? as u16))?;
     rows.collect::<Result<HashSet<_>, _>>().map_err(Into::into)
-}
-
-pub(crate) fn save_sqlite_atomic(
-    conn: &Connection,
-    destination: &Path,
-) -> Result<(), AnnotationError> {
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
-    let tmp_path = NamedTempFile::new_in(parent)
-        .map_err(|e| AnnotationError::io(parent, e))?
-        .into_temp_path();
-    {
-        let mut dst = Connection::open(&tmp_path)?;
-        {
-            let backup = Backup::new(conn, &mut dst)?;
-            backup.run_to_completion(100, Duration::ZERO, None)?;
-        }
-        dst.close().map_err(|(_, e)| AnnotationError::Sqlite(e))?;
-    }
-    {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|e| AnnotationError::io(&tmp_path, e))?;
-        file.sync_all()
-            .map_err(|e| AnnotationError::io(&tmp_path, e))?;
-    }
-    tmp_path
-        .persist(destination)
-        .map_err(|e| AnnotationError::io(destination, e.error))?;
-    let _ = sync_parent_dir(destination);
-    Ok(())
 }
 
 pub(crate) fn downsample_foreground_into(
@@ -425,16 +385,7 @@ impl SegmentationStore {
         name_override: Option<&str>,
         read_only: bool,
     ) -> Result<Vec<SegmentationChannel>, AnnotationError> {
-        if !src_db.exists() {
-            return Err(AnnotationError::io(
-                src_db,
-                std::io::Error::new(std::io::ErrorKind::NotFound, "sqlite file not found"),
-            ));
-        }
-        let src_conn = Connection::open_with_flags(
-            src_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let src_conn = open_sqlite_readonly(src_db)?;
         let mut ch_stmt =
             src_conn.prepare("SELECT id, name, visible, opacity FROM channels ORDER BY id")?;
         let src_channels: Vec<(u32, String, bool, f32)> = ch_stmt
@@ -514,7 +465,18 @@ impl SegmentationStore {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            for (_, _, _, _, _, data) in &chunks {
+            for &(_, lod, bx, by, bz, ref data) in &chunks {
+                let Some(level) = self.levels.get(lod as usize) else {
+                    return Err(AnnotationError::InvalidInput(format!(
+                        "imported chunk lod {lod} out of bounds"
+                    )));
+                };
+                let grid = level.brick_grid_xyz();
+                if bx >= grid[0] || by >= grid[1] || bz >= grid[2] {
+                    return Err(AnnotationError::InvalidInput(format!(
+                        "imported chunk ({bx},{by},{bz}) out of bounds for lod {lod} grid {grid:?}"
+                    )));
+                }
                 let _ = decode_label_chunk(data)?;
             }
 

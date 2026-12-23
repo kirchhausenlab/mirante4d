@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use tempfile::tempdir;
 
-fn two_level_pyramid(dims: [u32; 3]) -> Vec<LevelInfo> {
+pub(crate) fn two_level_pyramid(dims: [u32; 3]) -> Vec<LevelInfo> {
     vec![
         LevelInfo {
             dimensions_xyz: dims,

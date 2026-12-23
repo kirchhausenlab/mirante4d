@@ -384,6 +384,10 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
     assert_eq!(b1[(4 * 66 + 6) * 66 + 6], 45000);
 
     let seg_db = dest.join(&rdr.manifest().packaged_segmentations[0].relative_path);
+    let seg_bytes = std::fs::read(&seg_db).unwrap();
+    assert_eq!(&seg_bytes[18..20], &[1, 1]);
+    assert!(!seg_db.with_extension("sqlite-wal").exists());
+    assert!(!seg_db.with_extension("sqlite-shm").exists());
     let mut seg_store = SegmentationStore::open(
         &seg_db,
         rdr.manifest().dimensions_xyz,

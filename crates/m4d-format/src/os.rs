@@ -142,13 +142,12 @@ pub fn system_memory() -> MemoryInfo {
         }
     };
     sys.refresh_memory();
-    let total_bytes = sys.total_memory();
+    let mut total_bytes = sys.total_memory();
     let mut available_bytes = sys.available_memory();
     #[cfg(target_os = "linux")]
-    {
-        if let Some(cgroup_avail) = linux_cgroup_available_bytes() {
-            available_bytes = available_bytes.min(cgroup_avail);
-        }
+    if let Some(cg) = linux_cgroup_memory_limits() {
+        total_bytes = total_bytes.min(cg.limit_bytes);
+        available_bytes = available_bytes.min(cg.available_bytes);
     }
     MemoryInfo {
         total_bytes,
@@ -157,10 +156,17 @@ pub fn system_memory() -> MemoryInfo {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_cgroup_available_bytes() -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CgroupMemoryLimits {
+    pub limit_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_cgroup_memory_limits() -> Option<CgroupMemoryLimits> {
     let cgroup_text = fs::read_to_string("/proc/self/cgroup").ok()?;
     let mount_text = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut best: Option<u64> = None;
+    let mut best: Option<CgroupMemoryLimits> = None;
 
     for line in cgroup_text.lines() {
         let mut parts = line.splitn(3, ':');
@@ -168,20 +174,29 @@ pub(crate) fn linux_cgroup_available_bytes() -> Option<u64> {
         let controllers = parts.next()?;
         let rel_path = parts.next()?;
 
-        if id == "0" && controllers.is_empty() {
-            if let Some(root) = find_cgroup_mount(&mount_text, "cgroup2", None)
-                && let Some(avail) = walk_cgroup_v2(&root, rel_path)
-            {
-                best = Some(best.map_or(avail, |prev| prev.min(avail)));
-            }
-        } else if controllers.split(',').any(|c| c == "memory")
-            && let Some(root) = find_cgroup_mount(&mount_text, "cgroup", Some("memory"))
-            && let Some(avail) = walk_cgroup_v1(&root, rel_path)
-        {
-            best = Some(best.map_or(avail, |prev| prev.min(avail)));
+        let found = if id == "0" && controllers.is_empty() {
+            find_cgroup_mount(&mount_text, "cgroup2", None)
+                .and_then(|root| walk_cgroup_v2(&root, rel_path))
+        } else if controllers.split(',').any(|c| c == "memory") {
+            find_cgroup_mount(&mount_text, "cgroup", Some("memory"))
+                .and_then(|root| walk_cgroup_v1(&root, rel_path))
+        } else {
+            None
+        };
+        if let Some(lim) = found {
+            best = Some(match best {
+                None => lim,
+                Some(prev) => CgroupMemoryLimits {
+                    limit_bytes: prev.limit_bytes.min(lim.limit_bytes),
+                    available_bytes: prev.available_bytes.min(lim.available_bytes),
+                },
+            });
         }
     }
-    best
+    best.map(|lim| CgroupMemoryLimits {
+        limit_bytes: lim.limit_bytes,
+        available_bytes: lim.available_bytes.min(lim.limit_bytes),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -233,8 +248,8 @@ fn unescape_mount_path(raw: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn walk_cgroup_v2(root: &Path, rel_path: &str) -> Option<u64> {
-    let mut best: Option<u64> = None;
+fn walk_cgroup_v2(root: &Path, rel_path: &str) -> Option<CgroupMemoryLimits> {
+    let mut best: Option<CgroupMemoryLimits> = None;
     let mut current = root.to_path_buf();
     let trimmed = rel_path.trim_start_matches('/');
     let mut ancestors = vec![current.clone()];
@@ -245,22 +260,31 @@ fn walk_cgroup_v2(root: &Path, rel_path: &str) -> Option<u64> {
         }
     }
     for dir in ancestors {
-        if let Some(limit) = read_cgroup_limit(&dir.join("memory.max"))
-            && let Some(used) = read_u64_file(&dir.join("memory.current"))
-        {
-            let inactive_file =
-                read_stat_key(&dir.join("memory.stat"), "inactive_file").unwrap_or(0);
-            let effective_used = used.saturating_sub(inactive_file);
-            let remaining = limit.saturating_sub(effective_used);
-            best = Some(best.map_or(remaining, |prev| prev.min(remaining)));
+        if let Some(limit) = read_cgroup_limit(&dir.join("memory.max")) {
+            let remaining = read_u64_file(&dir.join("memory.current")).map(|used| {
+                let inactive_file =
+                    read_stat_key(&dir.join("memory.stat"), "inactive_file").unwrap_or(0);
+                limit.saturating_sub(used.saturating_sub(inactive_file))
+            });
+            best = Some(match best {
+                None => CgroupMemoryLimits {
+                    limit_bytes: limit,
+                    available_bytes: remaining.unwrap_or(limit),
+                },
+                Some(prev) => CgroupMemoryLimits {
+                    limit_bytes: prev.limit_bytes.min(limit),
+                    available_bytes: remaining
+                        .map_or(prev.available_bytes, |r| prev.available_bytes.min(r)),
+                },
+            });
         }
     }
     best
 }
 
 #[cfg(target_os = "linux")]
-fn walk_cgroup_v1(root: &Path, rel_path: &str) -> Option<u64> {
-    let mut best: Option<u64> = None;
+fn walk_cgroup_v1(root: &Path, rel_path: &str) -> Option<CgroupMemoryLimits> {
+    let mut best: Option<CgroupMemoryLimits> = None;
     let mut current = root.to_path_buf();
     let trimmed = rel_path.trim_start_matches('/');
     let mut ancestors = vec![current.clone()];
@@ -273,14 +297,24 @@ fn walk_cgroup_v1(root: &Path, rel_path: &str) -> Option<u64> {
     for dir in ancestors {
         if let Some(limit) = read_u64_file(&dir.join("memory.limit_in_bytes"))
             && limit < (1u64 << 60)
-            && let Some(used) = read_u64_file(&dir.join("memory.usage_in_bytes"))
         {
-            let inactive_file = read_stat_key(&dir.join("memory.stat"), "total_inactive_file")
-                .or_else(|| read_stat_key(&dir.join("memory.stat"), "inactive_file"))
-                .unwrap_or(0);
-            let effective_used = used.saturating_sub(inactive_file);
-            let remaining = limit.saturating_sub(effective_used);
-            best = Some(best.map_or(remaining, |prev| prev.min(remaining)));
+            let remaining = read_u64_file(&dir.join("memory.usage_in_bytes")).map(|used| {
+                let inactive_file = read_stat_key(&dir.join("memory.stat"), "total_inactive_file")
+                    .or_else(|| read_stat_key(&dir.join("memory.stat"), "inactive_file"))
+                    .unwrap_or(0);
+                limit.saturating_sub(used.saturating_sub(inactive_file))
+            });
+            best = Some(match best {
+                None => CgroupMemoryLimits {
+                    limit_bytes: limit,
+                    available_bytes: remaining.unwrap_or(limit),
+                },
+                Some(prev) => CgroupMemoryLimits {
+                    limit_bytes: prev.limit_bytes.min(limit),
+                    available_bytes: remaining
+                        .map_or(prev.available_bytes, |r| prev.available_bytes.min(r)),
+                },
+            });
         }
     }
     best

@@ -375,3 +375,239 @@ fn index_reader_rejects_malformed_geometry_duplicate_sections_and_verifies_lazy_
         Err(FormatError::ChecksumMismatch(_))
     ));
 }
+
+#[test]
+fn manifest_index_and_package_reader_reject_traversal_overflow_and_alloc_bombs() {
+    let bad_paths = [
+        "",
+        "../escape.sqlite",
+        "/abs/path.sqlite",
+        "labels\\sub.sqlite",
+        "labels/./a.sqlite",
+        "labels/../a.sqlite",
+        "other/a.sqlite",
+        "C:labels/a.sqlite",
+        "labels/",
+        "labels//a.sqlite",
+    ];
+    for p in bad_paths {
+        let mut m = make_manifest("BadPath", [64, 64, 64], 1);
+        m.packaged_segmentations
+            .push(m4d_format::PackagedSegmentationInfo {
+                label: "Seg".into(),
+                relative_path: p.into(),
+            });
+        assert!(m.validate().is_err(), "path {p:?} should be rejected");
+    }
+    let mut empty_label = make_manifest("EmptyLbl", [64, 64, 64], 1);
+    empty_label
+        .packaged_segmentations
+        .push(m4d_format::PackagedSegmentationInfo {
+            label: "   ".into(),
+            relative_path: "labels/seg_0.sqlite".into(),
+        });
+    assert!(empty_label.validate().is_err());
+
+    let mut inv_pkg = make_manifest("InvPkg", [64, 64, 64], 1);
+    inv_pkg.channels[0].package_range = [200, 100];
+    assert!(inv_pkg.validate().is_err());
+
+    let mut oob_pkg = make_manifest("OobPkg", [64, 64, 64], 1);
+    oob_pkg.intensity_type = IntensityType::U8;
+    oob_pkg.channels[0].package_range = [0, 300];
+    assert!(oob_pkg.validate().is_err());
+
+    let mut ovf = make_manifest("Overflow", [u32::MAX, u32::MAX, u32::MAX], 1);
+    ovf.levels[0].dimensions_xyz = [u32::MAX, u32::MAX, u32::MAX];
+    assert!(ovf.validate().is_err());
+
+    let win = m4d_format::auto_contrast_window(&[u64::MAX, u64::MAX], f64::NAN);
+    assert!(win[0].is_finite() && win[1].is_finite() && win[0] < win[1]);
+
+    let dir = tempdir().unwrap();
+    let bad_geom = dir.path().join("bad_geom.bin");
+    write_raw_v1_index(
+        &bad_geom,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord::constant(0)],
+        }],
+    );
+    let mut geom_bytes = fs::read(&bad_geom).unwrap();
+    geom_bytes[20..22].copy_from_slice(&32u16.to_le_bytes());
+    let hcrc = crc32c::crc32c(&geom_bytes[0..32]);
+    geom_bytes[32..36].copy_from_slice(&hcrc.to_le_bytes());
+    fs::write(&bad_geom, geom_bytes).unwrap();
+    assert!(matches!(
+        IndexReader::open(&bad_geom),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let kind3 = dir.path().join("kind3.bin");
+    write_raw_v1_index(
+        &kind3,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord {
+                shard_id: 0,
+                offset: 0,
+                compressed_len: 3u32 << 30,
+                min_val: 0,
+                max_val: 0,
+            }],
+        }],
+    );
+    assert!(matches!(
+        IndexReader::open(&kind3),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let bad_shard = dir.path().join("bad_shard.bin");
+    write_raw_v1_index(
+        &bad_shard,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord {
+                shard_id: 2,
+                offset: 0,
+                compressed_len: 16,
+                min_val: 0,
+                max_val: 10,
+            }],
+        }],
+    );
+    assert!(matches!(
+        IndexReader::open(&bad_shard),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let pkg_dir = dir.path().join("bomb.m4d");
+    let mut writer =
+        PackageWriter::create(&pkg_dir, make_manifest("Bomb", [64, 64, 64], 1)).unwrap();
+    let mut vox = vec![123u16; BRICK_PAYLOAD_VOXELS];
+    vox[0] = 456;
+    writer
+        .write_brick_u16(
+            BrickKey {
+                t: 0,
+                c: 0,
+                lod: 0,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            },
+            &vox,
+        )
+        .unwrap();
+    let hist = vec![0u64; IntensityType::U16.histogram_bins()];
+    writer.finish(std::slice::from_ref(&hist), true).unwrap();
+
+    let bomb_idx = pkg_dir.join("index.bin");
+    write_raw_v1_index(
+        &bomb_idx,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord {
+                shard_id: 0,
+                offset: 0,
+                compressed_len: 500_000_000,
+                min_val: 0,
+                max_val: 100,
+            }],
+        }],
+    );
+    let rdr = PackageReader::open(&pkg_dir).unwrap();
+    let key0 = BrickKey {
+        t: 0,
+        c: 0,
+        lod: 0,
+        bx: 0,
+        by: 0,
+        bz: 0,
+    };
+    assert!(matches!(rdr.read_brick(key0), Err(FormatError::Codec(_))));
+    assert!(matches!(
+        rdr.read_brick_raw_bytes(key0),
+        Err(FormatError::Codec(_))
+    ));
+
+    let oob_idx = pkg_dir.join("index.bin");
+    write_raw_v1_index(
+        &oob_idx,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord {
+                shard_id: 0,
+                offset: 1024,
+                compressed_len: 128,
+                min_val: 0,
+                max_val: 100,
+            }],
+        }],
+    );
+    let rdr_oob = PackageReader::open(&pkg_dir).unwrap();
+    assert!(matches!(
+        rdr_oob.read_brick(key0),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let mpath = pkg_dir.join("manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&mpath).unwrap()).unwrap();
+    m.shard_count = 2;
+    fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(matches!(
+        PackageReader::open(&pkg_dir),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let zero_boundary = dir.path().join("zero_boundary.bin");
+    write_raw_v1_index(
+        &zero_boundary,
+        &[RawSection {
+            key: (0, 0, 0),
+            grid: [1, 1, 1],
+            records: vec![BrickRecord {
+                shard_id: 0,
+                offset: 0,
+                compressed_len: 2u32 << 30,
+                min_val: 0,
+                max_val: 0,
+            }],
+        }],
+    );
+    assert!(matches!(
+        IndexReader::open(&zero_boundary),
+        Err(FormatError::InvalidIndex(_))
+    ));
+
+    let overlap_idx = dir.path().join("overlap.bin");
+    write_raw_v1_index(
+        &overlap_idx,
+        &[
+            RawSection {
+                key: (0, 0, 0),
+                grid: [1, 1, 1],
+                records: vec![BrickRecord::constant(1)],
+            },
+            RawSection {
+                key: (1, 0, 0),
+                grid: [1, 1, 1],
+                records: vec![BrickRecord::constant(2)],
+            },
+        ],
+    );
+    let mut ov_bytes = fs::read(&overlap_idx).unwrap();
+    let first_off = ov_bytes[36 + 24..36 + 32].to_vec();
+    ov_bytes[36 + 44 + 24..36 + 44 + 32].copy_from_slice(&first_off);
+    rewrite_dir_crc(&mut ov_bytes, 2);
+    fs::write(&overlap_idx, ov_bytes).unwrap();
+    assert!(matches!(
+        IndexReader::open(&overlap_idx),
+        Err(FormatError::InvalidIndex(_))
+    ));
+}

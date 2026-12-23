@@ -1,5 +1,6 @@
 mod focus_and_park;
 mod lod_and_sections;
+mod packaged_seg;
 mod residency;
 mod residency_hardening;
 mod segmentation;

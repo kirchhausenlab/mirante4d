@@ -1,5 +1,7 @@
 use crate::error::FormatError;
+use crate::index::BRICK_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
 use uuid::Uuid;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -99,9 +101,18 @@ impl LevelInfo {
         ]
     }
 
+    pub fn checked_brick_count(&self) -> Option<u64> {
+        let g = self.brick_grid_xyz();
+        u64::from(g[0])
+            .checked_mul(u64::from(g[1]))
+            .and_then(|v| v.checked_mul(u64::from(g[2])))
+    }
+
     pub fn brick_count(&self) -> u64 {
         let g = self.brick_grid_xyz();
-        u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2])
+        u64::from(g[0])
+            .saturating_mul(u64::from(g[1]))
+            .saturating_mul(u64::from(g[2]))
     }
 }
 
@@ -136,7 +147,7 @@ impl ChannelInfo {
             return p0;
         }
         let t = (source_value - s0) / (s1 - s0);
-        (p0 + t * (p1 - p0)).clamp(p0, p1)
+        (p0 + t * (p1 - p0)).clamp(p0.min(p1), p0.max(p1))
     }
 }
 
@@ -165,6 +176,46 @@ pub struct Manifest {
     #[serde(default)]
     pub packaged_segmentations: Vec<PackagedSegmentationInfo>,
     pub shard_count: u32,
+}
+
+pub fn validate_packaged_segmentation_path(relative_path: &str) -> Result<(), FormatError> {
+    if relative_path.is_empty()
+        || relative_path.contains('\0')
+        || relative_path.contains('\\')
+        || relative_path.starts_with('/')
+        || relative_path.ends_with('/')
+        || relative_path.contains("//")
+    {
+        return Err(FormatError::InvalidManifest(format!(
+            "invalid packaged segmentation path '{relative_path}'"
+        )));
+    }
+    let parts: Vec<&str> = relative_path.split('/').collect();
+    if parts.len() < 2 || parts[0] != "labels" {
+        return Err(FormatError::InvalidManifest(format!(
+            "packaged segmentation path must reside under labels/ '{relative_path}'"
+        )));
+    }
+    for seg in &parts {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(FormatError::InvalidManifest(format!(
+                "packaged segmentation path contains invalid segment '{relative_path}'"
+            )));
+        }
+        if seg.contains(':') {
+            return Err(FormatError::InvalidManifest(format!(
+                "packaged segmentation path must not contain drive prefix '{relative_path}'"
+            )));
+        }
+    }
+    for comp in Path::new(relative_path).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(FormatError::InvalidManifest(format!(
+                "packaged segmentation path escapes package root '{relative_path}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Manifest {
@@ -228,6 +279,16 @@ impl Manifest {
                     "level {idx} has zero dimension or scale"
                 )));
             }
+            let Some(brick_count) = level.checked_brick_count() else {
+                return Err(FormatError::InvalidManifest(format!(
+                    "level {idx} brick count overflows u64"
+                )));
+            };
+            if brick_count.checked_mul(BRICK_RECORD_BYTES as u64).is_none() {
+                return Err(FormatError::InvalidManifest(format!(
+                    "level {idx} index byte size overflows u64"
+                )));
+            }
             if idx > 0 {
                 let prev = &self.levels[idx - 1];
                 for axis in 0..3 {
@@ -244,10 +305,29 @@ impl Manifest {
                 "channels must not be empty".to_string(),
             ));
         }
+        if u32::try_from(self.channels.len()).is_err()
+            || usize::try_from(self.timepoint_count)
+                .ok()
+                .and_then(|t| t.checked_mul(self.channels.len()))
+                .and_then(|tc| tc.checked_mul(self.levels.len()))
+                .is_none()
+        {
+            return Err(FormatError::InvalidManifest(
+                "manifest section count overflows".to_string(),
+            ));
+        }
         for (idx, ch) in self.channels.iter().enumerate() {
             if ch.label.trim().is_empty() {
                 return Err(FormatError::InvalidManifest(format!(
                     "channel {idx} label must not be empty"
+                )));
+            }
+            if ch.package_range[0] > ch.package_range[1]
+                || ch.package_range[1] > self.intensity_type.max_value()
+            {
+                return Err(FormatError::InvalidManifest(format!(
+                    "channel {idx} has invalid package_range {:?}",
+                    ch.package_range
                 )));
             }
             if ch.source_range.iter().any(|v| !v.is_finite())
@@ -257,6 +337,21 @@ impl Manifest {
                     "channel {idx} has non-finite range"
                 )));
             }
+            if ch.source_range[0] > ch.source_range[1]
+                || ch.valid_observed_range[0] > ch.valid_observed_range[1]
+            {
+                return Err(FormatError::InvalidManifest(format!(
+                    "channel {idx} has inverted range"
+                )));
+            }
+        }
+        for (idx, pseg) in self.packaged_segmentations.iter().enumerate() {
+            if pseg.label.trim().is_empty() {
+                return Err(FormatError::InvalidManifest(format!(
+                    "packaged segmentation {idx} label must not be empty"
+                )));
+            }
+            validate_packaged_segmentation_path(&pseg.relative_path)?;
         }
         Ok(())
     }
@@ -337,11 +432,15 @@ pub fn auto_contrast_window(histogram: &[u64], clip_fraction: f64) -> [f64; 2] {
     if histogram.is_empty() {
         return [0.0, 1.0];
     }
-    let total: u64 = histogram.iter().sum();
+    let total = histogram.iter().copied().fold(0u64, u64::saturating_add);
     if total == 0 {
         return [0.0, (histogram.len() - 1) as f64];
     }
-    let frac = clip_fraction.clamp(0.0, 0.49);
+    let frac = if clip_fraction.is_finite() {
+        clip_fraction.clamp(0.0, 0.49)
+    } else {
+        0.0
+    };
     let low_target = ((total as f64) * frac).floor() as u64;
     let high_target = ((total as f64) * (1.0 - frac)).ceil() as u64;
     let mut acc = 0u64;

@@ -222,7 +222,6 @@ impl AnnotationBridge {
             &self.manifest.dataset_name,
         )?;
         self.open_stores(dir, true)?;
-        self.init_error = None;
         Ok(())
     }
 
@@ -235,7 +234,6 @@ impl AnnotationBridge {
         let dir = AnnotationSessionDir::recover(&rec)?;
         self.open_stores(dir, false)?;
         self.recoverable.clear();
-        self.init_error = None;
         Ok(())
     }
 
@@ -278,6 +276,7 @@ impl AnnotationBridge {
             active_label_id: Option<u16>,
             active_track_channel: Option<u32>,
             active_track_id: Option<u32>,
+            packaged_errors: Vec<String>,
         }
         let opened = (|| -> Result<OpenedStores, AnnotationError> {
             let mut seg = SegmentationStore::open(
@@ -285,11 +284,45 @@ impl AnnotationBridge {
                 self.manifest.dimensions_xyz,
                 self.manifest.levels.clone(),
             )?;
-            if load_packaged {
-                for pseg in &self.manifest.packaged_segmentations {
-                    let db_path = self.package_dir.join(&pseg.relative_path);
-                    if db_path.exists() {
-                        let _ = seg.import_sqlite(&db_path, Some(&pseg.label), true);
+            let mut packaged_errors = Vec::new();
+            if load_packaged && !self.manifest.packaged_segmentations.is_empty() {
+                match std::fs::canonicalize(&self.package_dir) {
+                    Ok(canon_pkg) => {
+                        for pseg in &self.manifest.packaged_segmentations {
+                            if let Err(err) =
+                                m4d_format::validate_packaged_segmentation_path(&pseg.relative_path)
+                            {
+                                packaged_errors
+                                    .push(format!("packaged segmentation '{}': {err}", pseg.label));
+                                continue;
+                            }
+                            let raw_path = self.package_dir.join(&pseg.relative_path);
+                            let canon_db = match std::fs::canonicalize(&raw_path) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    packaged_errors.push(format!(
+                                        "packaged segmentation '{}' ({}): {err}",
+                                        pseg.label, pseg.relative_path
+                                    ));
+                                    continue;
+                                }
+                            };
+                            if !canon_db.starts_with(&canon_pkg) || !canon_db.is_file() {
+                                packaged_errors.push(format!(
+                                    "packaged segmentation '{}' escapes package directory",
+                                    pseg.label
+                                ));
+                                continue;
+                            }
+                            if let Err(err) = seg.import_sqlite(&canon_db, Some(&pseg.label), true)
+                            {
+                                packaged_errors
+                                    .push(format!("packaged segmentation '{}': {err}", pseg.label));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        packaged_errors.push(format!("failed to resolve package directory: {err}"));
                     }
                 }
             }
@@ -325,6 +358,7 @@ impl AnnotationBridge {
                 active_label_id,
                 active_track_channel,
                 active_track_id,
+                packaged_errors,
             })
         })();
 
@@ -371,6 +405,11 @@ impl AnnotationBridge {
         self.seg = Some(opened.seg);
         self.tracks = Some(opened.tracks);
         self.session_dir = Some(dir);
+        self.init_error = if opened.packaged_errors.is_empty() {
+            None
+        } else {
+            Some(opened.packaged_errors.join("; "))
+        };
         self.palette_dirty = true;
         self.full_sync_needed = true;
         Ok(())

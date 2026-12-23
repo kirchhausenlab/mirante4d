@@ -510,7 +510,9 @@ pub(crate) fn draw_recovery_modal(
                     if ui.button("Recover Latest").clicked() {
                         match session.annotations_mut().recover_session(0) {
                             Ok(()) => {
-                                *status_error = None;
+                                let init_error = session.annotations_mut().take_init_error();
+                                *status_error =
+                                    init_error.map(|e| format!("Annotation session error: {e}"));
                                 session.mark_all_dirty();
                             }
                             Err(err) => {
@@ -524,7 +526,9 @@ pub(crate) fn draw_recovery_modal(
                             .discard_recoverable_and_start_fresh()
                         {
                             Ok(()) => {
-                                *status_error = None;
+                                let init_error = session.annotations_mut().take_init_error();
+                                *status_error =
+                                    init_error.map(|e| format!("Annotation session error: {e}"));
                                 session.mark_all_dirty();
                             }
                             Err(err) => {

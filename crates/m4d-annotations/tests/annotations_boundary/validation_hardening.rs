@@ -333,3 +333,178 @@ fn issue14_brush_fill_morphology_and_store_validation_guards() {
     );
     assert!(seg.apply_l0_edits("bad len", bad_len).is_err());
 }
+
+#[test]
+fn sqlite_finalize_delete_mode_ro_import_chunk_bounds_and_csv_hardening() {
+    use crate::store_integrity::two_level_pyramid;
+    use m4d_annotations::{TracksStore, export_tracks_csv, import_tracks_csv};
+    use rusqlite::Connection;
+    use std::fs;
+
+    let dir = tempdir().unwrap();
+    let dims = [64, 64, 64];
+    let levels = two_level_pyramid(dims);
+
+    let live_seg_path = dir.path().join("live_seg.sqlite");
+    let mut seg = SegmentationStore::open(&live_seg_path, dims, levels.clone()).unwrap();
+    let ch = seg.create_channel("C").unwrap();
+    let lbl = seg.allocate_label(ch.id, Some("L1")).unwrap();
+    let mut vox = vec![0u16; LABEL_CHUNK_VOXELS];
+    vox[0] = lbl.label_id;
+    let mut map = HashMap::new();
+    map.insert(
+        LabelChunkKey {
+            channel: ch.id,
+            t: 0,
+            lod: 0,
+            bx: 0,
+            by: 0,
+            bz: 0,
+        },
+        vox,
+    );
+    seg.apply_l0_edits("init", map).unwrap();
+    let saved_seg = dir.path().join("exported_seg.sqlite");
+    seg.save_atomic(&saved_seg).unwrap();
+    let seg_hdr = fs::read(&saved_seg).unwrap();
+    assert_eq!(&seg_hdr[18..20], &[1, 1]);
+    assert!(!saved_seg.with_extension("sqlite-wal").exists());
+    assert!(!saved_seg.with_extension("sqlite-shm").exists());
+    seg.finalize_for_distribution().unwrap();
+    let fin_hdr = fs::read(&live_seg_path).unwrap();
+    assert_eq!(&fin_hdr[18..20], &[1, 1]);
+
+    let live_tr_path = dir.path().join("live_tr.sqlite");
+    let mut tracks = TracksStore::open(&live_tr_path).unwrap();
+    let tch = tracks.create_channel("T").unwrap();
+    let tr = tracks.create_track(tch.id, Some("Tr1"), None).unwrap();
+    tracks.set_point(tr.id, 0, [1.0, 2.0, 3.0]).unwrap();
+    let saved_tr = dir.path().join("exported_tr.sqlite");
+    tracks.save_atomic(&saved_tr).unwrap();
+    let tr_hdr = fs::read(&saved_tr).unwrap();
+    assert_eq!(&tr_hdr[18..20], &[1, 1]);
+
+    let oob_chunk_db = dir.path().join("oob_chunk.sqlite");
+    {
+        let mut src = SegmentationStore::open(&oob_chunk_db, dims, levels.clone()).unwrap();
+        let sch = src.create_channel("S").unwrap();
+        let _ = src.allocate_label(sch.id, Some("A")).unwrap();
+        drop(src);
+        let c = Connection::open(&oob_chunk_db).unwrap();
+        let blob = zstd::bulk::compress(&vec![0u8; LABEL_CHUNK_VOXELS * 2], 1).unwrap();
+        c.execute(
+            "INSERT INTO chunks (channel_id, t, lod, bx, by, bz, data) VALUES (0, 0, 9, 0, 0, 0, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    }
+    let mut dst_seg =
+        SegmentationStore::open(&dir.path().join("dst.sqlite"), dims, levels).unwrap();
+    assert!(dst_seg.import_sqlite(&oob_chunk_db, None, false).is_err());
+    assert!(dst_seg.list_channels().unwrap().is_empty());
+
+    let oob_bx_db = dir.path().join("oob_bx.sqlite");
+    {
+        let mut src = SegmentationStore::open(&oob_bx_db, dims, two_level_pyramid(dims)).unwrap();
+        let sch = src.create_channel("S2").unwrap();
+        let _ = src.allocate_label(sch.id, Some("A")).unwrap();
+        drop(src);
+        let c = Connection::open(&oob_bx_db).unwrap();
+        let blob = zstd::bulk::compress(&vec![0u8; LABEL_CHUNK_VOXELS * 2], 1).unwrap();
+        c.execute(
+            "INSERT INTO chunks (channel_id, t, lod, bx, by, bz, data) VALUES (0, 0, 0, 5, 0, 0, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    }
+    assert!(dst_seg.import_sqlite(&oob_bx_db, None, false).is_err());
+    assert!(dst_seg.list_channels().unwrap().is_empty());
+
+    let bom_csv = dir.path().join("bom.csv");
+    fs::write(
+        &bom_csv,
+        "\u{FEFF}track_id,t,x,y,z,parent_id\n1,0,1.0,2.0,,1\n1,1,2.0,3.0,abc,1\n1,2,3.0,4.0,NaN,1\n2,1,5.0,6.0,7.0,1\n",
+    )
+    .unwrap();
+    let (csv_ch, pt_cnt) = import_tracks_csv(&mut tracks, &bom_csv, "Bom").unwrap();
+    assert_eq!(pt_cnt, 2);
+    let tr_list = tracks.list_tracks(csv_ch.id).unwrap();
+    assert_eq!(tr_list.len(), 2);
+    assert!(tr_list[0].parent_id.is_none());
+    assert_eq!(tr_list[1].parent_id, Some(tr_list[0].id));
+    let pts0 = tracks.points_for_track(tr_list[0].id).unwrap();
+    assert_eq!(pts0.len(), 1);
+    assert_eq!(pts0[0].z, 0.0);
+
+    let cycle_csv = dir.path().join("cycle.csv");
+    fs::write(
+        &cycle_csv,
+        "track_id,t,x,y,z,parent_id\n1,0,0,0,0,2\n2,0,1,1,1,1\n",
+    )
+    .unwrap();
+    assert!(import_tracks_csv(&mut tracks, &cycle_csv, "Cycle").is_err());
+    let exported_csv = dir.path().join("exp.csv");
+    assert_eq!(
+        export_tracks_csv(&tracks, csv_ch.id, &exported_csv).unwrap(),
+        2
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerm(std::path::PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let ro_dir = dir.path().join("ro %?# dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let wal_seg = ro_dir.join("wal_seg.sqlite");
+        {
+            let mut s = SegmentationStore::open(&wal_seg, dims, two_level_pyramid(dims)).unwrap();
+            let c = s.create_channel("RO").unwrap();
+            let _ = s.allocate_label(c.id, Some("R1")).unwrap();
+        }
+        let _guard = RestorePerm(ro_dir.clone());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let loaded = dst_seg.import_sqlite(&wal_seg, Some("RO"), true).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let dbl_slash = std::path::PathBuf::from(format!("/{}", wal_seg.display()));
+        assert_eq!(
+            dst_seg
+                .import_sqlite(&dbl_slash, Some("RO2"), true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let wal_tr = ro_dir.join("wal_tr.sqlite");
+        drop(_guard);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        {
+            let mut t = TracksStore::open(&wal_tr).unwrap();
+            let c = t.create_channel("ROT").unwrap();
+            let tr = t.create_track(c.id, Some("RT"), None).unwrap();
+            t.set_point(tr.id, 0, [1.0, 2.0, 3.0]).unwrap();
+        }
+        let _guard2 = RestorePerm(ro_dir.clone());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(tracks.import_sqlite(&wal_tr).unwrap().len(), 1);
+        drop(_guard2);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dirty_dir = dir.path().join("dirty_wal");
+        fs::create_dir_all(&dirty_dir).unwrap();
+        let dirty_db = dirty_dir.join("dirty.sqlite");
+        let mut s = SegmentationStore::open(&dirty_db, dims, two_level_pyramid(dims)).unwrap();
+        let _ = s.create_channel("Dirty").unwrap();
+        fs::write(dirty_dir.join("dirty.sqlite-wal"), vec![1u8; 64]).unwrap();
+        let link_db = dir.path().join("dirty_link.sqlite");
+        std::os::unix::fs::symlink(&dirty_db, &link_db).unwrap();
+        let _guard3 = RestorePerm(dirty_dir.clone());
+        fs::set_permissions(&dirty_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(dst_seg.import_sqlite(&dirty_db, None, true).is_err());
+        assert!(dst_seg.import_sqlite(&link_db, None, true).is_err());
+    }
+}

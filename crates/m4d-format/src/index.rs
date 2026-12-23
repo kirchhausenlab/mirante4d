@@ -101,8 +101,12 @@ impl BrickRecord {
         self.kind_bits() == BRICK_KIND_BOUNDARY
     }
 
+    pub fn is_valid_kind(self) -> bool {
+        self.kind_bits() <= BRICK_KIND_BOUNDARY
+    }
+
     pub fn needs_atlas_slot(self) -> bool {
-        !self.is_void() && !self.is_constant() && self.payload_len() > 0
+        self.is_valid_kind() && !self.is_void() && !self.is_constant() && self.payload_len() > 0
     }
 
     pub fn to_bytes(self) -> [u8; BRICK_RECORD_BYTES] {
@@ -230,9 +234,39 @@ impl BlockCache {
 pub struct IndexReader {
     path: PathBuf,
     file: File,
+    shard_count: u32,
     sections: HashMap<(u32, u32, u32), LevelSection>,
     eager_body: Option<(u64, Vec<u8>)>,
     block_cache: Mutex<BlockCache>,
+}
+
+fn validate_brick_record(
+    rec: BrickRecord,
+    shard_count: u32,
+    sec: LevelSection,
+) -> Result<(), FormatError> {
+    if !rec.is_valid_kind() {
+        return Err(FormatError::InvalidIndex(format!(
+            "invalid brick kind {} in section ({},{},{})",
+            rec.kind_bits(),
+            sec.t,
+            sec.c,
+            sec.lod
+        )));
+    }
+    if rec.is_masked_boundary() && rec.payload_len() == 0 {
+        return Err(FormatError::InvalidIndex(format!(
+            "zero-length boundary brick in section ({},{},{})",
+            sec.t, sec.c, sec.lod
+        )));
+    }
+    if rec.needs_atlas_slot() && rec.shard_id >= shard_count {
+        return Err(FormatError::InvalidIndex(format!(
+            "brick shard_id {} >= shard_count {} in section ({},{},{})",
+            rec.shard_id, shard_count, sec.t, sec.c, sec.lod
+        )));
+    }
+    Ok(())
 }
 
 impl IndexReader {
@@ -254,6 +288,16 @@ impl IndexReader {
             ));
         }
         let section_count = u64::from_le_bytes(header[8..16].try_into().expect("section_count"));
+        let shard_count = u32::from_le_bytes(header[16..20].try_into().expect("shard_count"));
+        let brick_core_dim = u16::from_le_bytes(header[20..22].try_into().expect("brick_core_dim"));
+        let brick_halo = u16::from_le_bytes(header[22..24].try_into().expect("brick_halo"));
+        if u32::from(brick_core_dim) != crate::manifest::BRICK_CORE_DIM
+            || u32::from(brick_halo) != crate::manifest::BRICK_HALO
+        {
+            return Err(FormatError::InvalidIndex(format!(
+                "unsupported index brick geometry core={brick_core_dim} halo={brick_halo}"
+            )));
+        }
         let dir_bytes = section_count
             .checked_mul(SECTION_ENTRY_BYTES as u64)
             .ok_or_else(|| FormatError::InvalidIndex("section count overflow".to_string()))?;
@@ -345,6 +389,24 @@ impl IndexReader {
             }
         }
 
+        let mut spans: Vec<(u64, u64)> = sections
+            .values()
+            .map(|s| {
+                (
+                    s.file_offset,
+                    s.file_offset + s.brick_count * BRICK_RECORD_BYTES as u64,
+                )
+            })
+            .collect();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(FormatError::InvalidIndex(
+                    "overlapping index.bin sections".to_string(),
+                ));
+            }
+        }
+
         let body_len = file_len - body_start;
         let eager_body = if body_len <= EAGER_INDEX_THRESHOLD_BYTES {
             let mut body = vec![0u8; body_len as usize];
@@ -352,16 +414,25 @@ impl IndexReader {
             for section in sections.values() {
                 let start = (section.file_offset - body_start) as usize;
                 let end = start + (section.brick_count as usize) * BRICK_RECORD_BYTES;
-                if crc32c::crc32c(&body[start..end]) != section.section_crc32c {
+                let slice = &body[start..end];
+                if crc32c::crc32c(slice) != section.section_crc32c {
                     return Err(FormatError::ChecksumMismatch(format!(
                         "index.bin section ({},{},{})",
                         section.t, section.c, section.lod
                     )));
                 }
+                for raw in slice.as_chunks::<BRICK_RECORD_BYTES>().0 {
+                    validate_brick_record(
+                        BrickRecord::from_bytes(raw.as_slice()),
+                        shard_count,
+                        *section,
+                    )?;
+                }
             }
             Some((body_start, body))
         } else {
-            let mut scratch = vec![0u8; 256 * 1024];
+            const LAZY_SCAN_BYTES: usize = 12_800 * BRICK_RECORD_BYTES;
+            let mut scratch = vec![0u8; LAZY_SCAN_BYTES];
             for section in sections.values() {
                 let mut remaining = section.brick_count * BRICK_RECORD_BYTES as u64;
                 let mut pos = section.file_offset;
@@ -371,6 +442,13 @@ impl IndexReader {
                     read_exact_at(&file, &mut scratch[..take], pos)
                         .map_err(|e| FormatError::io(path, e))?;
                     crc = crc32c::crc32c_append(crc, &scratch[..take]);
+                    for raw in scratch[..take].as_chunks::<BRICK_RECORD_BYTES>().0 {
+                        validate_brick_record(
+                            BrickRecord::from_bytes(raw.as_slice()),
+                            shard_count,
+                            *section,
+                        )?;
+                    }
                     pos += take as u64;
                     remaining -= take as u64;
                 }
@@ -387,10 +465,19 @@ impl IndexReader {
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            shard_count,
             sections,
             eager_body,
             block_cache: Mutex::new(BlockCache::new()),
         })
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        self.shard_count
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
     }
 
     pub fn section(&self, t: u32, c: u32, lod: u32) -> Option<LevelSection> {
@@ -469,9 +556,9 @@ impl IndexReader {
         if let Some((body_start, body)) = &self.eager_body {
             let off =
                 ((section.file_offset - body_start) + idx * BRICK_RECORD_BYTES as u64) as usize;
-            return Ok(BrickRecord::from_bytes(
-                &body[off..off + BRICK_RECORD_BYTES],
-            ));
+            let record = BrickRecord::from_bytes(&body[off..off + BRICK_RECORD_BYTES]);
+            validate_brick_record(record, self.shard_count, section)?;
+            return Ok(record);
         }
 
         let block_id = idx / BLOCK_CACHE_RECORDS;
@@ -486,9 +573,9 @@ impl IndexReader {
             .get(&cache_key)
         {
             let off = in_block * BRICK_RECORD_BYTES;
-            return Ok(BrickRecord::from_bytes(
-                &block[off..off + BRICK_RECORD_BYTES],
-            ));
+            let record = BrickRecord::from_bytes(&block[off..off + BRICK_RECORD_BYTES]);
+            validate_brick_record(record, self.shard_count, section)?;
+            return Ok(record);
         }
 
         let first_rec = block_id * BLOCK_CACHE_RECORDS;
@@ -504,6 +591,7 @@ impl IndexReader {
 
         let off = in_block * BRICK_RECORD_BYTES;
         let record = BrickRecord::from_bytes(&block[off..off + BRICK_RECORD_BYTES]);
+        validate_brick_record(record, self.shard_count, section)?;
 
         let mut cache = self.block_cache.lock().expect("block cache");
         if !cache.blocks.contains_key(&cache_key) {
