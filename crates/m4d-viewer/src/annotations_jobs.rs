@@ -21,6 +21,10 @@ fn morph_done_label(op: MorphOp) -> &'static str {
 }
 
 impl AnnotationBridge {
+    pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wakeup = wakeup;
+    }
+
     pub fn is_seg_job_running(&self) -> bool {
         self.pending_job.is_some()
     }
@@ -86,6 +90,7 @@ impl AnnotationBridge {
         let (tx, rx) = mpsc::channel();
         let cancel_w = Arc::clone(&cancel);
         let progress_w = Arc::clone(&progress);
+        let wakeup = self.wakeup.clone();
         let worker = std::thread::spawn(move || {
             let res = find_connected_region(
                 &reader,
@@ -95,6 +100,9 @@ impl AnnotationBridge {
                 Some(&progress_w),
             );
             let _ = tx.send(res);
+            if let Some(cb) = wakeup {
+                cb();
+            }
         });
         self.pending_job = Some(PendingSegJob::Fill(PendingFillJob {
             params,
@@ -195,9 +203,13 @@ impl AnnotationBridge {
         let (tx, rx) = mpsc::channel();
         let cancel_w = Arc::clone(&cancel);
         let progress_w = Arc::clone(&progress);
+        let wakeup = self.wakeup.clone();
         let worker = std::thread::spawn(move || {
             let res = compute_morphology(&snapshot, &params, Some(&cancel_w), Some(&progress_w));
             let _ = tx.send(res);
+            if let Some(cb) = wakeup {
+                cb();
+            }
         });
         self.pending_job = Some(PendingSegJob::Morph(PendingMorphJob {
             params,

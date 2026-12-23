@@ -157,11 +157,7 @@ fn cycle_active_label(session: &mut ViewerSession, step: isize) -> bool {
 fn apply_undo(session: &mut ViewerSession) -> bool {
     let changed = match session.state().selection {
         ChannelSelection::Segmentation(_) => session.annotations_mut().undo_seg().unwrap_or(false),
-        ChannelSelection::Tracks(_) => session
-            .annotations_mut()
-            .tracks_mut()
-            .and_then(|t| t.undo().ok())
-            .unwrap_or(false),
+        ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks().unwrap_or(false),
         ChannelSelection::Intensity(_) => false,
     };
     if changed {
@@ -173,11 +169,7 @@ fn apply_undo(session: &mut ViewerSession) -> bool {
 fn apply_redo(session: &mut ViewerSession) -> bool {
     let changed = match session.state().selection {
         ChannelSelection::Segmentation(_) => session.annotations_mut().redo_seg().unwrap_or(false),
-        ChannelSelection::Tracks(_) => session
-            .annotations_mut()
-            .tracks_mut()
-            .and_then(|t| t.redo().ok())
-            .unwrap_or(false),
+        ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks().unwrap_or(false),
         ChannelSelection::Intensity(_) => false,
     };
     if changed {

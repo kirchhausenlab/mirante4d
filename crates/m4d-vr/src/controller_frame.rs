@@ -104,6 +104,14 @@ pub(crate) fn render_and_send_stereo(
     }
     act.last_volume_lod = res_report.volume_lod;
 
+    if !res_report.has_published && act.sent_published_in_session {
+        return VrTickOutcome {
+            status_changed,
+            return_to_desktop_requested: false,
+            needs_settle: res_report.has_pending_work || act.stereo.needs_settle_redraw(now),
+        };
+    }
+
     let Some(frame_seq) = act.backend.acquire_stereo_seq(now) else {
         return VrTickOutcome {
             status_changed,
@@ -220,6 +228,9 @@ pub(crate) fn render_and_send_stereo(
         alpha_payload: encoded.alpha_payload,
     };
     if act.backend.send_stereo_frame(packet) {
+        if res_report.has_published {
+            act.sent_published_in_session = true;
+        }
         act.frame_count += 1;
         act.fps_window_frames += 1;
         let dt = now

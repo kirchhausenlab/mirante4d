@@ -30,6 +30,8 @@ pub struct FrameReport {
     pub active_brick_count: usize,
     pub ready_brick_count: usize,
     pub needs_repaint: bool,
+    pub immediate_repaint: bool,
+    pub residency_pending: bool,
     pub playback_phase: PlaybackPhase,
     pub is_playing: bool,
     pub displayed_timepoint: u32,
@@ -54,6 +56,7 @@ pub struct ViewerSession {
     pub(crate) opened_at: Instant,
     pub(crate) last_track_pulse: Instant,
     pub(crate) motion_3d_until: Option<Instant>,
+    pub(crate) published_panel_targets: [Option<u64>; 4],
 }
 
 impl ViewerSession {
@@ -83,6 +86,7 @@ impl ViewerSession {
             opened_at: Instant::now(),
             last_track_pulse: Instant::now(),
             motion_3d_until: None,
+            published_panel_targets: [None; 4],
         })
     }
 
@@ -107,11 +111,17 @@ impl ViewerSession {
     }
 
     pub fn effective_3d_motion_scale(&self, now: Instant) -> f32 {
+        self.effective_3d_motion_scale_for_dpi(now, 1.0)
+    }
+
+    pub fn effective_3d_motion_scale_for_dpi(&self, now: Instant, pixels_per_point: f32) -> f32 {
+        let ppp = pixels_per_point.clamp(0.5, 8.0);
+        let settled_scale = self.state.resolution_scale * ppp;
         if self.state.interactive_res_scale
-            && self.state.resolution_scale > INTERACTIVE_RES_SCALE
+            && settled_scale > INTERACTIVE_RES_SCALE
             && self.is_3d_motion_active(now)
         {
-            INTERACTIVE_RES_SCALE
+            (INTERACTIVE_RES_SCALE / settled_scale).clamp(0.25, 1.0)
         } else {
             1.0
         }
@@ -129,16 +139,29 @@ impl ViewerSession {
         }
     }
 
+    pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.residency.set_wakeup(wakeup.clone());
+        self.annotations.set_wakeup(wakeup);
+    }
+
+    pub fn invalidate_rendered_targets(&mut self) {
+        self.published_panel_targets = [None; 4];
+    }
+
+    pub fn retry_failed_bricks(&mut self) -> usize {
+        let count = self.residency.retry_failed_bricks();
+        if count > 0 {
+            self.state.mark_all_dirty();
+        }
+        count
+    }
+
     pub fn motion_settle_wait(&self, now: Instant) -> Option<Duration> {
         if self.state.is_interacting {
             return None;
         }
         let until = self.motion_3d_until?;
-        Some(
-            until
-                .saturating_duration_since(now)
-                .max(Duration::from_millis(1)),
-        )
+        Some(until.saturating_duration_since(now))
     }
 
     pub fn displayed_timepoint(&self) -> u32 {
@@ -557,13 +580,13 @@ impl ViewerSession {
     }
 
     pub fn track_pulse_wait(&self, now: Instant) -> Option<Duration> {
-        let has_selected_track = self.annotations.active_track_id.is_some()
-            && self.annotations.track_channels().iter().any(|c| c.visible);
-        if !has_selected_track || !self.state.layout.shows(PanelKind::Volume3D) {
+        if !self.annotations.has_visible_selected_track()
+            || !self.state.layout.shows(PanelKind::Volume3D)
+        {
             return None;
         }
         let period = Duration::from_millis(66);
         let elapsed = now.saturating_duration_since(self.last_track_pulse);
-        Some(period.saturating_sub(elapsed).max(Duration::from_millis(1)))
+        Some(period.saturating_sub(elapsed))
     }
 }

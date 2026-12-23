@@ -166,6 +166,7 @@ pub struct AnnotationBridge {
     pub(crate) last_tracks_save_path: Option<PathBuf>,
     init_error: Option<String>,
     session_dir: Option<AnnotationSessionDir>,
+    pub(crate) wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AnnotationBridge {
@@ -223,6 +224,7 @@ impl AnnotationBridge {
             cached_label_names: HashMap::new(),
             cached_label_colors: HashMap::new(),
             init_error: None,
+            wakeup: None,
         };
         if bridge.recoverable.is_empty()
             && let Err(err) = bridge.start_fresh()
@@ -623,6 +625,7 @@ impl AnnotationBridge {
             last_seg_save_path: parked.last_seg_save_path,
             last_tracks_save_path: parked.last_tracks_save_path,
             init_error: None,
+            wakeup: None,
         };
         if bridge.session_dir.is_none()
             && bridge.recoverable.is_empty()

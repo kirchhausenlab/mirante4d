@@ -29,6 +29,7 @@ pub struct E2eApp {
     target: OffscreenTarget,
     pub width: u32,
     pub height: u32,
+    pub pixels_per_point: f32,
     pub clock: Instant,
     pub last_texts: Vec<(String, Rect)>,
     pub last_clipped_texts: Vec<(String, Rect, Rect)>,
@@ -86,6 +87,7 @@ impl E2eApp {
             target,
             width,
             height,
+            pixels_per_point: 1.0,
             clock: Instant::now(),
             last_texts: Vec::new(),
             last_clipped_texts: Vec::new(),
@@ -99,10 +101,20 @@ impl E2eApp {
         self.settle(40);
     }
 
+    pub fn set_pixels_per_point(&mut self, ppp: f32) {
+        let ppp = ppp.clamp(0.5, 8.0);
+        self.pixels_per_point = ppp;
+        let phys_w = ((self.width as f32 * ppp).round() as u32).max(1);
+        let phys_h = ((self.height as f32 * ppp).round() as u32).max(1);
+        self.target.ensure_size(self.gpu, phys_w, phys_h).unwrap();
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
-        self.target.ensure_size(self.gpu, width, height).unwrap();
+        let phys_w = ((width as f32 * self.pixels_per_point).round() as u32).max(1);
+        let phys_h = ((height as f32 * self.pixels_per_point).round() as u32).max(1);
+        self.target.ensure_size(self.gpu, phys_w, phys_h).unwrap();
         self.step();
         self.step();
     }
@@ -126,7 +138,7 @@ impl E2eApp {
     ) {
         self.clock = now;
         events.insert(0, Event::ModifiersChanged(modifiers));
-        let raw = RawInput {
+        let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 egui::vec2(self.width as f32, self.height as f32),
@@ -135,6 +147,10 @@ impl E2eApp {
             dropped_files,
             ..Default::default()
         };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.pixels_per_point);
         let gpu = self.gpu;
         let app = &mut self.app;
         let egui_renderer = &mut self.egui_renderer;
@@ -175,8 +191,8 @@ impl E2eApp {
             }
         }
         let sd = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.width, self.height],
-            pixels_per_point: 1.0,
+            size_in_pixels: self.target.size(),
+            pixels_per_point: full_output.pixels_per_point,
         };
         let mut enc = self
             .gpu
@@ -213,7 +229,7 @@ impl E2eApp {
     pub fn settle(&mut self, max_steps: usize) {
         for _ in 0..max_steps {
             self.step();
-            if !self.app.needs_repaint {
+            if !self.app.needs_repaint && !self.app.has_pending_residency_work() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));

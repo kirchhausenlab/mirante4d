@@ -38,6 +38,7 @@ pub struct StereoResidencyReport {
     pub page_table_rebuilt: bool,
     pub needs_redraw: bool,
     pub has_pending_work: bool,
+    pub has_published: bool,
 }
 
 pub fn compile_stereo_frame_plan(
@@ -391,6 +392,7 @@ impl ViewerSession {
             page_table_rebuilt: pub_report.stats.page_table_rebuilt,
             needs_redraw,
             has_pending_work,
+            has_published: pub_report.has_published,
         }
     }
 }

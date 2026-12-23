@@ -80,6 +80,7 @@ pub(crate) struct ActiveVr {
     pub(crate) passthrough_active: bool,
     pub(crate) pending_passthrough_switch: Option<bool>,
     pub(crate) paired_generation: u32,
+    pub(crate) sent_published_in_session: bool,
 }
 
 impl ActiveVr {
@@ -98,6 +99,7 @@ impl ActiveVr {
         self.fps = 0.0;
         self.fps_window_frames = 0;
         self.fps_window_start = now;
+        self.sent_published_in_session = false;
     }
 }
 
@@ -199,6 +201,7 @@ impl VrController {
             passthrough_active: false,
             pending_passthrough_switch: None,
             paired_generation: 0,
+            sent_published_in_session: false,
         });
         Ok(pairing)
     }
@@ -231,6 +234,7 @@ impl VrController {
             passthrough_active: false,
             pending_passthrough_switch: None,
             paired_generation: 0,
+            sent_published_in_session: false,
         });
         Ok(())
     }
@@ -391,6 +395,7 @@ impl VrController {
                         4 => {
                             if matches!(act.state, VrSessionState::Suspended) {
                                 act.state = VrSessionState::Active;
+                                act.sent_published_in_session = false;
                                 act.fps = 0.0;
                                 act.fps_window_frames = 0;
                                 act.fps_window_start = now;

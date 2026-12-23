@@ -114,6 +114,7 @@ impl ViewerSession {
             opened_at: Instant::now(),
             last_track_pulse: Instant::now(),
             motion_3d_until: None,
+            published_panel_targets: [None; 4],
         })
     }
 

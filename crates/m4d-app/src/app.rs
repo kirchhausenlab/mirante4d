@@ -54,6 +54,8 @@ pub struct AppUi {
     last_frame_instant: Option<Instant>,
     pub(crate) vr: VrController,
     vr_wakeup: Option<WakeupCallback>,
+    pub(crate) bg_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) last_pixels_per_point: f32,
     pub(crate) telemetry: TelemetryMonitor,
     pub(crate) telemetry_visible: bool,
     pub quit_requested: bool,
@@ -105,6 +107,8 @@ impl AppUi {
             last_frame_instant: None,
             vr: VrController::new(VrPreferences::default()),
             vr_wakeup: None,
+            bg_wakeup: None,
+            last_pixels_per_point: 1.0,
             telemetry,
             telemetry_visible: false,
             quit_requested: false,
@@ -125,6 +129,17 @@ impl AppUi {
 
     pub fn needs_repaint(&self) -> bool {
         self.needs_repaint
+    }
+
+    pub fn has_pending_residency_work(&self) -> bool {
+        self.session.is_some() && self.last_report.residency_pending
+    }
+
+    pub fn set_background_wakeup(&mut self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.bg_wakeup = Some(Arc::clone(&wakeup));
+        if let Some(session) = self.session.as_mut() {
+            session.set_wakeup(Some(wakeup));
+        }
     }
 
     pub fn session(&self) -> Option<&ViewerSession> {
@@ -156,6 +171,7 @@ impl AppUi {
 
     pub fn set_status_error(&mut self, err: String) {
         self.status_error = Some(err);
+        self.needs_repaint = true;
     }
 
     pub fn set_vr_wakeup(&mut self, wakeup: WakeupCallback) {
@@ -185,7 +201,11 @@ impl AppUi {
         if self.has_blocking_overlay() {
             return Err("Dismiss open dialogs before entering VR".to_string());
         }
+        let was_vr_active = self.vr.is_active();
         self.vr.stop(self.session.as_mut());
+        if was_vr_active && let Some(session) = self.session.as_mut() {
+            session.invalidate_rendered_targets();
+        }
         let port = 8443u16;
         let res = self.vr.start_lan(gpu, port, self.vr_wakeup.clone());
         if res.is_err() {
@@ -209,6 +229,7 @@ impl AppUi {
         if self.vr.is_active() {
             self.vr.stop(self.session.as_mut());
             if let Some(session) = self.session.as_mut() {
+                session.invalidate_rendered_targets();
                 session.mark_all_dirty();
             }
             self.needs_repaint = true;
@@ -254,7 +275,7 @@ impl AppUi {
 
     pub fn next_repaint_wait(&self, now: Instant) -> Option<Duration> {
         if self.needs_repaint {
-            return Some(Duration::from_millis(1));
+            return Some(Duration::ZERO);
         }
         let playback_wait = self
             .session
@@ -265,6 +286,17 @@ impl AppUi {
             .as_ref()
             .and_then(|s| s.motion_settle_wait(now));
         let track_pulse_wait = self.session.as_ref().and_then(|s| s.track_pulse_wait(now));
+        let residency_wait = self
+            .has_pending_residency_work()
+            .then_some(Duration::from_millis(16));
+        let seg_job_wait = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.annotations().is_seg_job_running())
+            .then_some(Duration::from_millis(33));
+        let import_wait = self
+            .active_tab_is_preprocessing()
+            .then_some(Duration::from_millis(33));
         let telemetry_wait = if self.telemetry_visible {
             if self.telemetry.snapshot().system_ram_total_bytes == 0 {
                 Some(Duration::from_millis(50))
@@ -274,10 +306,18 @@ impl AppUi {
         } else {
             None
         };
-        [playback_wait, motion_wait, track_pulse_wait, telemetry_wait]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            playback_wait,
+            motion_wait,
+            track_pulse_wait,
+            residency_wait,
+            seg_job_wait,
+            import_wait,
+            telemetry_wait,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(crate) fn resource_view_data(&self, gpu: &GpuContext) -> ResourceViewData {
@@ -352,7 +392,7 @@ impl AppUi {
         if !self.vr.is_active() {
             self.poll_dialogs(gpu);
         }
-        let import_active = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
+        let import_finished = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
             Some(TabContent::Start { import_wizard, .. }) => import_wizard.poll(),
             _ => false,
         };
@@ -451,7 +491,7 @@ impl AppUi {
         }
 
         if self.session.is_none() {
-            self.draw_start_or_import(ui, &ctx, gpu, import_active);
+            self.draw_start_or_import(ui, &ctx, gpu, import_finished);
             return;
         }
 

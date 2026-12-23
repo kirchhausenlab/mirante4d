@@ -198,11 +198,16 @@ impl AppUi {
                             session,
                             tex_ids,
                             atlas_slot_capacity,
+                            gpu.capabilities.max_texture_dimension_2d.max(1),
                             now,
                             modal_dismissed_esc,
                         );
                         self.viewports = res.viewports;
                         self.panel_rects = res.panel_rects;
+                        self.last_pixels_per_point = res.pixels_per_point;
+                        if let Some(err) = res.status_error {
+                            self.status_error = Some(err);
+                        }
                     });
                 });
         }
@@ -256,16 +261,27 @@ impl AppUi {
             }
         }
 
-        let motion_scale = self
+        let max_tex_dim = gpu.capabilities.max_texture_dimension_2d.max(1);
+        let ppp = self.last_pixels_per_point.clamp(0.5, 8.0);
+        let in_hardswap = self
             .session
             .as_ref()
-            .map(|s| s.effective_3d_motion_scale(now))
+            .is_some_and(|s| s.published().is_none());
+        let motion_factor = self
+            .session
+            .as_ref()
+            .map(|s| s.effective_3d_motion_scale_for_dpi(now, ppp))
             .unwrap_or(1.0);
-        let use_interactive_3d =
-            motion_scale < 0.999 && self.viewports.vol3d[0] > 0 && self.viewports.vol3d[1] > 0;
-        if use_interactive_3d {
-            let iw = ((self.viewports.vol3d[0] as f32 * motion_scale).round() as u32).max(1);
-            let ih = ((self.viewports.vol3d[1] as f32 * motion_scale).round() as u32).max(1);
+        let use_interactive_3d = if in_hardswap {
+            self.vol3d_showing_interactive
+        } else {
+            motion_factor < 0.999 && self.viewports.vol3d[0] > 0 && self.viewports.vol3d[1] > 0
+        };
+        if use_interactive_3d && !in_hardswap {
+            let iw = ((self.viewports.vol3d[0] as f32 * motion_factor).round() as u32)
+                .clamp(1, max_tex_dim);
+            let ih = ((self.viewports.vol3d[1] as f32 * motion_factor).round() as u32)
+                .clamp(1, max_tex_dim);
             if self
                 .vol3d_interactive
                 .ensure_size(gpu, egui_renderer, [iw, ih])
@@ -310,7 +326,7 @@ impl AppUi {
                 ctx.request_repaint_after(rem);
             }
             let layout_changed = Some(session.state().layout) != layout_before;
-            self.needs_repaint |= report.needs_repaint
+            self.needs_repaint |= report.immediate_repaint
                 || any_resized
                 || switched_res
                 || continuous_keys

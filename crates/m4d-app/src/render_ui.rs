@@ -13,7 +13,10 @@ use m4d_viewer::{AxisSnap, BackgroundPreset, PlaybackPreference, ViewerCommand, 
 use std::time::Instant;
 
 pub enum SettingsAction {
-    ApplyBudgets { vram_bytes: u64 },
+    ApplyBudgets {
+        budgets: m4d_viewer::MemoryBudgets,
+        auto_memory: bool,
+    },
 }
 
 pub fn show_render_tab(
@@ -517,16 +520,12 @@ pub fn show_settings_tab(
         ui.separator();
         section_heading(ui, "Memory");
         let mut budgets = session.state().budgets;
+        let mut auto_memory = config.auto_memory;
         let detected_vram = resources.and_then(|r| r.detected_vram);
-        if show_memory_controls(ui, &mut budgets, &mut config.auto_memory, detected_vram) {
-            session.dispatch(ViewerCommand::SetBudgets {
-                ram_bytes: budgets.ram_bytes,
-                vram_bytes: budgets.vram_bytes,
-            });
-            config.budgets = budgets;
-            config.save();
+        if show_memory_controls(ui, &mut budgets, &mut auto_memory, detected_vram) {
             action = Some(SettingsAction::ApplyBudgets {
-                vram_bytes: budgets.vram_bytes,
+                budgets,
+                auto_memory,
             });
         }
         if let Some(res) = resources {

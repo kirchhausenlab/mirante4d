@@ -114,34 +114,24 @@ impl AppUi {
         }
         if !stroke_active {
             if undo {
-                match session.state().selection {
-                    ChannelSelection::Tracks(_) => {
-                        if let Some(tracks) = session.annotations_mut().tracks_mut()
-                            && tracks.undo().unwrap_or(false)
-                        {
-                            session.mark_all_dirty();
-                        }
-                    }
-                    _ => {
-                        if session.annotations_mut().undo_seg().unwrap_or(false) {
-                            session.mark_all_dirty();
-                        }
-                    }
+                let res = match session.state().selection {
+                    ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks(),
+                    _ => session.annotations_mut().undo_seg(),
+                };
+                match res {
+                    Ok(true) => session.mark_all_dirty(),
+                    Ok(false) => {}
+                    Err(err) => self.status_error = Some(err.to_string()),
                 }
             } else if redo {
-                match session.state().selection {
-                    ChannelSelection::Tracks(_) => {
-                        if let Some(tracks) = session.annotations_mut().tracks_mut()
-                            && tracks.redo().unwrap_or(false)
-                        {
-                            session.mark_all_dirty();
-                        }
-                    }
-                    _ => {
-                        if session.annotations_mut().redo_seg().unwrap_or(false) {
-                            session.mark_all_dirty();
-                        }
-                    }
+                let res = match session.state().selection {
+                    ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks(),
+                    _ => session.annotations_mut().redo_seg(),
+                };
+                match res {
+                    Ok(true) => session.mark_all_dirty(),
+                    Ok(false) => {}
+                    Err(err) => self.status_error = Some(err.to_string()),
                 }
             } else if space {
                 session.toggle_playback(now);

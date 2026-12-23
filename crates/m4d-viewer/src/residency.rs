@@ -17,6 +17,8 @@ struct ReportContext<'a> {
     fittable_tail: usize,
     is_playing: bool,
     target_stalled: bool,
+    upload_budget_reached: bool,
+    defer_tail_upload: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +64,7 @@ pub struct ResidencyPublishReport {
     pub next_ready: bool,
     pub tail_warming: bool,
     pub target_stalled: bool,
+    pub more_gpu_work_ready: bool,
     pub target_bricks: usize,
     pub ready_bricks: usize,
 }
@@ -245,6 +248,7 @@ impl ResidencyManager {
                     staged_horizon_frames: cached_rep.stats.staged_horizon_frames,
                     ..ResidencyStats::default()
                 },
+                more_gpu_work_ready: false,
                 ..cached_rep
             };
         }
@@ -467,6 +471,8 @@ impl ResidencyManager {
                 fittable_tail,
                 is_playing,
                 target_stalled,
+                upload_budget_reached: upload_outcome == UploadOutcome::BudgetReached,
+                defer_tail_upload,
             },
             stats,
         );
@@ -546,6 +552,8 @@ impl ResidencyManager {
             fittable_tail,
             is_playing,
             target_stalled,
+            upload_budget_reached,
+            defer_tail_upload,
         } = *ctx;
 
         let mut staged_horizon_frames = 0usize;
@@ -618,6 +626,11 @@ impl ResidencyManager {
                 )
             };
 
+        let more_gpu_work_ready = upload_budget_reached
+            || (stats.page_table_rebuilt
+                && !target_stalled
+                && (stats.missing_active > 0 || (tail_warming && !defer_tail_upload)));
+
         ResidencyPublishReport {
             stats,
             displayed_timepoint,
@@ -629,6 +642,7 @@ impl ResidencyManager {
             next_ready,
             tail_warming,
             target_stalled,
+            more_gpu_work_ready,
             target_bricks,
             ready_bricks,
         }

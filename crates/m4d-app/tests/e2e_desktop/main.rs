@@ -5,6 +5,7 @@ mod appearance_and_inspection;
 mod issue12_dialogs;
 mod issue12_hardening;
 mod issue14_hardening;
+mod milestone6_hardening;
 mod navigation_and_layouts;
 mod opening_and_packaging;
 mod segmentation;

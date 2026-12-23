@@ -11,6 +11,8 @@ use std::time::Instant;
 pub struct ViewportResult {
     pub viewports: PanelViewports,
     pub panel_rects: [Option<Rect>; 4],
+    pub pixels_per_point: f32,
+    pub status_error: Option<String>,
 }
 
 pub fn show_viewports(
@@ -18,9 +20,11 @@ pub fn show_viewports(
     session: &mut ViewerSession,
     tex_ids: [TextureId; 4],
     atlas_slot_capacity: usize,
+    max_tex_dim: u32,
     now: Instant,
     modal_dismissed_esc: bool,
 ) -> ViewportResult {
+    let ppp = ui.ctx().pixels_per_point().clamp(0.5, 8.0);
     let mut result = ViewportResult {
         viewports: PanelViewports {
             xy: [0, 0],
@@ -29,6 +33,8 @@ pub fn show_viewports(
             vol3d: [0, 0],
         },
         panel_rects: [None; 4],
+        pixels_per_point: ppp,
+        status_error: None,
     };
     let mut any_hovered = false;
     let avail = ui.available_size();
@@ -64,6 +70,7 @@ pub fn show_viewports(
                             tex_ids[kind.index()],
                             [w, h],
                             atlas_slot_capacity,
+                            max_tex_dim,
                             &mut result,
                             now,
                         );
@@ -85,6 +92,7 @@ pub fn show_viewports(
                 tex_ids[kind.index()],
                 [avail.x.max(80.0), avail.y.max(80.0)],
                 atlas_slot_capacity,
+                max_tex_dim,
                 &mut result,
                 now,
             );
@@ -107,6 +115,7 @@ pub fn show_viewports(
                         tex_ids[kind.index()],
                         [w, h],
                         atlas_slot_capacity,
+                        max_tex_dim,
                         &mut result,
                         now,
                     );
@@ -127,7 +136,9 @@ pub fn show_viewports(
             let _ = session.annotations_mut().finish_seg_stroke(true);
             session.mark_all_dirty();
         } else if !primary_down || !ctrl_held {
-            let _ = session.annotations_mut().finish_seg_stroke(false);
+            if let Err(err) = session.annotations_mut().finish_seg_stroke(false) {
+                result.status_error = Some(format!("Failed to commit stroke: {err}"));
+            }
             session.mark_all_dirty();
         }
     }
@@ -163,6 +174,7 @@ fn draw_panel(
     tex_id: TextureId,
     size: [f32; 2],
     atlas_slot_capacity: usize,
+    max_tex_dim: u32,
     out: &mut ViewportResult,
     now: Instant,
 ) -> bool {
@@ -177,8 +189,10 @@ fn draw_panel(
     } else {
         1.0
     };
-    let px_w = ((rect.width() * res_scale).round() as u32).max(1);
-    let px_h = ((rect.height() * res_scale).round() as u32).max(1);
+    let max_dim = max_tex_dim.max(1);
+    let ppp = out.pixels_per_point;
+    let px_w = ((rect.width() * ppp * res_scale).round() as u32).clamp(1, max_dim);
+    let px_h = ((rect.height() * ppp * res_scale).round() as u32).clamp(1, max_dim);
     let full_w = (rect.width().round() as u32).max(1);
     let full_h = (rect.height().round() as u32).max(1);
     let vp = [px_w, px_h];

@@ -120,13 +120,12 @@ impl VrAuthoringState {
                 session.mark_all_dirty();
                 mutated = true;
             } else if !right_trigger {
-                if session
-                    .annotations_mut()
-                    .finish_seg_stroke(false)
-                    .unwrap_or(false)
-                {
-                    session.mark_all_dirty();
-                    mutated = true;
+                match session.annotations_mut().finish_seg_stroke(false) {
+                    Ok(true) | Err(_) => {
+                        session.mark_all_dirty();
+                        mutated = true;
+                    }
+                    Ok(false) => {}
                 }
                 self.seg_stroke_active = false;
                 self.seg_stroke_timepoint = None;

@@ -78,19 +78,14 @@ impl AppUi {
                     if let Some(session) = self.session.as_mut()
                         && !session.annotations().has_active_seg_stroke()
                     {
-                        match session.state().selection {
-                            ChannelSelection::Tracks(_) => {
-                                if let Some(tracks) = session.annotations_mut().tracks_mut()
-                                    && tracks.undo().unwrap_or(false)
-                                {
-                                    session.mark_all_dirty();
-                                }
-                            }
-                            _ => {
-                                if session.annotations_mut().undo_seg().unwrap_or(false) {
-                                    session.mark_all_dirty();
-                                }
-                            }
+                        let res = match session.state().selection {
+                            ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks(),
+                            _ => session.annotations_mut().undo_seg(),
+                        };
+                        match res {
+                            Ok(true) => session.mark_all_dirty(),
+                            Ok(false) => {}
+                            Err(err) => self.status_error = Some(err.to_string()),
                         }
                     }
                 }
@@ -98,19 +93,14 @@ impl AppUi {
                     if let Some(session) = self.session.as_mut()
                         && !session.annotations().has_active_seg_stroke()
                     {
-                        match session.state().selection {
-                            ChannelSelection::Tracks(_) => {
-                                if let Some(tracks) = session.annotations_mut().tracks_mut()
-                                    && tracks.redo().unwrap_or(false)
-                                {
-                                    session.mark_all_dirty();
-                                }
-                            }
-                            _ => {
-                                if session.annotations_mut().redo_seg().unwrap_or(false) {
-                                    session.mark_all_dirty();
-                                }
-                            }
+                        let res = match session.state().selection {
+                            ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks(),
+                            _ => session.annotations_mut().redo_seg(),
+                        };
+                        match res {
+                            Ok(true) => session.mark_all_dirty(),
+                            Ok(false) => {}
+                            Err(err) => self.status_error = Some(err.to_string()),
                         }
                     }
                 }
@@ -303,13 +293,35 @@ impl AppUi {
                 TracksUiAction::ConfirmClearAll(ch_id) => {
                     self.modals.confirm = Some(ConfirmAction::ClearAllTracks(ch_id));
                 }
+                TracksUiAction::Error(err) => {
+                    self.status_error = Some(err);
+                }
             }
         }
 
-        if let Some(SettingsAction::ApplyBudgets { vram_bytes }) = settings_action
+        if let Some(SettingsAction::ApplyBudgets {
+            budgets,
+            auto_memory,
+        }) = settings_action
             && let Some(renderer) = self.renderer.as_mut()
         {
-            let _ = renderer.resize_atlas_budget(gpu, vram_bytes);
+            match renderer.resize_atlas_budget(gpu, budgets.vram_bytes) {
+                Ok(_) => {
+                    if let Some(session) = self.session.as_mut() {
+                        session.dispatch(m4d_viewer::ViewerCommand::SetBudgets {
+                            ram_bytes: budgets.ram_bytes,
+                            vram_bytes: budgets.vram_bytes,
+                        });
+                        session.mark_all_dirty();
+                    }
+                    self.config.budgets = budgets;
+                    self.config.auto_memory = auto_memory;
+                    self.config.save();
+                }
+                Err(err) => {
+                    self.status_error = Some(format!("Failed to resize VRAM budget: {err}"));
+                }
+            }
         }
     }
 

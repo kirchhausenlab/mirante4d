@@ -97,6 +97,7 @@ impl ViewerSession {
             },
         );
 
+        let mut timepoint_advanced = false;
         if is_playing
             && !self.annotations.has_active_seg_stroke()
             && let Some(next_t) = self.playback.advance_ready(
@@ -108,6 +109,7 @@ impl ViewerSession {
             )
             && next_t != self.state.timepoint
         {
+            timepoint_advanced = true;
             self.state.timepoint = next_t;
             if let Some(next_plan) = horizon_plans.first().filter(|p| p.timepoint == next_t) {
                 pub_report = self.residency.try_publish_staged_plan(
@@ -180,6 +182,7 @@ impl ViewerSession {
 
         let ch_count = self.state.channels.len() as u32;
         let mut rendered_panels = [false; 4];
+        let mut panel_held = [false; 4];
 
         let slice_specs = [
             (
@@ -205,10 +208,16 @@ impl ViewerSession {
         for (kind, vp, lod) in slice_specs {
             let idx = kind.index();
             if !self.state.layout.shows(kind) || vp[0] == 0 || vp[1] == 0 {
+                self.published_panel_targets[idx] = None;
                 continue;
             }
+            let target_id = targets[idx].unique_id();
+            let hold =
+                !pub_report.has_published && self.published_panel_targets[idx] == Some(target_id);
             let plane = self.state.slices.to_slice_plane(kind, vp);
-            if self.state.dirty_panels[idx] {
+            if hold {
+                panel_held[idx] = true;
+            } else if self.state.dirty_panels[idx] {
                 renderer.render_slice(
                     gpu,
                     &m4d_render::SliceRenderArgs {
@@ -223,8 +232,9 @@ impl ViewerSession {
                 );
                 self.state.dirty_panels[idx] = false;
                 rendered_panels[idx] = true;
+                self.published_panel_targets[idx] = pub_report.has_published.then_some(target_id);
             }
-            if show_sections_3d {
+            if show_sections_3d && pub_report.has_published && !panel_held[idx] {
                 slice_planes_for_3d.push(SlicePlane3d {
                     plane,
                     texture_view: targets[idx].color_view(),
@@ -234,8 +244,7 @@ impl ViewerSession {
         }
 
         let vol_idx = PanelKind::Volume3D.index();
-        let has_selected_track = self.annotations.active_track_id.is_some()
-            && self.annotations.track_channels().iter().any(|c| c.visible);
+        let has_selected_track = self.annotations.has_visible_selected_track();
         if has_selected_track
             && self.state.layout.shows(PanelKind::Volume3D)
             && now.saturating_duration_since(self.last_track_pulse) >= Duration::from_millis(66)
@@ -253,47 +262,58 @@ impl ViewerSession {
             && viewports.vol3d[0] > 0
             && viewports.vol3d[1] > 0;
         if show_3d {
-            let target_size = targets[vol_idx].size();
-            let view = self.state.camera.to_camera_view(target_size);
-            let hover_aid = self.build_hover_aid(displayed_t);
-            if self.state.dirty_panels[vol_idx] {
-                let mut lines = self.overlay_lines_for_3d();
-                let (track_lines, track_spheres) = self
-                    .annotations
-                    .build_track_geometry(displayed_t, self.pulse_phase_secs(now));
-                lines.extend(track_lines);
-                let mut vparams = self.state.volume_params;
-                vparams.clip = self.state.effective_3d_clip();
-                vparams.focus_box = self.state.visible_focus_box();
-                vparams.axes_origin_world = Some(self.state.slices.cursor_world);
-                renderer.render_volume(
-                    gpu,
-                    &m4d_render::VolumeRenderArgs {
-                        manifest: self.reader.manifest(),
-                        view: &view,
-                        lod: pub_report.published_volume_lod,
-                        channel_count: ch_count,
-                        params: &vparams,
-                        extra_lines: &lines,
-                        opaque_triangles: &[],
-                        track_spheres: &track_spheres,
-                        slice_planes_3d: &slice_planes_for_3d,
-                        hover: hover_aid.as_ref(),
-                    },
-                    targets[vol_idx],
-                );
-                self.state.dirty_panels[vol_idx] = false;
-                self.state.hover_dirty_3d = false;
-                rendered_panels[vol_idx] = true;
-            } else if self.state.hover_dirty_3d {
-                renderer.present_volume_hover_only(
-                    gpu,
-                    &view,
-                    hover_aid.as_ref(),
-                    targets[vol_idx],
-                );
-                self.state.hover_dirty_3d = false;
+            let target_id = targets[vol_idx].unique_id();
+            let hold = !pub_report.has_published
+                && self.published_panel_targets[vol_idx] == Some(target_id);
+            if hold {
+                panel_held[vol_idx] = true;
+            } else {
+                let target_size = targets[vol_idx].size();
+                let view = self.state.camera.to_camera_view(target_size);
+                let hover_aid = self.build_hover_aid(displayed_t);
+                if self.state.dirty_panels[vol_idx] {
+                    let mut lines = self.overlay_lines_for_3d();
+                    let (track_lines, track_spheres) = self
+                        .annotations
+                        .build_track_geometry(displayed_t, self.pulse_phase_secs(now));
+                    lines.extend(track_lines);
+                    let mut vparams = self.state.volume_params;
+                    vparams.clip = self.state.effective_3d_clip();
+                    vparams.focus_box = self.state.visible_focus_box();
+                    vparams.axes_origin_world = Some(self.state.slices.cursor_world);
+                    renderer.render_volume(
+                        gpu,
+                        &m4d_render::VolumeRenderArgs {
+                            manifest: self.reader.manifest(),
+                            view: &view,
+                            lod: pub_report.published_volume_lod,
+                            channel_count: ch_count,
+                            params: &vparams,
+                            extra_lines: &lines,
+                            opaque_triangles: &[],
+                            track_spheres: &track_spheres,
+                            slice_planes_3d: &slice_planes_for_3d,
+                            hover: hover_aid.as_ref(),
+                        },
+                        targets[vol_idx],
+                    );
+                    self.state.dirty_panels[vol_idx] = false;
+                    self.state.hover_dirty_3d = false;
+                    rendered_panels[vol_idx] = true;
+                    self.published_panel_targets[vol_idx] =
+                        pub_report.has_published.then_some(target_id);
+                } else if self.state.hover_dirty_3d {
+                    renderer.present_volume_hover_only(
+                        gpu,
+                        &view,
+                        hover_aid.as_ref(),
+                        targets[vol_idx],
+                    );
+                    self.state.hover_dirty_3d = false;
+                }
             }
+        } else {
+            self.published_panel_targets[vol_idx] = None;
         }
 
         self.last_published_volume_lod = pub_report.published_volume_lod;
@@ -305,16 +325,24 @@ impl ViewerSession {
             PanelKind::Volume3D,
         ]
         .iter()
-        .any(|&k| self.state.layout.shows(k) && self.state.dirty_panels[k.index()]);
+        .any(|&k| {
+            self.state.layout.shows(k)
+                && self.state.dirty_panels[k.index()]
+                && !panel_held[k.index()]
+        });
 
-        let needs_repaint = self.playback.is_playing()
-            || self.residency.has_pending_work()
+        let residency_pending = self.residency.has_pending_work()
             || (pub_report.stats.missing_active > 0 && !pub_report.target_stalled)
-            || pub_report.tail_warming
+            || (pub_report.tail_warming && !self.state.is_interacting);
+
+        let immediate_repaint = pub_report.more_gpu_work_ready
+            || (timepoint_advanced && pub_report.displayed_timepoint != self.state.timepoint)
             || any_visible_dirty
-            || (show_3d && self.state.hover_dirty_3d)
-            || self.annotations.is_seg_job_running()
+            || (show_3d && !panel_held[vol_idx] && self.state.hover_dirty_3d)
             || job_finished;
+
+        let needs_repaint =
+            immediate_repaint || residency_pending || self.annotations.is_seg_job_running();
 
         FrameReport {
             rendered_panels,
@@ -332,6 +360,8 @@ impl ViewerSession {
             active_brick_count: pub_report.target_bricks,
             ready_brick_count: pub_report.ready_bricks,
             needs_repaint,
+            immediate_repaint,
+            residency_pending,
             playback_phase: self.playback.phase(),
             is_playing: self.playback.is_playing(),
             displayed_timepoint: displayed_t,

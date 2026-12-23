@@ -120,6 +120,7 @@ impl AppUi {
         }
 
         let init_error = session.annotations_mut().take_init_error();
+        session.set_wakeup(self.bg_wakeup.clone());
         self.session = Some(session);
         self.renderer = Some(renderer);
         self.dialog_ch = DialogChannel::default();
@@ -362,6 +363,7 @@ impl AppUi {
             ) {
                 Ok(renderer) => {
                     let init_error = session.annotations_mut().take_init_error();
+                    session.set_wakeup(self.bg_wakeup.clone());
                     self.session = Some(session);
                     self.renderer = Some(renderer);
                     self.sidebar_tab = sidebar_tab;

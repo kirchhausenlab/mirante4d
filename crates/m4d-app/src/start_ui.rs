@@ -423,7 +423,13 @@ fn show_open_dataset_screen(
                 action = Some(StartAction::ClearSelectedPackage);
             }
 
-            if let Some(err) = open_state.error.as_deref().or(status_error) {
+            if let Some(err) = open_state.error.as_deref() {
+                ui.add_space(8.0);
+                ui.colored_label(pal.error, err);
+            }
+            if let Some(err) = status_error
+                && open_state.error.as_deref() != Some(err)
+            {
                 ui.add_space(8.0);
                 ui.colored_label(pal.error, err);
             }

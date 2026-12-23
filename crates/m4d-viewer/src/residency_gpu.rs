@@ -4,6 +4,7 @@ use crate::residency::{ResidencyManager, ResidencyStats};
 use m4d_format::BrickKey;
 use m4d_render::{ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, GpuContext, VolumeRenderer};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) struct PinUpdateContext<'a> {
@@ -33,6 +34,24 @@ pub(crate) enum UploadOutcome {
 }
 
 impl ResidencyManager {
+    pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.cache.set_wakeup(wakeup);
+    }
+
+    pub fn retry_failed_bricks(&mut self) -> usize {
+        let failed_keys = self.cache.retry_failed();
+        if !failed_keys.is_empty() {
+            if let Some(pub_ref) = self.published.as_mut() {
+                for key in &failed_keys {
+                    pub_ref.keys.remove(key);
+                }
+            }
+            self.last_pin_key = None;
+            self.last_settled = None;
+        }
+        failed_keys.len()
+    }
+
     pub(crate) fn detect_stale_atlas(
         &mut self,
         gpu: &GpuContext,

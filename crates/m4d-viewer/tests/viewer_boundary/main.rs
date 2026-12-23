@@ -1,6 +1,7 @@
 mod focus_and_park;
 mod lod_and_sections;
 mod morph_jobs;
+mod pacing_and_hardswap;
 mod packaged_seg;
 mod residency;
 mod residency_hardening;

@@ -33,8 +33,9 @@ impl PanelTargetSlot {
         egui_renderer: Option<&mut egui_wgpu::Renderer>,
         size: [u32; 2],
     ) -> bool {
-        let w = size[0].max(1);
-        let h = size[1].max(1);
+        let max_dim = gpu.capabilities.max_texture_dimension_2d.max(1);
+        let w = size[0].clamp(1, max_dim);
+        let h = size[1].clamp(1, max_dim);
         let resized = self.target.ensure_size(gpu, w, h).unwrap_or(false);
         let mut newly_registered = false;
         if let Some(renderer) = egui_renderer {
@@ -65,7 +66,7 @@ impl AppUi {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         gpu: &GpuContext,
-        import_active: bool,
+        import_finished: bool,
     ) {
         let drop = if self.tab_confirm.is_none() {
             read_single_drop(ctx)
@@ -104,6 +105,7 @@ impl AppUi {
                             ..
                         }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                         {
+                            import_wizard.set_wakeup(self.bg_wakeup.clone());
                             let (act, ro, rects) = show_import_wizard(
                                 ui,
                                 import_wizard,
@@ -213,8 +215,9 @@ impl AppUi {
                     }
                 }
             }
+            draw_status_error_toast(ctx, &pal, &mut self.status_error);
             self.needs_repaint |=
-                import_active || still_running || drop_handled || act_ran || self.session.is_some();
+                import_finished || drop_handled || act_ran || self.session.is_some();
             return;
         }
 

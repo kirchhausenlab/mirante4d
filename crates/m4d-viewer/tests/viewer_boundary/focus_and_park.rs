@@ -407,9 +407,10 @@ fn issue14_focus_roi_cleanup_command_validation_and_track_pulse_wait() {
         .track_pulse_wait(clock)
         .expect("selected track must provide track_pulse_wait");
     assert!(
-        wait <= Duration::from_millis(66) && wait >= Duration::from_millis(1),
+        wait <= Duration::from_millis(66),
         "track_pulse_wait must be bounded by 66ms pulse period, got {:?}",
         wait
     );
+    assert_eq!(session.track_pulse_wait(clock + wait), Some(Duration::ZERO));
     session.close_clean();
 }

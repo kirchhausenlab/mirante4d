@@ -87,6 +87,7 @@ pub struct ImportWizardState {
     pub pending_warnings: Option<PendingImportWarnings>,
     pub finished_path: Option<PathBuf>,
     pub error: Option<String>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for ImportWizardState {
@@ -114,11 +115,16 @@ impl Default for ImportWizardState {
             pending_warnings: None,
             finished_path: None,
             error: None,
+            wakeup: None,
         }
     }
 }
 
 impl ImportWizardState {
+    pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wakeup = wakeup;
+    }
+
     pub fn add_channel(&mut self) {
         let id = self.next_row_id;
         self.next_row_id = self.next_row_id.wrapping_add(1).max(1);
@@ -298,8 +304,10 @@ impl ImportWizardState {
         while let Ok(p) = run.progress_rx.try_recv() {
             run.last_progress = Some(p);
         }
+        let mut finished_now = false;
         match run.done_rx.try_recv() {
             Ok(done) => {
+                finished_now = true;
                 let mut finished = self.running.take().unwrap();
                 if let Some(handle) = finished.worker.take() {
                     let _ = handle.join();
@@ -320,6 +328,7 @@ impl ImportWizardState {
                 }
             }
             Err(TryRecvError::Disconnected) => {
+                finished_now = true;
                 let mut finished = self.running.take().unwrap();
                 if let Some(handle) = finished.worker.take() {
                     let _ = handle.join();
@@ -328,7 +337,7 @@ impl ImportWizardState {
             }
             Err(TryRecvError::Empty) => {}
         }
-        true
+        finished_now
     }
 
     pub fn cancel_and_wait(&mut self) {
@@ -414,9 +423,13 @@ impl ImportWizardState {
         let cancel_bg = Arc::clone(&cancel);
         let (ptx, prx) = unbounded();
         let (dtx, drx) = unbounded();
+        let wakeup = self.wakeup.clone();
         let worker = std::thread::spawn(move || {
             let res = run_packaging(&cfg, &cancel_bg, Some(&ptx)).map_err(|e| e.to_string());
             let _ = dtx.send(res);
+            if let Some(cb) = wakeup {
+                cb();
+            }
         });
         self.error = None;
         self.finished_path = None;

@@ -1,9 +1,11 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use m4d_format::{BRICK_CORE_DIM, BrickKey, IntensityType, Manifest, PackageReader};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+type WakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 struct DecodeRequest {
     generation: u64,
@@ -54,6 +56,8 @@ pub(crate) struct BrickCache {
     in_flight: HashSet<BrickKey>,
     last_error: Option<String>,
     generation: Arc<AtomicU64>,
+    wakeup: WakeupSlot,
+    wake_pending: Arc<AtomicBool>,
     req_tx: Option<Sender<DecodeRequest>>,
     res_rx: Receiver<DecodeResult>,
     workers: Vec<JoinHandle<()>>,
@@ -67,6 +71,8 @@ impl BrickCache {
         let (req_tx, req_rx) = unbounded::<DecodeRequest>();
         let (res_tx, res_rx) = unbounded::<DecodeResult>();
         let generation = Arc::new(AtomicU64::new(1));
+        let wakeup: WakeupSlot = Arc::new(Mutex::new(None));
+        let wake_pending = Arc::new(AtomicBool::new(false));
 
         let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
@@ -74,6 +80,8 @@ impl BrickCache {
             let tx = res_tx.clone();
             let rdr = Arc::clone(&reader);
             let epoch = Arc::clone(&generation);
+            let wake = Arc::clone(&wakeup);
+            let wake_flag = Arc::clone(&wake_pending);
             workers.push(std::thread::spawn(move || {
                 while let Ok(req) = rx.recv() {
                     if req.generation < epoch.load(Ordering::Relaxed) {
@@ -129,6 +137,12 @@ impl BrickCache {
                     {
                         break;
                     }
+                    let cb = wake.lock().ok().and_then(|g| g.clone());
+                    if let Some(cb) = cb
+                        && !wake_flag.swap(true, Ordering::SeqCst)
+                    {
+                        cb();
+                    }
                 }
             }));
         }
@@ -143,6 +157,8 @@ impl BrickCache {
             in_flight: HashSet::new(),
             last_error: None,
             generation,
+            wakeup,
+            wake_pending,
             req_tx: Some(req_tx),
             res_rx,
             workers,
@@ -183,7 +199,35 @@ impl BrickCache {
         self.ram_used_bytes = self.ram_used_bytes.saturating_sub(reclaimed);
     }
 
+    pub(crate) fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let installing = wakeup.is_some();
+        if let Ok(mut guard) = self.wakeup.lock() {
+            *guard = wakeup;
+        }
+        if installing {
+            self.wake_pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn retry_failed(&mut self) -> Vec<BrickKey> {
+        let mut removed = Vec::new();
+        let mut reclaimed = 0u64;
+        self.cache.retain(|&key, brick| {
+            if matches!(brick.payload, CachedPayload::Failed) {
+                reclaimed += brick.byte_size as u64;
+                removed.push(key);
+                false
+            } else {
+                true
+            }
+        });
+        self.ram_used_bytes = self.ram_used_bytes.saturating_sub(reclaimed);
+        self.last_error = None;
+        removed
+    }
+
     pub(crate) fn drain_decoded(&mut self) -> usize {
+        self.wake_pending.store(false, Ordering::SeqCst);
         let current_epoch = self.generation.load(Ordering::Relaxed);
         let mut count = 0usize;
         while let Ok(res) = self.res_rx.try_recv() {

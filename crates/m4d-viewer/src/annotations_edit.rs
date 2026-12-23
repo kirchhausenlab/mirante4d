@@ -115,7 +115,13 @@ impl AnnotationBridge {
         } else {
             "Brush"
         };
-        let dirty = seg.apply_l0_edits(step_name, stroke.touched_l0)?;
+        let dirty = match seg.apply_l0_edits(step_name, stroke.touched_l0) {
+            Ok(d) => d,
+            Err(err) => {
+                self.full_sync_needed = true;
+                return Err(err);
+            }
+        };
         let changed = !dirty.is_empty();
         self.dirty_chunks.extend(dirty);
         Ok(changed)
@@ -316,6 +322,80 @@ impl AnnotationBridge {
         let changed = !dirty.is_empty();
         self.dirty_chunks.extend(dirty);
         Ok(changed)
+    }
+
+    pub fn undo_tracks(&mut self) -> Result<bool, AnnotationError> {
+        if self.drag_track_override.is_some() {
+            return Ok(false);
+        }
+        let Some(tracks) = self.tracks.as_mut() else {
+            return Ok(false);
+        };
+        let changed = tracks.undo()?;
+        if changed {
+            self.reconcile_track_selection();
+        }
+        Ok(changed)
+    }
+
+    pub fn redo_tracks(&mut self) -> Result<bool, AnnotationError> {
+        if self.drag_track_override.is_some() {
+            return Ok(false);
+        }
+        let Some(tracks) = self.tracks.as_mut() else {
+            return Ok(false);
+        };
+        let changed = tracks.redo()?;
+        if changed {
+            self.reconcile_track_selection();
+        }
+        Ok(changed)
+    }
+
+    pub fn has_visible_selected_track(&self) -> bool {
+        let Some(tid) = self.active_track_id else {
+            return false;
+        };
+        let Some(tr) = self.track_record(tid) else {
+            return false;
+        };
+        if !tr.visible {
+            return false;
+        }
+        self.track_channels()
+            .iter()
+            .any(|c| c.id == tr.channel_id && c.visible)
+    }
+
+    fn reconcile_track_selection(&mut self) {
+        let Some(tracks) = self.tracks.as_ref() else {
+            self.active_track_id = None;
+            self.hovered_track_id = None;
+            self.drag_track_override = None;
+            return;
+        };
+        if let Some(tid) = self.active_track_id {
+            let valid = tracks.get_track(tid).ok().flatten().is_some_and(|tr| {
+                self.active_track_channel
+                    .is_none_or(|ch| tr.channel_id == ch)
+            });
+            if !valid {
+                self.active_track_id = self
+                    .active_track_channel
+                    .and_then(|ch| tracks.list_tracks(ch).ok())
+                    .and_then(|list| list.first().map(|t| t.id));
+            }
+        }
+        if let Some(htid) = self.hovered_track_id
+            && tracks.get_track(htid).ok().flatten().is_none()
+        {
+            self.hovered_track_id = None;
+        }
+        if let Some((dtid, _, _)) = self.drag_track_override
+            && tracks.get_track(dtid).ok().flatten().is_none()
+        {
+            self.drag_track_override = None;
+        }
     }
 
     pub fn export_seg_tiff(&mut self, t: u32, dest: &Path) -> Result<(), AnnotationError> {

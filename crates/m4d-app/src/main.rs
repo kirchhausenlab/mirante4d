@@ -16,8 +16,9 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 #[derive(Debug, Clone)]
 pub(crate) enum UserEvent {
-    VrWake,
-    DialogWake,
+    Vr,
+    Dialog,
+    Background,
     #[cfg(target_os = "macos")]
     OpenPackage(PathBuf),
 }
@@ -31,11 +32,13 @@ struct WindowState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     app_ui: AppUi,
+    minimized: bool,
 }
 
 impl WindowState {
     fn new(window: Arc<Window>, proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
         let size = window.inner_size();
+        let minimized = size.width == 0 || size.height == 0;
         let width = size.width.max(1);
         let height = size.height.max(1);
         let (gpu, surface) =
@@ -82,14 +85,18 @@ impl WindowState {
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
         let dialog_proxy = proxy.clone();
+        let bg_proxy = proxy.clone();
         let mut app_ui = AppUi::new_native(
             &gpu,
             Some(Arc::new(move || {
-                let _ = dialog_proxy.send_event(UserEvent::DialogWake);
+                let _ = dialog_proxy.send_event(UserEvent::Dialog);
             })),
         )?;
+        app_ui.set_background_wakeup(Arc::new(move || {
+            let _ = bg_proxy.send_event(UserEvent::Background);
+        }));
         app_ui.set_vr_wakeup(Arc::new(move || {
-            let _ = proxy.send_event(UserEvent::VrWake);
+            let _ = proxy.send_event(UserEvent::Vr);
         }));
 
         Ok(Self {
@@ -101,6 +108,7 @@ impl WindowState {
             egui_state,
             egui_renderer,
             app_ui,
+            minimized,
         })
     }
 
@@ -120,19 +128,25 @@ impl WindowState {
         } else {
             self.app_ui.request_open_in_new_tab(&self.gpu, &path);
         }
-        self.window.request_redraw();
+        if !self.minimized {
+            self.window.request_redraw();
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        if self.config.width != w || self.config.height != h {
-            self.config.width = w;
-            self.config.height = h;
+        if width == 0 || height == 0 {
+            self.minimized = true;
+            return;
+        }
+        let was_minimized = self.minimized;
+        self.minimized = false;
+        if was_minimized || self.config.width != width || self.config.height != height {
+            self.config.width = width;
+            self.config.height = height;
             self.surface.configure(&self.gpu.device, &self.config);
-            let sf = self.window.scale_factor() as f32;
-            self.app_ui.config.window_width = (w as f32 / sf).max(640.0);
-            self.app_ui.config.window_height = (h as f32 / sf).max(480.0);
+            let sf = (self.window.scale_factor() as f32).max(0.25);
+            self.app_ui.config.window_width = (width as f32 / sf).max(640.0);
+            self.app_ui.config.window_height = (height as f32 / sf).max(480.0);
         }
     }
 
@@ -167,7 +181,7 @@ impl WindowState {
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: self.window.scale_factor() as f32,
+            pixels_per_point: full_output.pixels_per_point,
         };
 
         let frame = match self.surface.get_current_texture() {
@@ -284,15 +298,18 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                     self.pending_open_paths.push(path);
                 }
             }
-            UserEvent::VrWake => {
+            UserEvent::Vr => {
                 if let Some(state) = self.state.as_mut()
                     && state.app_ui.tick_vr(&state.gpu, Instant::now())
+                    && !state.minimized
                 {
                     state.window.request_redraw();
                 }
             }
-            UserEvent::DialogWake => {
-                if let Some(state) = self.state.as_mut() {
+            UserEvent::Dialog | UserEvent::Background => {
+                if let Some(state) = self.state.as_mut()
+                    && !state.minimized
+                {
                     state.window.request_redraw();
                 }
             }
@@ -304,7 +321,7 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             return;
         };
         let response = state.egui_state.on_window_event(&state.window, &event);
-        if response.repaint {
+        if response.repaint && !state.minimized {
             state.window.request_redraw();
         }
         match event {
@@ -314,17 +331,21 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                     state.app_ui.close_all_tabs();
                     state.app_ui.config.save();
                     event_loop.exit();
-                } else {
+                } else if !state.minimized {
                     state.window.request_redraw();
                 }
             }
             WindowEvent::Resized(size) => {
                 state.resize(size.width, size.height);
-                state.window.request_redraw();
+                if !state.minimized {
+                    state.window.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.next_redraw = None;
-                self.egui_repaint_at = state.render();
+                if !state.minimized {
+                    self.egui_repaint_at = state.render();
+                }
                 if state.app_ui.quit_requested {
                     state.app_ui.close_all_tabs();
                     state.app_ui.config.save();
@@ -342,10 +363,15 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
         let now = Instant::now();
         if state.app_ui.is_vr_active() {
             let vr_changed = state.app_ui.tick_vr(&state.gpu, now);
-            if vr_changed || state.app_ui.needs_repaint() {
+            if !state.minimized && (vr_changed || state.app_ui.needs_repaint()) {
                 state.window.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(8)));
+            return;
+        }
+        if state.minimized {
+            self.next_redraw = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         if let Some(deadline) = self.next_redraw
@@ -363,10 +389,10 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             (a, b) => a.or(b),
         };
         if let Some(wait) = wait {
-            if wait <= std::time::Duration::from_millis(2) {
+            if wait.is_zero() {
                 self.next_redraw = None;
                 self.egui_repaint_at = None;
-                event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
+                event_loop.set_control_flow(ControlFlow::Wait);
                 state.window.request_redraw();
             } else {
                 let target = self

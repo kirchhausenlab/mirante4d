@@ -12,6 +12,7 @@ pub enum TracksUiAction {
     OpenImportFromSegModal,
     ImportCsv,
     ConfirmClearAll(u32),
+    Error(String),
 }
 
 pub fn show_tracks_panel(
@@ -139,19 +140,26 @@ pub fn show_tracks_panel(
             }
             AnnotationListEvent::Delete(id) => {
                 if let Some(tracks) = session.annotations_mut().tracks_mut() {
-                    let _ = tracks.delete_track(id);
+                    match tracks.delete_track(id) {
+                        Ok(_) => {
+                            let ann = session.annotations_mut();
+                            if ann.active_track_id == Some(id) {
+                                ann.active_track_id =
+                                    track_list.iter().find(|t| t.id != id).map(|t| t.id);
+                            }
+                            if ann.hovered_track_id == Some(id) {
+                                ann.hovered_track_id = None;
+                            }
+                            if ann.drag_track_override.is_some_and(|(tid, _, _)| tid == id) {
+                                ann.drag_track_override = None;
+                            }
+                            session.mark_all_dirty();
+                        }
+                        Err(err) => {
+                            action = Some(TracksUiAction::Error(err.to_string()));
+                        }
+                    }
                 }
-                let ann = session.annotations_mut();
-                if ann.active_track_id == Some(id) {
-                    ann.active_track_id = track_list.iter().find(|t| t.id != id).map(|t| t.id);
-                }
-                if ann.hovered_track_id == Some(id) {
-                    ann.hovered_track_id = None;
-                }
-                if ann.drag_track_override.is_some_and(|(tid, _, _)| tid == id) {
-                    ann.drag_track_override = None;
-                }
-                session.mark_all_dirty();
             }
         }
     }
@@ -218,10 +226,11 @@ pub fn show_tracks_panel(
     section_heading(ui, "Tools");
     let tool = session.annotations().track_tool;
     let is_place_edit = matches!(tool, TrackTool::Place | TrackTool::Edit);
+    let drag_active = session.annotations().drag_track_override.is_some();
     let (can_undo, can_redo) = session
         .annotations()
         .tracks()
-        .map(|t| (t.can_undo(), t.can_redo()))
+        .map(|t| (t.can_undo() && !drag_active, t.can_redo() && !drag_active))
         .unwrap_or((false, false));
 
     ui.horizontal(|ui| {
@@ -267,16 +276,20 @@ pub fn show_tracks_panel(
             ui.spacing_mut().item_spacing.x = 4.0;
             if toolbar_icon_button(ui, Icon::Redo, 30.0, false, can_redo, "Redo (Ctrl+Shift+Z)")
                 .clicked()
-                && let Some(tracks) = session.annotations_mut().tracks_mut()
-                && tracks.redo().unwrap_or(false)
             {
-                session.mark_all_dirty();
+                match session.annotations_mut().redo_tracks() {
+                    Ok(true) => session.mark_all_dirty(),
+                    Ok(false) => {}
+                    Err(err) => action = Some(TracksUiAction::Error(err.to_string())),
+                }
             }
             if toolbar_icon_button(ui, Icon::Undo, 30.0, false, can_undo, "Undo (Ctrl+Z)").clicked()
-                && let Some(tracks) = session.annotations_mut().tracks_mut()
-                && tracks.undo().unwrap_or(false)
             {
-                session.mark_all_dirty();
+                match session.annotations_mut().undo_tracks() {
+                    Ok(true) => session.mark_all_dirty(),
+                    Ok(false) => {}
+                    Err(err) => action = Some(TracksUiAction::Error(err.to_string())),
+                }
             }
         });
     });

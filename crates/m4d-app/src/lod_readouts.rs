@@ -38,6 +38,7 @@ pub(crate) struct LodSummary<'a> {
     slice_metrics: Vec<LodMetricSpec<'a>>,
     vol_metrics: Vec<LodMetricSpec<'a>>,
     seg_metrics: Vec<LodMetricSpec<'a>>,
+    failed_text: Option<String>,
     loading_text: Option<String>,
 }
 
@@ -87,6 +88,14 @@ pub(crate) fn build_lod_summary<'a>(
         &seg_shown_text,
         &fonts.val,
     ));
+    let failed_n = report.residency.failed_bricks;
+    let failed_text = (failed_n > 0).then(|| {
+        if failed_n == 1 {
+            "1 failed brick".to_string()
+        } else {
+            format!("{failed_n} failed bricks")
+        }
+    });
     let loading_text = (report.active_brick_count > 0
         && report.ready_brick_count < report.active_brick_count)
         .then(|| {
@@ -130,6 +139,7 @@ pub(crate) fn build_lod_summary<'a>(
         slice_metrics,
         vol_metrics,
         seg_metrics,
+        failed_text,
         loading_text,
     }
 }
@@ -150,6 +160,10 @@ pub(crate) fn measure_lod_readouts(
     };
     if is_cpu_fallback {
         add(measure_text_width(painter, "CPU fallback", &fonts.val));
+    }
+    if let Some(ref ft) = lods.failed_text {
+        let retry_w = (measure_text_width(painter, "Retry", &fonts.label) + 16.0).max(44.0);
+        add(measure_text_width(painter, ft, &fonts.val) + 4.0 + retry_w);
     }
     if let Some(ref lt) = lods.loading_text {
         add(measure_text_width(painter, lt, &fonts.val));
@@ -210,6 +224,23 @@ pub(crate) fn draw_lod_readouts(
                 .color(pal.warn),
         )
         .on_hover_text("Rendering on software adapter");
+    }
+    if let Some(ref ft) = lods.failed_text {
+        sep(ui, &mut first);
+        let err_tip = session.last_decode_error().unwrap_or("Brick decode failed");
+        ui.label(RichText::new(ft).font(fonts.val.clone()).color(pal.error))
+            .on_hover_text(err_tip);
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Retry").size(11.5))
+                    .min_size(Vec2::new(44.0, 22.0)),
+            )
+            .on_hover_text("Retry failed brick reads")
+            .clicked()
+        {
+            session.retry_failed_bricks();
+        }
     }
     if let Some(ref lt) = lods.loading_text {
         sep(ui, &mut first);

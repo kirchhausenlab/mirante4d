@@ -1,40 +1,20 @@
 # Open Issues
 
-Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening), Milestone 3 (`I-11`, `I-12`, and `I-19` packaging), Milestone 4 (`I-17` morphology overhaul), and Milestone 5 (`I-06` readback safety, `I-16` shader/atlas/page-table/picking hardening) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
+Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening), Milestone 3 (`I-11`, `I-12`, and `I-19` packaging), Milestone 4 (`I-17` morphology overhaul), Milestone 5 (`I-06` readback safety, `I-16` shader/atlas/page-table/picking hardening), and Milestone 6 (`I-09` Mailbox pacing, `I-10` HiDPI/zoom, `I-18` viewer/app state & HardSwap) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
 
 ## Summary
 
 | ID | Priority | Crate / Area | Summary |
 | --- | --- | --- | --- |
 | **I-03** | **P2** | `m4d-video-enc` (Windows) | Follow-up: `MediaFoundationEncoder` uses sync MFTs only (no async AMD/Intel HW MFT encode yet) |
-| **I-09** | **P1** | `m4d-viewer` / `m4d-app` | Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import, and residency prefetch |
-| **I-10** | **P1** | `m4d-app` | `egui` keyboard zoom misaligns hit-testing; 2D/3D viewports render at 1× logical points on HiDPI |
 | **I-13** | **P1** | `m4d-vr` | 2-hand grab 180° flip, clipped virtual keyboard, overlay channel starvation, incomplete `PoseInput` finiteness checks |
 | **I-14** | **P1** | `m4d-vr` (LAN security) | 64 MiB default WS message allocation (1 GiB LAN DoS), unbounded `event_tx`, per-connection-only PIN throttling |
 | **I-15** | **P2** | `m4d-vr` (receiver / TLS) | Passthrough AR negotiation bugs, HEVC Level 4.0 ceiling, WebGL2 resource leaks, IPv6 URL/SAN & cert-churn bugs |
-| **I-18** | **P2** | `m4d-viewer` / `m4d-app` | Tracks undo dangling `active_track_id` spin, minimized `0×0` config clobber, hidden decode errors, HardSwap black flash, swallowed errors |
 | **I-20** | **P3** | Workspace-wide | Minor UX, validation, and robustness edge cases |
 
 ---
 
 ## P1 — High (Data Integrity, Security, Performance & Core UX)
-
-### I-09: Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import & prefetch
-- **Locations:** `crates/m4d-viewer/src/session_render.rs:310–317`, `crates/m4d-viewer/src/playback.rs:282`, `crates/m4d-viewer/src/session.rs:140, 567`, `crates/m4d-app/src/app.rs:255–281`, `crates/m4d-app/src/app_viewer.rs:313–317`, `crates/m4d-app/src/app_shell.rs:216–217`, `crates/m4d-app/src/main.rs:54–58, 339–345`
-- **Details:** `session_render.rs:310–317` sets `needs_repaint = true` unconditionally whenever `self.playback.is_playing()`, `self.residency.has_pending_work()`, `pub_report.tail_warming`, or `is_seg_job_running()`, and `app_shell.rs:216–217` sets it during active import (`import_active || still_running`). `app.rs:256–258` short-circuits `next_repaint_wait()` to `1 ms` before reaching `playback().next_frame_wait(now)`, causing immediate `request_redraw()` loops on `PresentMode::Mailbox`. In addition, `main.rs:340` fires immediate `request_redraw()` whenever `wait <= 2 ms` while `playback.rs:282`, `session.rs:140` (`motion_settle_wait`), and `session.rs:567` (`track_pulse_wait`) clamp waits with `.max(1 ms)` — causing tight 2 ms spin bursts before every playback frame, settle, and 66 ms track pulse. *(Note: `app_shell.rs:217`'s `self.session.is_some()` only fires on the single transition frame after opening a finished package, not while idle.)*
-- **Fix & Perf Guardrails:**
-  - Return `Duration::ZERO` only for immediate `needs_repaint`, return exact `saturating_duration_since(now)` without `.max(1 ms)` for timed waits, and call immediate `request_redraw()` in `main.rs:340` only when `wait.is_zero()`.
-  - Evaluate `PresentMode::AutoVsync`/`Fifo` cautiously across all OSes: `Fifo` can stall during interactive resizes on Linux X11/Wayland (especially NVIDIA) and adds 1–2 frames of latency, whereas `Mailbox` stops spinning once `needs_repaint` and the 2 ms spin-burst are fixed.
-  - Separate immediate dirty redraws from timed/event-driven wakes (rely on `PlaybackController::next_frame_wait(now)` for playback, `EventLoopProxy` wakeups or bounded 16–33 ms progress polling for fill/packaging, keeping multi-frame GPU upload bursts responsive). Preserve or migrate the 17+ settle loops across `m4d-viewer/tests/viewer_boundary/*` and `m4d-bench/bench_render.rs:42` that poll until `!rep.needs_repaint`.
-
-### I-10: Desktop UI HiDPI blurriness & `egui` keyboard zoom hit-test mismatch
-- **Locations:** `crates/m4d-app/src/main.rs:143–157`, `crates/m4d-app/src/viewer_ui.rs:175–190`, `crates/m4d-app/src/viewer_input.rs:90–146, 165–166, 212–213, 232–233, 287, 322–327`, `crates/m4d-app/src/viewer_overlays.rs:26, 175–190, 218, 364`
-- **Details:**
-  - `main.rs:145` tessellates with `full_output.pixels_per_point` (`scale_factor * zoom_factor`), while `main.rs:156` passes `window.scale_factor()` to `egui_wgpu::ScreenDescriptor`, desyncing rendered UI from pointer coordinates after `Ctrl/Cmd +/-` (1-line zero-risk fix).
-  - `viewer_ui.rs:180–183` sizes all four offscreen targets in logical points without multiplying by `pixels_per_point`, rendering at 25%–44% native pixels (and 1 LOD coarser) on 1.5×–2× Retina/HiDPI displays.
-- **Fix & Perf/Regression Guardrails:**
-  - **Picking & calibration invariant:** Keep `[full_w, full_h]` in **logical egui points** for all UI overlays, picking, focus handles, scale bars, and brush cursors — scaling `full_w`/`full_h` to physical pixels breaks 2D/3D scale bar calibration and brush cursor size by 2× in `viewer_overlays.rs` and halves track pick radii in `viewer_input.rs`. Multiply **only** `out.viewports` (`[px_w, px_h]`, clamped to `gpu.capabilities.max_texture_dimension_2d`) by `pixels_per_point`.
-  - **3D raymarching regression trap:** Scaling `Volume3D` by `2×` means **4× fragment rays**, **4× RGBA8+depth VRAM**, and up to **8× brick demand** (1 LOD finer). Scale 2D slices at native DPI, and benchmark `Volume3D` HiDPI scaling with `m4d-bench` plus HiDPI-aware interactive `motion_scale`.
 
 ### I-13: VR 2-hand grab 180° flip, clipped keyboard, overlay starvation & `PoseInput` finiteness
 - **Locations:** `crates/m4d-vr/src/rig.rs:405–422`, `crates/m4d-vr/src/menu/mod.rs:311–316`, `crates/m4d-app/src/vr_ui.rs:402–405`, `crates/m4d-vr/src/lib.rs:329–333, 600–610`, `crates/m4d-vr/src/lan/server.rs:218–222, 425`, `crates/m4d-vr/src/lan/protocol.rs:78–135`, `crates/m4d-vr/src/input.rs:88–95`, `crates/m4d-vr/src/slice.rs:144–150`
@@ -74,15 +54,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
   - `XrGlRenderer::dispose()` is never called on XR session end or disconnect, leaking WebGL2 textures/VAOs.
   - IPv6 URLs omit `[...]` brackets; explicit non-loopback `bind_addr` is overridden by `primary_lan_ip()` (only substitute when unspecified); `tls.rs` omits `::1` SAN and keys cached certs on rotating link-local (`fe80::`) / temporary privacy IPv6 addresses.
 
-### I-18: Tracks undo spin, minimized-window config clobber, silent decode/commit errors & HardSwap flicker
-- **Locations:** `crates/m4d-app/src/app_actions.rs:77–116, 312`, `crates/m4d-app/src/app_keyboard.rs:115–145`, `crates/m4d-app/src/app_viewer.rs:264–289`, `crates/m4d-app/src/tracks_ui.rs:268–280`, `crates/m4d-viewer/src/session.rs:559–568`, `crates/m4d-app/src/main.rs:112–123`, `crates/m4d-viewer/src/brick_cache.rs:171–184`, `crates/m4d-viewer/src/residency_gpu.rs:183–189, 230–237`, `crates/m4d-viewer/src/session_render.rs:143–145`, `crates/m4d-viewer/src/stereo_session.rs:225–395`, `crates/m4d-vr/src/controller_frame.rs:90–180`, `crates/m4d-viewer/src/annotations_edit.rs:104–127`, `crates/m4d-app/src/app_shell.rs:81–219`
-- **Details & Guardrails:**
-  - Tracks Undo/Redo does not reconcile `active_track_id` (leaving a permanent 15 Hz Volume3D pulse spin after undoing creation) and `Ctrl+Z/Y` is not blocked during active track drags (centralize `undo_tracks()`/`redo_tracks()` to reconcile `active_track_id`/`hovered_track_id`/`drag_track_override`).
-  - Minimized (`0×0`) resize configures a `1×1` swapchain and overwrites `settings.json` window size to `640×480` (early-return on `width == 0 || height == 0`, skip `render()` while minimized).
-  - `failed_bricks`/`last_decode_error` are never displayed in UI and `CachedPayload::Failed` is never cleared on 1-timepoint datasets.
-  - **HardSwap black flash (two sites: `residency_gpu.rs:183–189` and `230–237`):** Do **not** remove `renderer.update_page_table(gpu, &[])` — keeping the old page table active while overwriting evicted atlas slots reintroduces P0 GPU brick aliasing/corruption. On desktop, track per-target validity (invalidated on tab/session change, resize, interactive-3D target swap in `app_viewer.rs:264–289`, layout show, and initial open) before skipping panel draws in `session_render.rs:143–145` while `!pub_report.has_published` so stale pixels from another tab, hidden panel, or blank target are never frozen on screen. On VR stereo (which bypasses `session_render.rs`), expose `has_published` on `StereoResidencyReport` (`stereo_session.rs:225–395`) so `controller_frame.rs:90–180` skips `render_and_encode` during HardSwap and holds the last stereo frame.
-  - `finish_seg_stroke` SQLite commit errors leave uncommitted voxels in `LabelAtlas` (set `full_sync_needed = true` on error); `resize_atlas_budget` errors (`app_actions.rs:312`) are discarded after persisting `settings.json`; `status_error` is not drawn while the Import Wizard is open.
-
 ---
 
 ## P3 — Low (Minor Edge Cases & Polish)
@@ -95,7 +66,5 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 
 ## Cross-Issue Dependencies
 
-- `I-09 ↔ I-18`: Both touch `app_shell.rs`, `session_render.rs`, and `track_pulse_wait`.
-- `I-10 ↔ I-09 & I-18`: HiDPI `Volume3D` scaling raises raymarch cost and brick pressure, interacting directly with `Mailbox` pacing and HardSwap thresholds.
 - `I-13 ↔ I-14`: Both refactor `crates/m4d-vr/src/lan/server.rs` channel topology (latest-wins `SceneOverlay` outbound + coalesced `PoseInput` / lossless control inbound).
 - `I-15 ↔ I-13`: `caps.supports_ar` and Passthrough UX interact with `vr_ui.rs` and the VR menu layout.

@@ -276,11 +276,7 @@ impl PlaybackController {
             PlaybackPhase::Preparing | PlaybackPhase::Delayed => Some(Duration::from_millis(4)),
             PlaybackPhase::Advancing => {
                 let deadline = self.next_deadline?;
-                Some(
-                    deadline
-                        .saturating_duration_since(now)
-                        .max(Duration::from_millis(1)),
-                )
+                Some(deadline.saturating_duration_since(now))
             }
         }
     }
