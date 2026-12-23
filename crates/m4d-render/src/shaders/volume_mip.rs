@@ -259,7 +259,7 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
                 if lbl != 0u {{
                     let pal = label_palette[lbl];
                     if pal.a > 0.0 {{
-                        hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                        hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                         hit_lbl = lbl;
                         hit_is_label = true;
                         break;

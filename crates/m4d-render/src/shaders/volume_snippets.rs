@@ -95,7 +95,7 @@ pub(crate) fn label_surface_shade_wgsl(t_var: &str, lbl_var: &str) -> String {
                                    - f32(sample_label_at_rel(p_hit + vec3<f32>(0.0, h_step.y, 0.0), label_lod) == {lbl_var});
                             let gz = f32(sample_label_at_rel(p_hit - vec3<f32>(0.0, 0.0, h_step.z), label_lod) == {lbl_var})
                                    - f32(sample_label_at_rel(p_hit + vec3<f32>(0.0, 0.0, h_step.z), label_lod) == {lbl_var});
-                            let grad = vec3<f32>(gx, gy, gz) * u.inv_level_spacing.xyz;
+                            let grad = vec3<f32>(gx, gy, gz) * u.inv_level_spacing.xyz / vec3<f32>(u.level_rel_scale[label_lod].xyz);
                             let glen = length(grad);
                             if glen > 1e-6 {{
                                 n = grad / glen;
@@ -106,8 +106,10 @@ pub(crate) fn label_surface_shade_wgsl(t_var: &str, lbl_var: &str) -> String {
                         }}
                         let ldir = normalize(u.light_dir.xyz);
                         let diff = max(dot(n, ldir), 0.0);
-                        let half_v = normalize(ldir - rd);
-                        let spec = select(0.0, pow(max(dot(n, half_v), 0.0), 40.0), diff > 0.0);
+                        let hv = ldir - rd;
+                        let hv_len = length(hv);
+                        let half_v = select(n, hv / max(hv_len, 1e-5), hv_len > 1e-5);
+                        let spec = select(0.0, pow(max(dot(n, half_v), 0.0), 40.0), diff > 0.0 && hv_len > 1e-5);
                         opaque_rgb = pal.rgb * (u.light_params.x + u.light_params.y * diff) + vec3<f32>(u.light_params.z * spec);
 "#
     )
@@ -208,8 +210,10 @@ pub(crate) fn iso_surface_shade_wgsl(t_var: &str, prev_code_var: &str) -> String
                         }}
                         let ldir = normalize(u.light_dir.xyz);
                         let diff = max(dot(n, ldir), 0.0);
-                        let half_v = normalize(ldir - rd);
-                        let spec = pow(max(dot(n, half_v), 0.0), 40.0);
+                        let hv = ldir - rd;
+                        let hv_len = length(hv);
+                        let half_v = select(n, hv / max(hv_len, 1e-5), hv_len > 1e-5);
+                        let spec = select(0.0, pow(max(dot(n, half_v), 0.0), 40.0), diff > 0.0 && hv_len > 1e-5);
                         var base_col = shade_channel(1.0, ch);
                         if label_u.params.x != 0u {{
                             var iso_lbl = sample_label_at_rel(p_hit, label_lod);
@@ -268,7 +272,7 @@ pub(crate) fn scalar_brick_lookup_wgsl(ch_var: &str) -> String {
                         for (var lod: u32 = target_lod; lod < level_count; lod = lod + 1u) {{
                             let r = u.level_rel_scale[lod].xyz;
                             let fvi = vu / r;
-                            let e = lookup_page_table(fvi.x / 64u, fvi.y / 64u, fvi.z / 64u, {ch_var}.channel_index, lod, page_mask);
+                            let e = lookup_page_table(fvi.x / 64u, fvi.y / 64u, fvi.z / 64u, {ch_var}.channel_index, lod, page_mask, page_max_probes);
                             if e.flags != 0u {{
                                 entry = e;
                                 found_lod = lod;

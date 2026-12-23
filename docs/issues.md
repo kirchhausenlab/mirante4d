@@ -1,33 +1,23 @@
 # Open Issues
 
-Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening), Milestone 3 (`I-11`, `I-12`, and `I-19` packaging), and Milestone 4 (`I-17` morphology overhaul) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
+Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`), Milestone 2 (`I-07`, `I-08`, and `I-19` format/annotations/telemetry hardening), Milestone 3 (`I-11`, `I-12`, and `I-19` packaging), Milestone 4 (`I-17` morphology overhaul), and Milestone 5 (`I-06` readback safety, `I-16` shader/atlas/page-table/picking hardening) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
 
 ## Summary
 
 | ID | Priority | Crate / Area | Summary |
 | --- | --- | --- | --- |
 | **I-03** | **P2** | `m4d-video-enc` (Windows) | Follow-up: `MediaFoundationEncoder` uses sync MFTs only (no async AMD/Intel HW MFT encode yet) |
-| **I-06** | **P1** | `m4d-render` | Calling `Buffer::unmap()` after `map_async` error panics in `wgpu` (`BufferAccessError::NotMapped`) |
 | **I-09** | **P1** | `m4d-viewer` / `m4d-app` | Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import, and residency prefetch |
 | **I-10** | **P1** | `m4d-app` | `egui` keyboard zoom misaligns hit-testing; 2D/3D viewports render at 1× logical points on HiDPI |
 | **I-13** | **P1** | `m4d-vr` | 2-hand grab 180° flip, clipped virtual keyboard, overlay channel starvation, incomplete `PoseInput` finiteness checks |
 | **I-14** | **P1** | `m4d-vr` (LAN security) | 64 MiB default WS message allocation (1 GiB LAN DoS), unbounded `event_tx`, per-connection-only PIN throttling |
 | **I-15** | **P2** | `m4d-vr` (receiver / TLS) | Passthrough AR negotiation bugs, HEVC Level 4.0 ceiling, WebGL2 resource leaks, IPv6 URL/SAN & cert-churn bugs |
-| **I-16** | **P2** | `m4d-render` (shaders / picking) | ISO lighting `NaN`, track sphere behind-camera depth wrap, `JitterMode::PerSample` hit offset, anisotropic label normals, `>12` LOD OOB, 64-probe hash cap |
 | **I-18** | **P2** | `m4d-viewer` / `m4d-app` | Tracks undo dangling `active_track_id` spin, minimized `0×0` config clobber, hidden decode errors, HardSwap black flash, swallowed errors |
 | **I-20** | **P3** | Workspace-wide | Minor UX, validation, and robustness edge cases |
 
 ---
 
 ## P1 — High (Data Integrity, Security, Performance & Core UX)
-
-### I-06: GPU readback error paths panic in `wgpu` (`BufferAccessError::NotMapped`)
-- **Locations:** `crates/m4d-render/src/context.rs:266–283`, `crates/m4d-render/src/nv12.rs:454–468`, `crates/m4d-render/src/profiler.rs:99–116`
-- **Details:** Recalibrated P0 → P1 (only triggers on GPU OOM, device loss, or aborted map). When `slice.map_async` invokes its callback with `Err` (or `device.poll` fails after transitioning back to `Idle`), all three functions unconditionally call `staging.unmap()`. In `wgpu-core 30`, `unmap()` on an `Idle` buffer emits an uncaptured validation error (`BufferAccessError::NotMapped`) and panics.
-- **Fix Guardrail (3-state `wgpu-core` model):**
-  - `Idle` (`rx.recv()` returned `Ok(Err(_))` or `Err(_)`): **must not** call `unmap()`.
-  - `Active` (`get_mapped_range()` returned `Err(_)` after `Ok(Ok(()))`): **must** still call `unmap()`.
-  - `Waiting` (`device.poll` returned `Err(_)`): on reused staging rings (`nv12.rs`, `profiler.rs`), check `rx.try_recv()` and call `unmap()` only if `Err(TryRecvError::Empty)` or `Ok(Ok(()))` (never on `Err(TryRecvError::Disconnected)`) so the buffer is not wedged in `Waiting` on the next frame (the local `staging` buffer in `context.rs` drops immediately on return). Note that on device loss, `wgpu-core`'s `device.check_is_valid()` still errors if `unmap()` is called.
 
 ### I-09: Unbounded CPU/GPU spin on `PresentMode::Mailbox` during playback, fill, import & prefetch
 - **Locations:** `crates/m4d-viewer/src/session_render.rs:310–317`, `crates/m4d-viewer/src/playback.rs:282`, `crates/m4d-viewer/src/session.rs:140, 567`, `crates/m4d-app/src/app.rs:255–281`, `crates/m4d-app/src/app_viewer.rs:313–317`, `crates/m4d-app/src/app_shell.rs:216–217`, `crates/m4d-app/src/main.rs:54–58, 339–345`
@@ -83,15 +73,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
   - `HEVC_CODEC` hardcodes Level 4.0 (`hvc1.1.6.L120.90`, 1080p@30) for 2K–4K VR stereo (upgrade to Level 5.1/5.2 `L153`/`L156` or probe progressively in `detectCaps()`); decode errors loop on `RequestIdr` without codec fallback; `decodeServerMessage` lacks bounds checks; worker alpha errors leave `awaitingOutput = true` (spurious watchdog reset).
   - `XrGlRenderer::dispose()` is never called on XR session end or disconnect, leaking WebGL2 textures/VAOs.
   - IPv6 URLs omit `[...]` brackets; explicit non-loopback `bind_addr` is overridden by `primary_lan_ip()` (only substitute when unspecified); `tls.rs` omits `::1` SAN and keys cached certs on rotating link-local (`fe80::`) / temporary privacy IPv6 addresses.
-
-### I-16: Shader `NaN`, depth wrap, jitter offset, anisotropic normals, `>12` LOD OOB & hash cap
-- **Locations:** `crates/m4d-render/src/shaders/volume_snippets.rs:91–98, 209–226`, `crates/m4d-render/src/shaders/mod.rs:36, 279`, `crates/m4d-render/src/uniforms.rs:200–214`, `crates/m4d-render/src/params.rs:122–128`, `crates/m4d-render/src/tracks_gpu.rs:117–130`, `crates/m4d-render/src/shaders/volume_iso.rs:39–326`, `crates/m4d-render/src/shaders/volume_mip.rs:262`, `crates/m4d-render/src/renderer.rs:387`, `crates/m4d-render/src/render_volume.rs:70`, `crates/m4d-render/src/atlas.rs:449–462, 553–564, 625, 641–654`, `crates/m4d-render/src/picking_volume.rs:155–173`
-- **Details & Zero-Overhead Fix Guardrails:**
-  - `normalize(ldir - rd)` and zero `light_dir` produce `NaN` in ISO specular (missing `diff > 0.0` and `length(ldir - rd) > 1e-5` guards); sanitize `light_dir` (non-zero unit fallback) and all `ChannelGpu` floats (`opacity`, `window_low`, `window_high`, `iso_low`, `iso_high`, and `gamma` — all pass `NaN` through `.clamp()` or straight into `ChannelGpu` at `params.rs:122–128`) on CPU. *(Note: `pow(0.0, inv_gamma)` itself is well-defined per WGSL §17.5.46 because `inv_gamma` is clamped to `0.05..=20.0`; only CPU `NaN` gamma bypasses `.clamp()`. Keep `map_intensity` branchless.)*
-  - Track sphere fragment depth wraps to `1.0` when its front hemisphere protrudes behind the camera (`clip.w <= 0.0`).
-  - `JitterMode::PerSample` stores unjittered `t` instead of `sample_t` in single-channel ISO and MIP+label (fix with branchless `clamp(sample_t + f32(i) * dt, t_enter, t_exit)`).
-  - `label_surface_shade_wgsl` omits dividing finite-difference gradients by `level_rel_scale[label_lod]` (2×–4× Z-normal skew on anisotropic pyramids); `levels.len() > MAX_LOD_LEVELS (12)` indexes `[_; 12]` uniform arrays out of bounds.
-  - GPU page-table lookup aborts at 64 linear probes (50% load) — deduplicate `active` keys first inside `GpuPageTable::rebuild()` (preventing infinite loops on >64 duplicates/collisions), measure `max_probes` on CPU, and double table capacity only up to `max_storage_buffer_binding_size` (falling back to passing `max_probes` via uniform if the cap is hit). `ScalarAtlas` pushes deferred bricks to the MRU end of `lru` instead of restoring the front; minor GPU-vs-CPU picking mismatches (`iso_low > iso_high`, front section planes, 16-channel 3D cap).
 
 ### I-18: Tracks undo spin, minimized-window config clobber, silent decode/commit errors & HardSwap flicker
 - **Locations:** `crates/m4d-app/src/app_actions.rs:77–116, 312`, `crates/m4d-app/src/app_keyboard.rs:115–145`, `crates/m4d-app/src/app_viewer.rs:264–289`, `crates/m4d-app/src/tracks_ui.rs:268–280`, `crates/m4d-viewer/src/session.rs:559–568`, `crates/m4d-app/src/main.rs:112–123`, `crates/m4d-viewer/src/brick_cache.rs:171–184`, `crates/m4d-viewer/src/residency_gpu.rs:183–189, 230–237`, `crates/m4d-viewer/src/session_render.rs:143–145`, `crates/m4d-viewer/src/stereo_session.rs:225–395`, `crates/m4d-vr/src/controller_frame.rs:90–180`, `crates/m4d-viewer/src/annotations_edit.rs:104–127`, `crates/m4d-app/src/app_shell.rs:81–219`

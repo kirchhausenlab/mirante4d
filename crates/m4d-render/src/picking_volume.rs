@@ -1,6 +1,10 @@
 use crate::camera::{CameraView, SlicePlane};
-use crate::params::{ChannelAppearance, ClipBounds, Filtering, PickResult, RenderMode};
+use crate::params::{
+    ChannelAppearance, ClipBounds, Filtering, MAX_VOLUME_CHANNELS, PickResult, RenderMode,
+    finite_or,
+};
 use crate::picking::map_intensity_cpu;
+use crate::uniforms::MAX_LOD_LEVELS;
 use glam::DVec3;
 use m4d_format::{Manifest, dataset_physical_extent, physical_to_voxel};
 
@@ -101,18 +105,23 @@ pub fn pick_volume_ray_cached(
     mut sample_level_voxel: impl FnMut(u32, u32, u32, [u32; 3]) -> Option<f32>,
     mut sample_label_full: impl FnMut([u32; 3]) -> u16,
 ) -> PickResult {
-    let level_idx = (query.lod as usize).min(manifest.levels.len().saturating_sub(1));
+    if manifest.levels.is_empty() {
+        return PickResult::default();
+    }
+    let level_idx =
+        (query.lod as usize).min(manifest.levels.len().min(MAX_LOD_LEVELS).saturating_sub(1));
     let level = &manifest.levels[level_idx];
     let extent = dataset_physical_extent(manifest);
+    let clip = query.clip.clamped();
     let bmin = DVec3::new(
-        extent.x * query.clip.min_norm[0],
-        extent.y * query.clip.min_norm[1],
-        extent.z * query.clip.min_norm[2],
+        extent.x * clip.min_norm[0],
+        extent.y * clip.min_norm[1],
+        extent.z * clip.min_norm[2],
     );
     let bmax = DVec3::new(
-        extent.x * query.clip.max_norm[0],
-        extent.y * query.clip.max_norm[1],
-        extent.z * query.clip.max_norm[2],
+        extent.x * clip.max_norm[0],
+        extent.y * clip.max_norm[1],
+        extent.z * clip.max_norm[2],
     );
 
     let (ro_rel, rd_f32) = query
@@ -120,19 +129,54 @@ pub fn pick_volume_ray_cached(
         .pixel_ray_camera_relative(query.pixel[0], query.pixel[1]);
     let ro = query.view.eye_world + ro_rel.as_dvec3();
     let rd = rd_f32.as_dvec3().normalize();
-    let (mut t_enter, mut t_exit) = intersect_aabb_f64(ro, rd, bmin, bmax);
+    let (aabb_enter, aabb_exit) = intersect_aabb_f64(ro, rd, bmin, bmax);
+    if aabb_exit < aabb_enter {
+        return PickResult::default();
+    }
+
+    let mut section_hit_t: Option<f64> = None;
+    for sp in query.section_planes {
+        let n = sp.normal();
+        let denom = rd.dot(n);
+        if denom.abs() < 1e-9 {
+            continue;
+        }
+        let t_p = (sp.origin_world - ro).dot(n) / denom;
+        if t_p < 0.0 {
+            continue;
+        }
+        let p = ro + rd * t_p;
+        if p.x < bmin.x - 1e-6
+            || p.y < bmin.y - 1e-6
+            || p.z < bmin.z - 1e-6
+            || p.x > bmax.x + 1e-6
+            || p.y > bmax.y + 1e-6
+            || p.z > bmax.z + 1e-6
+        {
+            continue;
+        }
+        let rel = p - sp.origin_world;
+        if rel.dot(sp.u_axis).abs() <= sp.half_extent_uv[0]
+            && rel.dot(sp.v_axis).abs() <= sp.half_extent_uv[1]
+            && section_hit_t.is_none_or(|best| t_p < best)
+        {
+            section_hit_t = Some(t_p);
+        }
+    }
+
+    let (mut t_enter, mut t_exit) = (aabb_enter, aabb_exit);
     let mut clipped_entry_normal: Option<DVec3> = None;
     if let Some(cp) = query.clip_plane {
         let pn = DVec3::new(cp[0], cp[1], cp[2]);
         let plen = pn.length();
-        if plen > 1e-9 {
+        if pn.is_finite() && cp[3].is_finite() && plen > 1e-9 {
             let nn = pn / plen;
             let pd = cp[3] / plen;
             let s0 = nn.dot(ro) + pd;
             let denom = nn.dot(rd);
             if denom.abs() < 1e-9 {
                 if s0 < 0.0 {
-                    return PickResult::default();
+                    t_exit = t_enter - 1.0;
                 }
             } else {
                 let t_plane = -s0 / denom;
@@ -148,40 +192,72 @@ pub fn pick_volume_ray_cached(
             }
         }
     }
-    if t_exit <= t_enter {
-        return PickResult::default();
-    }
-
-    let mut section_hit_t: Option<f64> = None;
-    for sp in query.section_planes {
-        let n = sp.normal();
-        let denom = rd.dot(n);
-        if denom.abs() < 1e-9 {
-            continue;
-        }
-        let t_p = (sp.origin_world - ro).dot(n) / denom;
-        if t_p > t_enter && t_p < t_exit {
-            let p = ro + rd * t_p;
-            let rel = p - sp.origin_world;
-            if rel.dot(sp.u_axis).abs() <= sp.half_extent_uv[0]
-                && rel.dot(sp.v_axis).abs() <= sp.half_extent_uv[1]
-            {
-                t_exit = t_p;
-                section_hit_t = Some(t_p);
-            }
-        }
-    }
 
     let ls = manifest.level_spacing_micrometers(level_idx);
     let level_spacing = DVec3::new(ls[0], ls[1], ls[2]);
+    let mut sampler = LevelSampler {
+        level_spacing,
+        dims: level.dimensions_xyz,
+        timepoint: query.timepoint,
+        lod: level_idx as u32,
+        filtering: query.filtering,
+        sample_level_voxel: &mut sample_level_voxel,
+    };
+
+    let make_section_pick = |sampler: &mut LevelSampler<'_, _>, t_p: f64| {
+        let p = ro + rd * t_p;
+        let sample_xyz = world_to_level_xyz(p, level_spacing, level.dimensions_xyz).or_else(|| {
+            if level.dimensions_xyz.contains(&0) {
+                return None;
+            }
+            Some([
+                ((p.x / level_spacing.x).floor() as i64)
+                    .clamp(0, i64::from(level.dimensions_xyz[0] - 1)) as u32,
+                ((p.y / level_spacing.y).floor() as i64)
+                    .clamp(0, i64::from(level.dimensions_xyz[1] - 1)) as u32,
+                ((p.z / level_spacing.z).floor() as i64)
+                    .clamp(0, i64::from(level.dimensions_xyz[2] - 1)) as u32,
+            ])
+        });
+        let channel_values = if let Some(lxyz) = sample_xyz {
+            sampler.sample_all_channels(lxyz, query.appearances)
+        } else {
+            Vec::new()
+        };
+        PickResult {
+            hit: true,
+            world_pos: p,
+            voxel_pos: physical_to_voxel(manifest, p),
+            winning_channel: 0,
+            raw_value: 0.0,
+            surface_normal: None,
+            channel_values,
+        }
+    };
+
+    if let Some(t_p) = section_hit_t {
+        if t_p <= t_enter {
+            return make_section_pick(&mut sampler, t_p);
+        }
+        if t_p < t_exit {
+            t_exit = t_p;
+        }
+    }
+    if t_exit <= t_enter {
+        if let Some(t_p) = section_hit_t {
+            return make_section_pick(&mut sampler, t_p);
+        }
+        return PickResult::default();
+    }
+
     let dir_vox = DVec3::new(
         rd.x / level_spacing.x,
         rd.y / level_spacing.y,
         rd.z / level_spacing.z,
     );
     let vox_per_unit = dir_vox.length().max(1e-6);
-    let any_iso = query
-        .appearances
+    let active_apps = &query.appearances[..query.appearances.len().min(MAX_VOLUME_CHANNELS)];
+    let any_iso = active_apps
         .iter()
         .any(|a| a.visible && a.mode == RenderMode::Iso);
     let (step_vox, max_steps) = if any_iso {
@@ -192,17 +268,9 @@ pub fn pick_volume_ray_cached(
     let step_dist = (step_vox / vox_per_unit).max((t_exit - t_enter) / max_steps as f64);
     let steps = (((t_exit - t_enter) / step_dist).ceil() as usize).clamp(1, max_steps);
     let dt = (t_exit - t_enter) / steps as f64;
-    let ch_len = query.appearances.len();
+    let ch_len = active_apps.len();
 
-    let mut sampler = LevelSampler {
-        level_spacing,
-        dims: level.dimensions_xyz,
-        timepoint: query.timepoint,
-        lod: level_idx as u32,
-        filtering: query.filtering,
-        sample_level_voxel: &mut sample_level_voxel,
-    };
-
+    let max_value = f32::from(manifest.intensity_type.max_value());
     let mut prev_iso_side = vec![0i32; ch_len];
     let mut prev_iso_valid = vec![false; ch_len];
     let mut best_mip_score = vec![0.0f32; ch_len];
@@ -244,7 +312,7 @@ pub fn pick_volume_ray_cached(
         let mut step_dvr_best_raw = 0.0f32;
         let mut step_dvr_best_contrib = 0.0f32;
 
-        for (c, app) in query.appearances.iter().enumerate() {
+        for (c, app) in active_apps.iter().enumerate() {
             if !app.visible {
                 continue;
             }
@@ -253,6 +321,10 @@ pub fn pick_volume_ray_cached(
                     prev_iso_valid[c] = false;
                     continue;
                 };
+                if !raw.is_finite() {
+                    prev_iso_valid[c] = false;
+                    continue;
+                }
                 let side = iso_side_cpu(raw, app);
                 let crossed = side == 0 || (prev_iso_valid[c] && prev_iso_side[c] * side < 0);
                 if crossed {
@@ -280,10 +352,12 @@ pub fn pick_volume_ray_cached(
             else {
                 continue;
             };
+            let opacity = finite_or(app.opacity, 0.0).clamp(0.0, 1.0);
             if app.mode == RenderMode::Dvr {
-                let mapped = map_intensity_cpu(raw, app);
+                let mapped = map_intensity_cpu(raw, app, max_value);
+                let density = finite_or(app.dvr_density, 0.0).max(0.0);
                 if mapped > 0.0 && dvr_trans > 0.005 {
-                    let sigma = mapped * app.dvr_density * app.opacity;
+                    let sigma = mapped * density * opacity;
                     step_dvr_sigma += sigma;
                     if sigma > step_dvr_best_contrib {
                         step_dvr_best_contrib = sigma;
@@ -292,10 +366,13 @@ pub fn pick_volume_ray_cached(
                     }
                 }
             } else {
-                let mapped = map_intensity_cpu(raw, app);
+                let mapped = map_intensity_cpu(raw, app, max_value);
                 if mapped > 1e-3 {
-                    let color_w = (app.color[0] + app.color[1] + app.color[2]).max(0.1);
-                    let score = mapped * app.opacity * color_w;
+                    let color_w = (finite_or(app.color[0], 0.0).clamp(0.0, 1.0)
+                        + finite_or(app.color[1], 0.0).clamp(0.0, 1.0)
+                        + finite_or(app.color[2], 0.0).clamp(0.0, 1.0))
+                    .max(0.1);
+                    let score = mapped * opacity * color_w;
                     let better_raw = if app.invert {
                         raw < best_mip_raw[c]
                     } else {
@@ -359,16 +436,7 @@ pub fn pick_volume_ray_cached(
     if !best.hit
         && let Some(t_p) = section_hit_t
     {
-        let p = ro + rd * t_p;
-        best = PickResult {
-            hit: true,
-            world_pos: p,
-            voxel_pos: physical_to_voxel(manifest, p),
-            winning_channel: 0,
-            raw_value: 0.0,
-            surface_normal: None,
-            channel_values: Vec::new(),
-        };
+        return make_section_pick(&mut sampler, t_p);
     }
 
     if best.hit
@@ -522,8 +590,9 @@ impl<F: FnMut(u32, u32, u32, [u32; 3]) -> Option<f32>> LevelSampler<'_, F> {
 }
 
 fn iso_side_cpu(raw: f32, app: &ChannelAppearance) -> i32 {
-    let hi = app.iso_high.max(app.iso_low);
-    if raw < app.iso_low {
+    let lo = finite_or(app.iso_low, 0.0);
+    let hi = finite_or(app.iso_high, lo).max(lo);
+    if raw < lo {
         -1
     } else if raw > hi {
         1

@@ -91,47 +91,16 @@ impl GpuPassTimer {
         encoder.copy_buffer_to_buffer(&self.resolve_buf, 0, &self.staging_buf, 0, byte_size);
         gpu.queue.submit(Some(encoder.finish()));
 
-        let slice = self.staging_buf.slice(0..byte_size);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        if let Err(e) = gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        }) {
-            self.staging_buf.unmap();
-            return Err(RenderError::Readback(e.to_string()));
-        }
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.staging_buf.unmap();
-                return Err(RenderError::Readback(e.to_string()));
+        gpu.map_staging_and_read(&self.staging_buf, 0..byte_size, true, |mapped| {
+            let timestamps: &[u64] = bytemuck::cast_slice(mapped);
+            let mut out = Vec::with_capacity(passes.len());
+            for &(label, s, e) in &passes {
+                let ticks = timestamps[e as usize].saturating_sub(timestamps[s as usize]);
+                let ms = (ticks as f64) * self.timestamp_period_ns / 1_000_000.0;
+                out.push((label, ms));
             }
-            Err(e) => {
-                self.staging_buf.unmap();
-                return Err(RenderError::Readback(e.to_string()));
-            }
-        }
-
-        let mapped = match slice.get_mapped_range() {
-            Ok(m) => m,
-            Err(e) => {
-                self.staging_buf.unmap();
-                return Err(RenderError::Readback(e.to_string()));
-            }
-        };
-        let timestamps: &[u64] = bytemuck::cast_slice(&mapped);
-        let mut out = Vec::with_capacity(passes.len());
-        for &(label, s, e) in &passes {
-            let ticks = timestamps[e as usize].saturating_sub(timestamps[s as usize]);
-            let ms = (ticks as f64) * self.timestamp_period_ns / 1_000_000.0;
-            out.push((label, ms));
-        }
-        drop(mapped);
-        self.staging_buf.unmap();
-        Ok(out)
+            out
+        })
     }
 
     fn alloc_pair(&mut self, label: &'static str) -> Option<(u32, u32)> {

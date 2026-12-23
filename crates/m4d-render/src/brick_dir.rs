@@ -1,7 +1,7 @@
-use crate::atlas::{
+use crate::context::GpuContext;
+use crate::page_table::{
     ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID, GpuPageTable,
 };
-use crate::context::GpuContext;
 use bytemuck::{Pod, Zeroable};
 
 pub const MAX_DIRECT_DIR_ENTRIES: usize = 262_144;

@@ -1,6 +1,6 @@
-use crate::atlas::{ENTRY_RESIDENT, GpuPageTable, PageTableEntry};
 use crate::context::{GpuContext, RenderError};
 use crate::lut::srgb_to_linear;
+use crate::page_table::{ENTRY_RESIDENT, GpuPageTable, PageTableEntry};
 use bytemuck::{Pod, Zeroable};
 use m4d_format::{BRICK_CORE_DIM, BrickKey};
 use std::collections::{HashMap, VecDeque};
@@ -181,7 +181,11 @@ impl LabelAtlas {
     pub fn set_display(&mut self, enabled: bool, channel: u32, opacity: f32) {
         self.enabled = enabled;
         self.active_channel = channel;
-        self.active_opacity = opacity.clamp(0.0, 1.0);
+        self.active_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.55
+        };
     }
 
     pub fn page_view(&self, index: usize) -> &wgpu::TextureView {

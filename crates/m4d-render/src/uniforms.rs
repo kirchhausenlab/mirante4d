@@ -1,7 +1,7 @@
 use crate::camera::{CameraView, SlicePlane};
 use crate::lut::srgb_to_linear;
 use crate::params::{
-    ClipBounds, Filtering, FoveationParams, HoverAid, OverlayLine, VolumeRenderParams,
+    ClipBounds, Filtering, FoveationParams, HoverAid, OverlayLine, VolumeRenderParams, finite_or,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
@@ -32,6 +32,7 @@ pub(crate) struct SliceUniformInput<'a> {
     pub lod: u32,
     pub channel_count: u32,
     pub page_mask: u32,
+    pub page_max_probes: u32,
     pub filtering: Filtering,
     pub page_slots: [u32; 3],
     pub page_texels: [u32; 3],
@@ -46,6 +47,7 @@ impl SliceUniforms {
             lod,
             channel_count,
             page_mask,
+            page_max_probes,
             filtering,
             page_slots,
             page_texels,
@@ -107,7 +109,7 @@ impl SliceUniforms {
                 page_mask,
                 u32::from(filtering == Filtering::Trilinear),
             ],
-            meta2: [level_count as u32, 0, 0, 0],
+            meta2: [level_count as u32, page_max_probes.max(1), 0, 0],
             scale_factors: [
                 plane.half_extent_uv[0] as f32,
                 plane.half_extent_uv[1] as f32,
@@ -151,6 +153,7 @@ pub(crate) struct VolumeUniformInput<'a> {
     pub lod: u32,
     pub channel_count: u32,
     pub page_mask: u32,
+    pub page_max_probes: u32,
     pub page_slots: [u32; 3],
     pub page_texels: [u32; 3],
     pub scalar_dir_dims: [u32; 4],
@@ -167,6 +170,7 @@ impl VolumeUniforms {
             lod,
             channel_count,
             page_mask,
+            page_max_probes,
             page_slots,
             page_texels,
             scalar_dir_dims,
@@ -186,31 +190,33 @@ impl VolumeUniforms {
         let eye_frac = (eye_v - eye_floor).as_vec3();
 
         let extent = dataset_physical_extent(manifest);
+        let clip = params.clip.clamped();
         let clip_min = DVec3::new(
-            extent.x * params.clip.min_norm[0].clamp(0.0, 1.0),
-            extent.y * params.clip.min_norm[1].clamp(0.0, 1.0),
-            extent.z * params.clip.min_norm[2].clamp(0.0, 1.0),
+            extent.x * clip.min_norm[0],
+            extent.y * clip.min_norm[1],
+            extent.z * clip.min_norm[2],
         ) - view.eye_world;
         let clip_max = DVec3::new(
-            extent.x * params.clip.max_norm[0].clamp(0.0, 1.0),
-            extent.y * params.clip.max_norm[1].clamp(0.0, 1.0),
-            extent.z * params.clip.max_norm[2].clamp(0.0, 1.0),
+            extent.x * clip.max_norm[0],
+            extent.y * clip.max_norm[1],
+            extent.z * clip.max_norm[2],
         ) - view.eye_world;
 
-        let light_world = if let Some(wdir) = params.lighting.world_direction_override {
+        let raw_light = if let Some(wdir) = params.lighting.world_direction_override {
             DVec3::new(f64::from(wdir[0]), f64::from(wdir[1]), f64::from(wdir[2]))
-                .normalize_or_zero()
-                .as_vec3()
         } else if params.lighting.tied_to_camera {
-            (-view.forward()).normalize_or_zero().as_vec3()
+            -view.forward()
         } else {
             DVec3::new(
                 f64::from(params.lighting.direction_view[0]),
                 f64::from(params.lighting.direction_view[1]),
                 f64::from(params.lighting.direction_view[2]),
             )
-            .normalize_or_zero()
-            .as_vec3()
+        };
+        let light_world = if raw_light.is_finite() && raw_light.length_squared() > 1e-12 {
+            raw_light.normalize().as_vec3()
+        } else {
+            glam::Vec3::new(0.35, 0.55, 0.76).normalize()
         };
 
         let level = &manifest.levels[safe_lod];
@@ -261,16 +267,16 @@ impl VolumeUniforms {
             ],
             light_dir: [light_world.x, light_world.y, light_world.z, 0.0],
             light_params: [
-                params.lighting.ambient,
-                params.lighting.diffuse,
-                params.lighting.specular,
+                finite_or(params.lighting.ambient, 0.25).max(0.0),
+                finite_or(params.lighting.diffuse, 0.75).max(0.0),
+                finite_or(params.lighting.specular, 0.25).max(0.0),
                 0.0,
             ],
             ray_params: [
-                params.samples_per_voxel,
+                finite_or(params.samples_per_voxel, 1.0).max(0.125),
                 0.0,
                 max_val_inv,
-                params.jitter_strength,
+                finite_or(params.jitter_strength, 0.0).max(0.0),
             ],
             meta: [
                 safe_lod as u32,
@@ -282,21 +288,21 @@ impl VolumeUniforms {
                 params.max_steps.max(16),
                 params.jitter_mode.as_u32(),
                 level_count as u32,
-                0,
+                page_max_probes.max(1),
             ],
             scalar_dir_dims,
             scalar_dir_origin,
             label_dir_dims,
             foveation_params: [
-                params.foveation.strength,
-                params.foveation.center_ndc[0],
-                params.foveation.center_ndc[1],
+                finite_or(params.foveation.strength, 0.0).max(0.0),
+                finite_or(params.foveation.center_ndc[0], 0.0),
+                finite_or(params.foveation.center_ndc[1], 0.0),
                 if params.passthrough_alpha { 1.0 } else { 0.0 },
             ],
             clip_plane_rel: if let Some(p) = params.clip_plane {
                 let n = DVec3::new(p[0], p[1], p[2]);
                 let nlen = n.length();
-                if nlen > 1e-9 {
+                if n.is_finite() && p[3].is_finite() && nlen > 1e-9 {
                     let nn = n / nlen;
                     let d_norm = p[3] / nlen;
                     let d_rel = d_norm + nn.dot(view.eye_world);
@@ -351,16 +357,17 @@ impl SlicePlane3dUniforms {
         let facing = normal.dot(view.forward()).abs() as f32;
         let lf = 0.2 + 0.8 * facing;
         let extent = dataset_physical_extent(manifest);
+        let clip = clip.clamped();
         let bmin = (DVec3::new(
-            extent.x * clip.min_norm[0].clamp(0.0, 1.0),
-            extent.y * clip.min_norm[1].clamp(0.0, 1.0),
-            extent.z * clip.min_norm[2].clamp(0.0, 1.0),
+            extent.x * clip.min_norm[0],
+            extent.y * clip.min_norm[1],
+            extent.z * clip.min_norm[2],
         ) - view.eye_world)
             .as_vec3();
         let bmax = (DVec3::new(
-            extent.x * clip.max_norm[0].clamp(0.0, 1.0),
-            extent.y * clip.max_norm[1].clamp(0.0, 1.0),
-            extent.z * clip.max_norm[2].clamp(0.0, 1.0),
+            extent.x * clip.max_norm[0],
+            extent.y * clip.max_norm[1],
+            extent.z * clip.max_norm[2],
         ) - view.eye_world)
             .as_vec3();
         Self {
@@ -398,9 +405,14 @@ impl HoverUniforms {
         } else {
             (view.right().as_vec3(), view.up().as_vec3(), 0.0f32)
         };
+        let radius = if hover.radius_world.is_finite() {
+            hover.radius_world.max(1e-4) as f32
+        } else {
+            1e-4
+        };
         Self {
             view_proj: view.camera_relative_view_proj().to_cols_array_2d(),
-            center_rel: [rel.x, rel.y, rel.z, hover.radius_world as f32],
+            center_rel: [rel.x, rel.y, rel.z, radius],
             right_vec: [right.x, right.y, right.z, 0.0],
             up_vec: [up.x, up.y, up.z, 0.0],
             color_linear: [
@@ -410,9 +422,9 @@ impl HoverUniforms {
                 is_disc,
             ],
             foveation_params: [
-                foveation.strength,
-                foveation.center_ndc[0],
-                foveation.center_ndc[1],
+                finite_or(foveation.strength, 0.0).max(0.0),
+                finite_or(foveation.center_ndc[0], 0.0),
+                finite_or(foveation.center_ndc[1], 0.0),
                 0.0,
             ],
         }
@@ -480,15 +492,16 @@ pub fn build_scene_line_vertices(
     }
 
     if params.show_clipping_box {
+        let clip = params.clip.clamped();
         let cmin = DVec3::new(
-            extent.x * params.clip.min_norm[0],
-            extent.y * params.clip.min_norm[1],
-            extent.z * params.clip.min_norm[2],
+            extent.x * clip.min_norm[0],
+            extent.y * clip.min_norm[1],
+            extent.z * clip.min_norm[2],
         );
         let cmax = DVec3::new(
-            extent.x * params.clip.max_norm[0],
-            extent.y * params.clip.max_norm[1],
-            extent.z * params.clip.max_norm[2],
+            extent.x * clip.max_norm[0],
+            extent.y * clip.max_norm[1],
+            extent.z * clip.max_norm[2],
         );
         let corners = box_corners(cmin, cmax);
         for (i, j) in EDGES {

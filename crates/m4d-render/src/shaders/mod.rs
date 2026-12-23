@@ -28,12 +28,12 @@ struct LabelUniforms {
 @group(2) @binding(5) var label_page_3: texture_3d<u32>;
 @group(2) @binding(6) var<uniform> label_u: LabelUniforms;
 
-fn lookup_label_entry(bx: u32, by: u32, bz: u32, ch: u32, lod: u32, mask: u32) -> PageTableEntry {
+fn lookup_label_entry(bx: u32, by: u32, bz: u32, ch: u32, lod: u32, mask: u32, max_probes: u32) -> PageTableEntry {
     let cl = (ch << 8u) | (lod & 0xFFu);
     var idx = brick_hash(bx, by, bz, cl) & mask;
     var empty: PageTableEntry;
     empty.flags = 0u;
-    for (var probe: u32 = 0u; probe < 64u; probe = probe + 1u) {
+    for (var probe: u32 = 0u; probe < max_probes; probe = probe + 1u) {
         let e = label_page_table[idx];
         if e.flags == 0u {
             return empty;
@@ -65,7 +65,7 @@ fn load_label_voxel(bx: u32, by: u32, bz: u32, lx: u32, ly: u32, lz: u32, lod: u
     if label_u.params.x == 0u {
         return 0u;
     }
-    let entry = lookup_label_entry(bx, by, bz, label_u.params.y, lod, label_u.params.z);
+    let entry = lookup_label_entry(bx, by, bz, label_u.params.y, lod, label_u.params.z, max(label_u.page_slots.w, 1u));
     if entry.flags != 1u {
         return 0u;
     }
@@ -271,12 +271,12 @@ fn brick_hash(bx: u32, by: u32, bz: u32, cl: u32) -> u32 {{
     return h ^ (h >> 16u);
 }}
 
-fn lookup_page_table(bx: u32, by: u32, bz: u32, ch: u32, lod: u32, mask: u32) -> PageTableEntry {{
+fn lookup_page_table(bx: u32, by: u32, bz: u32, ch: u32, lod: u32, mask: u32, max_probes: u32) -> PageTableEntry {{
     let cl = (ch << 8u) | (lod & 0xFFu);
     var idx = brick_hash(bx, by, bz, cl) & mask;
     var empty: PageTableEntry;
     empty.flags = 0u;
-    for (var probe: u32 = 0u; probe < 64u; probe = probe + 1u) {{
+    for (var probe: u32 = 0u; probe < max_probes; probe = probe + 1u) {{
         let e = page_table[idx];
         if e.flags == 0u {{
             return empty;

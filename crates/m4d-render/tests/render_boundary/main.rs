@@ -5,6 +5,8 @@ mod clip_and_focus;
 mod goldens;
 mod pipelines;
 mod precision_and_atlas;
+mod readback_atlas_picking;
+mod shader_hardening;
 mod stereo_foveation;
 
 use m4d_format::{BrickKey, PackageReader};

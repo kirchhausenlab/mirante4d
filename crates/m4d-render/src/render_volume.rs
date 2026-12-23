@@ -1,7 +1,7 @@
 use crate::camera::CameraView;
 use crate::context::GpuContext;
 use crate::lut::srgb_to_linear;
-use crate::params::{HoverAid, OverlayLine, SlicePlane3d, VolumeRenderParams};
+use crate::params::{HoverAid, MAX_VOLUME_CHANNELS, OverlayLine, SlicePlane3d, VolumeRenderParams};
 use crate::pipelines::create_uniform_buf;
 use crate::profiler::GpuPassTimer;
 use crate::renderer::{RenderCache, Sp3dSlot, VolumeRenderer};
@@ -9,8 +9,8 @@ use crate::shaders::{VolumeChTier, VolumePipelineKey};
 use crate::target::OffscreenTarget;
 use crate::tracks_gpu::{TrackSphereGpu, TrackSphereInstance, TrackSphereUniforms};
 use crate::uniforms::{
-    GeomUniforms, HoverUniforms, LineVertex, SlicePlane3dUniforms, VolumeUniformInput,
-    VolumeUniforms, build_scene_line_vertices,
+    GeomUniforms, HoverUniforms, LineVertex, MAX_LOD_LEVELS, SlicePlane3dUniforms,
+    VolumeUniformInput, VolumeUniforms, build_scene_line_vertices,
 };
 use m4d_format::{BRICK_CORE_DIM, Manifest};
 
@@ -67,7 +67,12 @@ impl VolumeRenderer {
         gpu.queue
             .write_buffer(&self.geom_uniform_buf, 0, bytemuck::bytes_of(&geom_u));
 
-        let max_lod = args.manifest.levels.len().saturating_sub(1) as u32;
+        let max_lod = args
+            .manifest
+            .levels
+            .len()
+            .min(MAX_LOD_LEVELS)
+            .saturating_sub(1) as u32;
         let safe_lod = args.lod.min(max_lod);
         let label_lod = self
             .label_atlas
@@ -84,9 +89,10 @@ impl VolumeRenderer {
         let vol_u = VolumeUniforms::build(&VolumeUniformInput {
             manifest: args.manifest,
             view: args.view,
-            lod: args.lod,
+            lod: safe_lod,
             channel_count: args.channel_count,
             page_mask: self.page_table.mask(),
+            page_max_probes: self.page_table.max_probes(),
             page_slots: layout.page_slots_xyz,
             page_texels: layout.page_texels_xyz,
             scalar_dir_dims,
@@ -199,7 +205,7 @@ impl VolumeRenderer {
             safe_lod,
             origin_xyz,
             subgrid_xyz,
-            args.channel_count,
+            args.channel_count.min(MAX_VOLUME_CHANNELS as u32),
         );
         let label_grid = args.manifest.levels[label_lod as usize].brick_grid_xyz();
         cache.label_dir.sync(

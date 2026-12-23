@@ -36,7 +36,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                            hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                            hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                             hit_prev_code = iso_code;
                             hit_opaque = true;
                             break;
@@ -50,7 +50,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                            hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                            hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                             hit_prev_code = iso_code;
                             hit_opaque = true;
                             break;
@@ -67,7 +67,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                     let side = iso_side(raw_norm, ch0);
                     let prev_side = i32(iso_code) - 2;
                     if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                        hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                        hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                         hit_prev_code = iso_code;
                         hit_opaque = true;
                         break;
@@ -94,7 +94,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                            hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                            hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                             hit_prev_code = iso_code;
                             hit_opaque = true;
                             break;
@@ -114,7 +114,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                         let side = iso_side(raw_norm, ch0);
                         let prev_side = i32(iso_code) - 2;
                         if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                            hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                            hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                             hit_prev_code = iso_code;
                             hit_opaque = true;
                             break;
@@ -136,7 +136,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                     let side = iso_side(raw_norm, ch0);
                     let prev_side = i32(iso_code) - 2;
                     if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                        hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                        hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                         hit_prev_code = iso_code;
                         hit_opaque = true;
                         break;
@@ -176,7 +176,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                             let side = iso_side(raw_norm, ch0);
                             let prev_side = i32(iso_code) - 2;
                             if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                                hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                                hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                                 hit_prev_code = iso_code;
                                 hit_opaque = true;
                                 break;
@@ -206,7 +206,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                             let side = iso_side(raw_norm, ch0);
                             let prev_side = i32(iso_code) - 2;
                             if side == 0 || (iso_code != 0u && prev_side * side < 0) {
-                                hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                                hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                                 hit_prev_code = iso_code;
                                 hit_opaque = true;
                                 break;
@@ -323,7 +323,7 @@ pub(crate) fn all_iso_one_body_wgsl(hardware_filterable: bool) -> String {
                 if lbl != 0u {{
                     let pal = label_palette[lbl];
                     if pal.a > 0.0 {{
-                        hit_t = clamp(t + f32(i) * dt, t_enter, t_exit);
+                        hit_t = clamp(sample_t + f32(i) * dt, t_enter, t_exit);
                         hit_lbl = lbl;
                         hit_opaque = true;
                         hit_is_label = true;

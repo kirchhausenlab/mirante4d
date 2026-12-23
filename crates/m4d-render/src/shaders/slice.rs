@@ -63,6 +63,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let page_mask = u.params_u0.z;
     let trilinear = u.params_u0.w;
     let level_count = max(u.params_u1.x, 1u);
+    let page_max_probes = max(u.params_u1.y, 1u);
     let max_val_inv = u.scale_factors.z;
 
     let v_u = vec3<u32>(v_int);
@@ -83,7 +84,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         for (var lod: u32 = target_lod; lod < level_count; lod = lod + 1u) {{
             let sc = u.level_scales[lod].xyz;
             let lv_u = v_u / sc;
-            let e = lookup_page_table(lv_u.x / 64u, lv_u.y / 64u, lv_u.z / 64u, ch.channel_index, lod, page_mask);
+            let e = lookup_page_table(lv_u.x / 64u, lv_u.y / 64u, lv_u.z / 64u, ch.channel_index, lod, page_mask, page_max_probes);
             if e.flags != 0u {{
                 let lv_rem = vec3<f32>(v_u % sc);
                 let lv_frac = (lv_rem + v_frac) / vec3<f32>(sc);
@@ -130,7 +131,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         let label_lod = label_u.params.w;
         let lsc = u.level_scales[label_lod].xyz;
         let llv = v_u / lsc;
-        let le = lookup_label_entry(llv.x / 64u, llv.y / 64u, llv.z / 64u, label_u.params.y, label_lod, label_u.params.z);
+        let le = lookup_label_entry(llv.x / 64u, llv.y / 64u, llv.z / 64u, label_u.params.y, label_lod, label_u.params.z, max(label_u.page_slots.w, 1u));
         if le.flags == 1u {{
             let lpage = le.page_slot >> 24u;
             let lslot = le.page_slot & 0x00FFFFFFu;

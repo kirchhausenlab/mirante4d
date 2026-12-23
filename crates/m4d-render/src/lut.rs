@@ -61,6 +61,10 @@ pub fn default_channel_color(index: usize) -> [f32; 3] {
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
+    if !c.is_finite() {
+        return 0.0;
+    }
+    let c = c.clamp(0.0, 1.0);
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -69,6 +73,9 @@ pub fn srgb_to_linear(c: f32) -> f32 {
 }
 
 pub fn linear_to_srgb(c: f32) -> f32 {
+    if !c.is_finite() {
+        return 0.0;
+    }
     let clamped = c.clamp(0.0, 1.0);
     if clamped <= 0.003_130_8 {
         clamped * 12.92

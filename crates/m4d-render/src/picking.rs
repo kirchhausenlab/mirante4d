@@ -1,5 +1,5 @@
 use crate::camera::{CameraView, SlicePlane};
-use crate::params::{ChannelAppearance, ClipBounds, Filtering, PickResult};
+use crate::params::{ChannelAppearance, ClipBounds, Filtering, PickResult, finite_or};
 use crate::picking_volume::{VolumePickQuery, pick_volume_ray_cached};
 use m4d_format::{BRICK_CORE_DIM, BrickData, BrickKey, Manifest, PackageReader, physical_to_voxel};
 use std::collections::HashMap;
@@ -50,6 +50,7 @@ pub fn pick_slice_voxel_cached(
     let mut best_raw = 0.0f32;
     let mut best_score = -1.0f32;
     let mut channel_values = vec![f32::NAN; appearances.len()];
+    let max_value = f32::from(manifest.intensity_type.max_value());
     for (c, app) in appearances.iter().enumerate() {
         if !app.visible {
             continue;
@@ -58,7 +59,8 @@ pub fn pick_slice_voxel_cached(
             continue;
         };
         channel_values[c] = raw;
-        let score = map_intensity_cpu(raw, app) * app.opacity;
+        let score =
+            map_intensity_cpu(raw, app, max_value) * finite_or(app.opacity, 0.0).clamp(0.0, 1.0);
         if score > best_score {
             best_score = score;
             best_channel = c as u32;
@@ -106,16 +108,27 @@ pub fn pick_volume_ray(
     )
 }
 
-pub(crate) fn map_intensity_cpu(raw: f32, app: &ChannelAppearance) -> f32 {
-    let span = (app.window_high - app.window_low).max(1e-6);
-    let mut t = ((raw - app.window_low) / span).clamp(0.0, 1.0);
+pub(crate) fn map_intensity_cpu(raw: f32, app: &ChannelAppearance, max_value: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let valid_max = if max_value.is_finite() && max_value > 1e-12 {
+        max_value
+    } else {
+        1.0
+    };
+    let inv_max = 1.0 / valid_max;
+    let lo = finite_or(app.window_low, 0.0) * inv_max;
+    let hi = finite_or(app.window_high, valid_max) * inv_max;
+    let span = (hi - lo).max(1e-6);
+    let mut t = ((raw * inv_max - lo) / span).clamp(0.0, 1.0);
     if app.invert {
         t = 1.0 - t;
     }
     if t <= 0.0 {
         return 0.0;
     }
-    let g = app.gamma.clamp(0.1, 10.0);
+    let g = finite_or(app.gamma, 1.0).clamp(0.05, 20.0);
     if (g - 1.0).abs() > 1e-4 {
         t.powf(1.0 / g)
     } else {

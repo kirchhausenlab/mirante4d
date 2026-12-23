@@ -4,6 +4,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
+pub const MAX_VOLUME_CHANNELS: usize = 16;
+
+pub(crate) fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RenderMode {
     Mip,
@@ -108,24 +114,27 @@ impl ChannelGpu {
         if app.invert {
             flags |= 2;
         }
-        let inv_max = if max_value > 0.0 {
-            1.0 / max_value
+        let valid_max = if max_value.is_finite() && max_value > 1e-12 {
+            max_value
         } else {
             1.0
         };
+        let inv_max = 1.0 / valid_max;
+        let iso_lo = finite_or(app.iso_low, 0.0);
+        let iso_hi = finite_or(app.iso_high, iso_lo).max(iso_lo);
         Self {
             color_rgb: [
                 crate::lut::srgb_to_linear(app.color[0]),
                 crate::lut::srgb_to_linear(app.color[1]),
                 crate::lut::srgb_to_linear(app.color[2]),
             ],
-            opacity: app.opacity.clamp(0.0, 1.0),
-            window_low: app.window_low * inv_max,
-            window_high: app.window_high * inv_max,
-            inv_gamma: 1.0 / app.gamma.clamp(0.05, 20.0),
-            dvr_density: app.dvr_density.max(0.0),
-            iso_low: app.iso_low * inv_max,
-            iso_high: app.iso_high * inv_max,
+            opacity: finite_or(app.opacity, 0.0).clamp(0.0, 1.0),
+            window_low: finite_or(app.window_low, 0.0) * inv_max,
+            window_high: finite_or(app.window_high, valid_max) * inv_max,
+            inv_gamma: 1.0 / finite_or(app.gamma, 1.0).clamp(0.05, 20.0),
+            dvr_density: finite_or(app.dvr_density, 0.0).max(0.0),
+            iso_low: iso_lo * inv_max,
+            iso_high: iso_hi * inv_max,
             mode: app.mode.as_u32(),
             lut_index: app.colormap.index(),
             flags,

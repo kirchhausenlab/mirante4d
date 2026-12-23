@@ -1,9 +1,10 @@
-use crate::atlas::{GpuPageTable, MAX_SCALAR_PAGES, PageTableEntry, ScalarAtlas};
+use crate::atlas::{MAX_SCALAR_PAGES, ScalarAtlas};
 use crate::brick_dir::{DirectBrickDir, DirectLabelDir};
 use crate::camera::{CameraView, SlicePlane};
 use crate::context::{GpuContext, RenderError};
 use crate::label_atlas::{LabelAtlas, MAX_LABEL_PAGES};
 use crate::lut::build_builtin_lut_table;
+use crate::page_table::{GpuPageTable, PageTableEntry};
 use crate::params::{ChannelAppearance, ChannelGpu, Filtering, FoveationParams, HoverAid};
 use crate::pipelines::{RendererPipelines, create_uniform_buf};
 use crate::profiler::GpuPassTimer;
@@ -11,7 +12,7 @@ use crate::shaders::{VolumeModeFamily, VolumePipelineKey};
 use crate::target::OffscreenTarget;
 use crate::tracks_gpu::TrackSphereUniforms;
 use crate::uniforms::{
-    GeomUniforms, HoverUniforms, SliceUniformInput, SliceUniforms, VolumeUniforms,
+    GeomUniforms, HoverUniforms, MAX_LOD_LEVELS, SliceUniformInput, SliceUniforms, VolumeUniforms,
 };
 use bytemuck::{Pod, Zeroable};
 use m4d_format::{IntensityType, Manifest};
@@ -377,6 +378,7 @@ impl VolumeRenderer {
             lod: args.lod,
             channel_count: args.channel_count,
             page_mask: self.page_table.mask(),
+            page_max_probes: self.page_table.max_probes(),
             filtering: args.filtering,
             page_slots: layout.page_slots_xyz,
             page_texels: layout.page_texels_xyz,
@@ -384,7 +386,12 @@ impl VolumeRenderer {
         });
         gpu.queue
             .write_buffer(&self.slice_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        let max_lod = args.manifest.levels.len().saturating_sub(1) as u32;
+        let max_lod = args
+            .manifest
+            .levels
+            .len()
+            .min(MAX_LOD_LEVELS)
+            .saturating_sub(1) as u32;
         let label_lod = self
             .label_atlas
             .label_lod_2d()
@@ -501,7 +508,7 @@ impl VolumeRenderer {
                 ll.page_slots_xyz[0],
                 ll.page_slots_xyz[1],
                 ll.page_slots_xyz[2],
-                0,
+                self.label_atlas.page_table().max_probes().max(1),
             ],
             params: [
                 u32::from(self.label_atlas.is_enabled()),

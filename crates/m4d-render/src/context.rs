@@ -258,28 +258,58 @@ impl GpuContext {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = staging.slice(..);
+        self.map_staging_and_read(&staging, 0..buffer_size, false, |mapped| {
+            let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
+            for row in 0..height as usize {
+                let start = row * padded_bytes_per_row as usize;
+                let end = start + unpadded_bytes_per_row as usize;
+                pixels.extend_from_slice(&mapped[start..end]);
+            }
+            pixels
+        })
+    }
+
+    pub(crate) fn map_staging_and_read<T>(
+        &self,
+        staging: &wgpu::Buffer,
+        range: std::ops::Range<u64>,
+        reused: bool,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, RenderError> {
+        if range.start > range.end || range.end > staging.size() {
+            return Err(RenderError::Readback(format!(
+                "readback range {}..{} exceeds buffer size {}",
+                range.start,
+                range.end,
+                staging.size()
+            )));
+        }
+        if !range.start.is_multiple_of(wgpu::MAP_ALIGNMENT)
+            || !(range.end - range.start).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(RenderError::Readback(format!(
+                "readback range {}..{} is not aligned",
+                range.start, range.end
+            )));
+        }
+        let slice = staging.slice(range);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        if let Err(e) = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        }) {
-            staging.unmap();
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            if reused {
+                match rx.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) | Ok(Ok(())) => staging.unmap(),
+                    Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
             return Err(RenderError::Readback(e.to_string()));
         }
         match rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                staging.unmap();
-                return Err(RenderError::Readback(e.to_string()));
-            }
-            Err(e) => {
-                staging.unmap();
-                return Err(RenderError::Readback(e.to_string()));
-            }
+            Ok(Err(e)) => return Err(RenderError::Readback(e.to_string())),
+            Err(e) => return Err(RenderError::Readback(e.to_string())),
         }
 
         let mapped = match slice.get_mapped_range() {
@@ -289,15 +319,10 @@ impl GpuContext {
                 return Err(RenderError::Readback(e.to_string()));
             }
         };
-        let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
-        for row in 0..height as usize {
-            let start = row * padded_bytes_per_row as usize;
-            let end = start + unpadded_bytes_per_row as usize;
-            pixels.extend_from_slice(&mapped[start..end]);
-        }
+        let out = read(&mapped);
         drop(mapped);
         staging.unmap();
-        Ok(pixels)
+        Ok(out)
     }
 
     pub fn wait_idle(&self) {

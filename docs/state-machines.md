@@ -48,12 +48,12 @@ Concise reference of explicit and implicit state machines across Mirante4D's eig
 
 ### Rendering & Video Encoding
 
-- **SM-08 — `VolumeRenderer`, Atlases, `MaskPool` & `RenderCache`** (`m4d-render/src/{renderer,atlas,mask_pool,label_atlas,brick_dir,render_volume}.rs`)
+- **SM-08 — `VolumeRenderer`, Atlases, `MaskPool` & `RenderCache`** (`m4d-render/src/{renderer,atlas,page_table,mask_pool,label_atlas,brick_dir,render_volume}.rs`)
   - *States:* Dynamic paged `ScalarAtlas` (`<= 8` pages) + `MaskPool`, `LabelAtlas` (`<= 4` pages), `GpuPageTable`, cached bind groups (`RenderCache`).
   - *Invariants:* `resize_atlas_budget` and `clear` invalidate `page_table`, `DirectBrickDir`, and `MaskPool` headers; `LabelAtlas` compacts stale LRU entries and falls back to eviction on page OOM; `RenderCache` evicts destroyed `OffscreenTarget`s.
 - **SM-09 — GPU Staging Readback & `GpuPassTimer`** (`m4d-render/src/{context,nv12,alpha_pack,profiler}.rs`)
   - *States:* Staging buffer `Unmapped` ⇄ `PendingMap` → `Mapped`; `GpuPassTimer` `Idle` ⇄ `Recording`.
-  - *Invariants:* `unmap()` is only valid while `Active`/`Waiting`; `GpuPassTimer` clears `passes` on both success and failure and returns `None` on overflow (*known bug:* `context.rs`, `nv12.rs`, and `profiler.rs` currently call `unmap()` after `map_async`/`poll` failure when already `Idle`, panicking with `BufferAccessError::NotMapped`; see [issues.md](issues.md) `I-06`).
+  - *Invariants:* `unmap()` runs only while `Active` (or on `poll` failure for reused staging buffers when `try_recv()` is `Empty | Ok(Ok(()))`), never when `Idle` or disconnected; `GpuPassTimer` clears `passes` on both success and failure and returns `None` on overflow.
 - **SM-10 — Hardware Video Encoders** (`m4d-video-enc/src/{nvenc,vaapi,videotoolbox,mediafoundation,lossless}.rs`)
   - *States:* `Uninitialized` → `Ready(pending_idr)` ⇄ `Encoding` ⇄ `Reconfiguring` → `Dropped`.
   - *Invariants:* `pending_idr` clears only after an IDR packet succeeds; partial init/encode/reconfigure errors clean up FFI/COM/VA/CF handles; `Drop` drains async callbacks before freeing state.

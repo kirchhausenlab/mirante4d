@@ -3,7 +3,7 @@ use super::volume_iso::{all_iso_body_wgsl, all_iso_one_body_wgsl};
 use super::volume_mip::{all_mip_multi_body_wgsl, all_mip_one_body_wgsl};
 use super::volume_modes::all_dvr_body_wgsl;
 use super::{common_atlas_wgsl, common_label_wgsl};
-use crate::params::{ChannelAppearance, RenderMode};
+use crate::params::{ChannelAppearance, MAX_VOLUME_CHANNELS, RenderMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VolumeChTier {
@@ -34,7 +34,7 @@ impl VolumeModeFamily {
         let mut has_mip = false;
         let mut has_dvr = false;
         let mut has_iso = false;
-        for a in appearances {
+        for a in appearances.iter().take(MAX_VOLUME_CHANNELS) {
             if !a.visible {
                 continue;
             }
@@ -217,7 +217,7 @@ fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_c
     for (var lod: u32 = target_lod; lod < level_count; lod = lod + 1u) {
         let r = u.level_rel_scale[lod].xyz;
         let fvi = vu / r;
-        let entry = lookup_page_table(fvi.x / 64u, fvi.y / 64u, fvi.z / 64u, ch_idx, lod, mask);
+        let entry = lookup_page_table(fvi.x / 64u, fvi.y / 64u, fvi.z / 64u, ch_idx, lod, mask, max(u.params_u1.w, 1u));
         if entry.flags == 0u {
             continue;
         }
@@ -271,7 +271,7 @@ fn lookup_label_fast(bx: u32, by: u32, bz: u32, label_lod: u32) -> u32 {
         let idx = (bz * u.label_dir_dims.y + by) * u.label_dir_dims.x + bx;
         return label_direct_dir[idx];
     }
-    let e = lookup_label_entry(bx, by, bz, label_u.params.y, label_lod, label_u.params.z);
+    let e = lookup_label_entry(bx, by, bz, label_u.params.y, label_lod, label_u.params.z, max(label_u.page_slots.w, 1u));
     if e.flags == 1u {
         return (1u << 30u) | (e.page_slot & 0x3FFFFFFFu);
     }
@@ -517,6 +517,7 @@ fn shade_volume_pixel(pixel: vec2<i32>, pos_xy: vec2<f32>, uv: vec2<f32>) -> vec
     let target_lod = u.params_u0.x;
     let channel_count = {ch_count_expr};
     let page_mask = u.params_u0.z;
+    let page_max_probes = max(u.params_u1.w, 1u);
     let trilinear = u.params_u0.w;
     let max_steps = u.params_u1.x;
     let jitter_mode = u.params_u1.y;

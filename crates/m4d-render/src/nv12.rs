@@ -446,35 +446,5 @@ pub fn read_staging_buffer(
     staging_buf: &wgpu::Buffer,
     len: usize,
 ) -> Result<Vec<u8>, RenderError> {
-    let slice = staging_buf.slice(..len as u64);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    if let Err(e) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
-        staging_buf.unmap();
-        return Err(RenderError::Readback(e.to_string()));
-    }
-    match rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            staging_buf.unmap();
-            return Err(RenderError::Readback(e.to_string()));
-        }
-        Err(e) => {
-            staging_buf.unmap();
-            return Err(RenderError::Readback(e.to_string()));
-        }
-    }
-    let mapped = match slice.get_mapped_range() {
-        Ok(m) => m,
-        Err(e) => {
-            staging_buf.unmap();
-            return Err(RenderError::Readback(e.to_string()));
-        }
-    };
-    let out = mapped.to_vec();
-    drop(mapped);
-    staging_buf.unmap();
-    Ok(out)
+    gpu.map_staging_and_read(staging_buf, 0..len as u64, true, |mapped| mapped.to_vec())
 }

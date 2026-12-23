@@ -21,8 +21,13 @@ pub struct TrackSphereGpu {
 impl TrackSphereGpu {
     pub fn from_instance(view: &CameraView, inst: &TrackSphereInstance) -> Self {
         let rel = (inst.center_world - view.eye_world).as_vec3();
+        let radius = if inst.radius_world.is_finite() {
+            inst.radius_world.max(1e-4)
+        } else {
+            1e-4
+        };
         Self {
-            center_rel_radius: [rel.x, rel.y, rel.z, inst.radius_world.max(1e-4)],
+            center_rel_radius: [rel.x, rel.y, rel.z, radius],
             color_linear_pick: [
                 srgb_to_linear(inst.color_srgb[0]),
                 srgb_to_linear(inst.color_srgb[1]),
@@ -118,7 +123,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let surface_rel = in.center_rel
         + (u.right_vec.xyz * in.quad_uv.x + u.up_vec.xyz * in.quad_uv.y - u.forward_vec.xyz * nz) * in.radius;
     let clip = u.view_proj * vec4<f32>(surface_rel, 1.0);
-    let depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    let depth = select(0.0, clamp(clip.z / max(clip.w, 1e-6), 0.0, 1.0), clip.w > 0.0);
 
     let ldir = normalize(vec3<f32>(0.4, 0.6, 0.7));
     let n_view = normalize(vec3<f32>(in.quad_uv.x, in.quad_uv.y, nz));

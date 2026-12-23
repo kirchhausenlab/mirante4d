@@ -1,64 +1,9 @@
 use crate::context::{GpuContext, RenderError};
 use crate::mask_pool::MaskPool;
-use bytemuck::{Pod, Zeroable};
 use m4d_format::{BRICK_PAYLOAD_DIM, BrickKey, IntensityType};
 use std::collections::{HashMap, VecDeque};
 
 pub const MAX_SCALAR_PAGES: usize = 8;
-pub const ENTRY_EMPTY: u32 = 0;
-pub const ENTRY_RESIDENT: u32 = 1;
-pub const ENTRY_CONSTANT: u32 = 2;
-pub const ENTRY_RESIDENT_MASKED: u32 = 3;
-pub const ENTRY_VOID: u32 = 4;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq, Eq)]
-pub struct PageTableEntry {
-    pub bx: u32,
-    pub by: u32,
-    pub bz: u32,
-    pub channel_lod: u32,
-    pub page_slot: u32,
-    pub min_max: u32,
-    pub flags: u32,
-    pub _pad: u32,
-}
-
-impl PageTableEntry {
-    pub fn pack_channel_lod(channel: u32, lod: u32) -> u32 {
-        (channel << 8) | (lod & 0xFF)
-    }
-
-    pub fn channel(self) -> u32 {
-        self.channel_lod >> 8
-    }
-
-    pub fn lod(self) -> u32 {
-        self.channel_lod & 0xFF
-    }
-
-    pub fn pack_page_slot(page: u32, slot: u32) -> u32 {
-        (page << 24) | (slot & 0x00FF_FFFF)
-    }
-
-    pub fn pack_min_max(min_val: u16, max_val: u16) -> u32 {
-        u32::from(min_val) | (u32::from(max_val) << 16)
-    }
-}
-
-pub fn brick_hash(bx: u32, by: u32, bz: u32, channel_lod: u32) -> u32 {
-    let mut h = bx.wrapping_mul(0x9E37_79B1);
-    h ^= by.wrapping_mul(0x85EB_CA77);
-    h = h.rotate_left(13).wrapping_mul(0xC2B2_AE3D);
-    h ^= bz.wrapping_mul(0x27D4_EB2F);
-    h = h.rotate_left(15).wrapping_mul(0x1656_67B1);
-    h ^= channel_lod;
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846C_A68B);
-    h ^ (h >> 16)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtlasLayout {
@@ -425,7 +370,7 @@ impl ScalarAtlas {
 
     fn evict_masked_brick(&mut self, gpu: &GpuContext) -> Result<(), RenderError> {
         let mut deferred = Vec::new();
-        let mut fallback: Option<(BrickKey, u64)> = None;
+        let mut fallback_idx: Option<usize> = None;
         while let Some((candidate, stamp)) = self.lru.pop_front() {
             let Some(&(slot, cur_stamp)) = self.resident.get(&candidate) else {
                 continue;
@@ -438,35 +383,36 @@ impl ScalarAtlas {
                 continue;
             }
             if self.pinned.contains_key(&candidate) {
-                if fallback.is_none() {
-                    fallback = Some((candidate, stamp));
-                } else {
-                    deferred.push((candidate, stamp));
+                if fallback_idx.is_none() {
+                    fallback_idx = Some(deferred.len());
                 }
+                deferred.push((candidate, stamp));
                 continue;
             }
             if let Some((evicted, _)) = self.resident.remove(&candidate) {
-                if let Some(fb) = fallback {
-                    self.lru.push_back(fb);
-                }
-                for item in deferred {
-                    self.lru.push_back(item);
+                for item in deferred.into_iter().rev() {
+                    self.lru.push_front(item);
                 }
                 self.release_evicted_mask(gpu, evicted);
                 self.free_slots.push((evicted.page, evicted.local_slot));
                 return Ok(());
             }
         }
-        for item in deferred {
-            self.lru.push_back(item);
-        }
-        if let Some((candidate, _)) = fallback
-            && let Some((evicted, _)) = self.resident.remove(&candidate)
-        {
-            self.generation = self.generation.wrapping_add(1);
-            self.release_evicted_mask(gpu, evicted);
-            self.free_slots.push((evicted.page, evicted.local_slot));
-            return Ok(());
+        if let Some(idx) = fallback_idx {
+            let (candidate, _) = deferred.remove(idx);
+            for item in deferred.into_iter().rev() {
+                self.lru.push_front(item);
+            }
+            if let Some((evicted, _)) = self.resident.remove(&candidate) {
+                self.generation = self.generation.wrapping_add(1);
+                self.release_evicted_mask(gpu, evicted);
+                self.free_slots.push((evicted.page, evicted.local_slot));
+                return Ok(());
+            }
+        } else {
+            for item in deferred.into_iter().rev() {
+                self.lru.push_front(item);
+            }
         }
         Err(RenderError::OutOfMemory(
             "scalar mask pool has no evictable masked slots".to_string(),
@@ -550,8 +496,8 @@ impl ScalarAtlas {
                 continue;
             }
             if let Some((evicted, _)) = self.resident.remove(&candidate) {
-                for item in deferred {
-                    self.lru.push_back(item);
+                for item in deferred.into_iter().rev() {
+                    self.lru.push_front(item);
                 }
                 self.release_evicted_mask(gpu, evicted);
                 return Ok((evicted.page, evicted.local_slot));
@@ -559,8 +505,8 @@ impl ScalarAtlas {
         }
         let mut iter = deferred.into_iter();
         if let Some((candidate, _)) = iter.next() {
-            for item in iter {
-                self.lru.push_back(item);
+            for item in iter.rev() {
+                self.lru.push_front(item);
             }
             if let Some((evicted, _)) = self.resident.remove(&candidate) {
                 self.generation = self.generation.wrapping_add(1);
@@ -571,113 +517,5 @@ impl ScalarAtlas {
         Err(RenderError::OutOfMemory(
             "scalar atlas has no evictable slots".to_string(),
         ))
-    }
-}
-
-pub struct GpuPageTable {
-    entries: Vec<PageTableEntry>,
-    mask: u32,
-    buffer: wgpu::Buffer,
-    generation: u64,
-    content_version: u64,
-}
-
-impl GpuPageTable {
-    pub fn new(gpu: &GpuContext, initial_capacity: usize) -> Self {
-        let cap = initial_capacity.max(256).next_power_of_two();
-        let entries = vec![PageTableEntry::zeroed(); cap];
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("page-table-ssbo"),
-            size: (cap * std::mem::size_of::<PageTableEntry>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            entries,
-            mask: (cap as u32) - 1,
-            buffer,
-            generation: 1,
-            content_version: 1,
-        }
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn content_version(&self) -> u64 {
-        self.content_version
-    }
-
-    pub fn mask(&self) -> u32 {
-        self.mask
-    }
-
-    pub fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
-    }
-
-    pub fn entries(&self) -> &[PageTableEntry] {
-        &self.entries
-    }
-
-    pub fn rebuild(&mut self, gpu: &GpuContext, active: &[PageTableEntry]) {
-        let needed = (active.len().saturating_mul(2).max(256)).next_power_of_two();
-        if needed != self.entries.len() {
-            self.entries = vec![PageTableEntry::zeroed(); needed];
-            self.mask = (needed as u32) - 1;
-            self.buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("page-table-ssbo"),
-                size: (needed * std::mem::size_of::<PageTableEntry>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.generation = self.generation.wrapping_add(1);
-        } else {
-            self.entries.fill(PageTableEntry::zeroed());
-        }
-
-        let mask = self.mask;
-        for &entry in active {
-            if entry.flags == ENTRY_EMPTY {
-                continue;
-            }
-            let mut idx = brick_hash(entry.bx, entry.by, entry.bz, entry.channel_lod) & mask;
-            loop {
-                let slot = &mut self.entries[idx as usize];
-                if slot.flags == ENTRY_EMPTY {
-                    *slot = entry;
-                    break;
-                }
-                idx = (idx + 1) & mask;
-            }
-        }
-        gpu.queue
-            .write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.entries));
-        self.content_version = self.content_version.wrapping_add(1);
-    }
-
-    pub fn lookup_cpu(
-        &self,
-        bx: u32,
-        by: u32,
-        bz: u32,
-        channel: u32,
-        lod: u32,
-    ) -> Option<PageTableEntry> {
-        let cl = PageTableEntry::pack_channel_lod(channel, lod);
-        let mask = self.mask;
-        let mut idx = brick_hash(bx, by, bz, cl) & mask;
-        for _ in 0..=mask {
-            let e = self.entries[idx as usize];
-            if e.flags == ENTRY_EMPTY {
-                return None;
-            }
-            if e.bx == bx && e.by == by && e.bz == bz && e.channel_lod == cl {
-                return Some(e);
-            }
-            idx = (idx + 1) & mask;
-        }
-        None
     }
 }
