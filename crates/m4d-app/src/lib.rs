@@ -1,7 +1,10 @@
 mod annotation_list;
 mod app;
 mod app_actions;
+mod app_dialogs;
+mod app_keyboard;
 mod app_shell;
+mod app_viewer;
 mod channel_ui;
 mod channels_bar;
 mod config;
@@ -20,6 +23,7 @@ mod render_ui;
 mod resource_ui;
 mod seg_ui;
 mod start_ui;
+mod tab_lifecycle;
 mod tab_ops;
 mod tabs;
 mod theme;

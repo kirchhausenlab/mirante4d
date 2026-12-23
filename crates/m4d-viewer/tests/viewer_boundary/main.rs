@@ -1,6 +1,7 @@
 mod focus_and_park;
 mod lod_and_sections;
 mod residency;
+mod residency_hardening;
 mod segmentation;
 
 use m4d_render::{ENTRY_EMPTY, GpuContext, VolumeRenderer};

@@ -1,9 +1,11 @@
+mod atlas_lifecycle;
 mod background_mask;
+mod cache_and_readback;
+mod clip_and_focus;
 mod goldens;
 mod pipelines;
 mod precision_and_atlas;
-mod resource_lifecycle;
-mod stereo_and_clip;
+mod stereo_foveation;
 
 use m4d_format::{BrickKey, PackageReader};
 use m4d_render::{

@@ -1,0 +1,195 @@
+use m4d_vr::lan::protocol::{ServerMessage, encode_server_message};
+use std::process::Command;
+use tempfile::tempdir;
+
+#[test]
+fn js_receiver_app_visibilitychange_and_pose_gating() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let app_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("receiver/app.js");
+    let decode_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("receiver/decode.js");
+    let gl_stub = dir.path().join("gl.js");
+    std::fs::write(
+        &gl_stub,
+        "export class XrGlRenderer { constructor(gl) { this.gl = gl; } uploadStereo() {} uploadMenu() {} renderEye() {} dispose() {} }\n",
+    )
+    .unwrap();
+    let patched_app = dir.path().join("app_patched.mjs");
+
+    let pair_resp_bytes = encode_server_message(&ServerMessage::PairResponse {
+        accepted: true,
+        generation: 1,
+        config_json: "{}".to_string(),
+    });
+    let pair_resp_hex: String = pair_resp_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let driver = dir.path().join("driver.mjs");
+    std::fs::write(
+        &driver,
+        r#"
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [appPath, decodePath, glStubPath, patchedPath, pairHex] = process.argv.slice(2);
+const decodeUrl = pathToFileURL(decodePath).href;
+const glUrl = pathToFileURL(glStubPath).href;
+const patchedSrc = readFileSync(appPath, "utf8")
+  .replace('"/decode.js"', JSON.stringify(decodeUrl))
+  .replace('"/gl.js"', JSON.stringify(glUrl));
+writeFileSync(patchedPath, patchedSrc);
+const appUrl = pathToFileURL(patchedPath).href;
+const pairBytes = new Uint8Array(pairHex.match(/../g).map((h) => parseInt(h, 16)));
+const elements = {
+  pin: { value: "123456" },
+  connectBtn: { onclick: null },
+  enterVrBtn: { disabled: true, onclick: null },
+  enterArBtn: { disabled: true, onclick: null },
+  status: { textContent: "" },
+  xrCanvas: {
+    getContext: () => ({
+      FRAMEBUFFER: 1, COLOR_BUFFER_BIT: 2, DEPTH_BUFFER_BIT: 4,
+      makeXRCompatible: async () => {},
+      bindFramebuffer() {}, clearColor() {}, clear() {}, viewport() {},
+    }),
+  },
+};
+globalThis.document = { getElementById: (id) => elements[id] };
+globalThis.location = { search: "", protocol: "https:", host: "127.0.0.1:8443" };
+globalThis.performance = { now: () => 1000 };
+globalThis.Worker = class { postMessage() {} };
+globalThis.XRWebGLLayer = class {
+  constructor() { this.framebuffer = {}; }
+  getViewport() { return { x: 0, y: 0, width: 64, height: 64 }; }
+};
+
+let sent = [];
+let activeSock = null;
+class FakeWS {
+  static OPEN = 1;
+  constructor() {
+    this.readyState = 1;
+    activeSock = this;
+  }
+  send(buf) { sent.push(new Uint8Array(buf)); }
+  close() { this.readyState = 3; }
+}
+globalThis.WebSocket = FakeWS;
+
+let nextVis = "visible";
+let lastXrSession = null;
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: {
+    xr: {
+      isSessionSupported: async () => true,
+      requestSession: async () => {
+        const s = {
+          visibilityState: nextVis,
+          onend: null,
+          onvisibilitychange: null,
+          rafCb: null,
+          ended: false,
+          renderState: { baseLayer: null },
+          inputSources: [],
+          updateRenderState(rs) { this.renderState = rs; },
+          requestReferenceSpace: async () => ({ onreset: null }),
+          requestAnimationFrame(cb) { this.rafCb = cb; },
+          async end() { this.ended = true; if (this.onend) this.onend(); },
+        };
+        lastXrSession = s;
+        return s;
+      },
+    },
+  },
+});
+
+await import(appUrl);
+await new Promise((r) => setTimeout(r, 10));
+activeSock.onopen();
+activeSock.onmessage({ data: pairBytes.buffer });
+
+const makeFrame = (session) => ({
+  session,
+  getViewerPose: () => ({
+    transform: { position: { x: 0, y: 1.5, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+    views: [0, 1].map(() => ({
+      transform: {
+        position: { x: 0, y: 1.5, z: 0 },
+        orientation: { x: 0, y: 0, z: 0, w: 1 },
+        inverse: { matrix: new Float32Array(16) },
+      },
+      projectionMatrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,-1,-1, 0,0,-0.1,0]),
+    })),
+  }),
+});
+
+sent = [];
+nextVis = "visible";
+elements.enterVrBtn.onclick();
+await new Promise((r) => setTimeout(r, 15));
+assert.equal(sent.length, 1);
+assert.equal(sent[0][1], 0x05);
+assert.equal(sent[0][6], 1);
+
+sent = [];
+lastXrSession.rafCb(16, makeFrame(lastXrSession));
+assert.equal(sent.some((m) => m[1] === 0x02), true);
+
+sent = [];
+lastXrSession.visibilityState = "visible-blurred";
+lastXrSession.onvisibilitychange();
+assert.equal(sent.length, 1);
+assert.equal(sent[0][1], 0x05);
+assert.equal(sent[0][6], 3);
+
+sent = [];
+lastXrSession.rafCb(32, makeFrame(lastXrSession));
+assert.equal(sent.some((m) => m[1] === 0x02), false);
+
+sent = [];
+lastXrSession.visibilityState = "visible";
+lastXrSession.onvisibilitychange();
+assert.equal(sent.length, 1);
+assert.equal(sent[0][1], 0x05);
+assert.equal(sent[0][6], 4);
+
+sent = [];
+lastXrSession.rafCb(48, makeFrame(lastXrSession));
+assert.equal(sent.some((m) => m[1] === 0x02), true);
+
+sent = [];
+nextVis = "visible-blurred";
+elements.enterVrBtn.onclick();
+await new Promise((r) => setTimeout(r, 15));
+const evKinds = sent.filter((m) => m[1] === 0x05).map((m) => m[6]);
+assert.deepEqual(evKinds.slice(-2), [1, 3]);
+sent = [];
+lastXrSession.rafCb(64, makeFrame(lastXrSession));
+assert.equal(sent.some((m) => m[1] === 0x02), false);
+
+const closingSession = lastXrSession;
+activeSock.onclose();
+assert.equal(closingSession.onvisibilitychange, null);
+assert.equal(closingSession.onend, null);
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new("node")
+        .arg(&driver)
+        .arg(&app_path)
+        .arg(&decode_path)
+        .arg(&gl_stub)
+        .arg(&patched_app)
+        .arg(&pair_resp_hex)
+        .output()
+        .expect("node must run receiver visibility test");
+    assert!(
+        out.status.success(),
+        "node receiver test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

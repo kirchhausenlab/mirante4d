@@ -11,13 +11,13 @@ Contributions, bug reports, and feature suggestions are welcome!
 ## Building & Running
 
 ```sh
-cargo run --release -p m4d-app
+cargo run --release -p m4d-app --bin m4d-app
 ```
 
 You can also pass a dataset directly:
 
 ```sh
-cargo run --release -p m4d-app -- /path/to/dataset.m4d
+cargo run --release -p m4d-app --bin m4d-app -- /path/to/dataset.m4d
 ```
 
 ## Verification Checks
@@ -36,4 +36,4 @@ See [docs/testing.md](docs/testing.md) for details on the test tiers, golden fix
 
 - Follow the one-way crate dependency architecture documented in [docs/architecture.md](docs/architecture.md).
 - Keep modules small, focused, and easy to read (see [AGENTS.md](AGENTS.md) for project conventions, including the no-comments rule in first-party `.rs`/`.wgsl` files and the real-code testing policy).
-- Update `docs/architecture.md`, `docs/format.md`, `docs/testing.md`, or `docs/vr.md` whenever your change alters behavior or schemas.
+- Update `docs/architecture.md`, `docs/format.md`, `docs/vr.md`, `docs/testing.md`, `docs/state-machines.md`, or `docs/issues.md` whenever your change alters behavior or schemas.

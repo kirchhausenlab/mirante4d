@@ -29,8 +29,8 @@
   - Golden tests: compact committed fixtures for `.m4d` v1 binary layout, VR wire packets, TrackMate/Napari CSVs, and deterministic `128×128` RGBA8 GPU renders (`M4D_UPDATE_GOLDENS=1` to update).
 - Never assert wall-clock performance in debug tests; measure performance in `--release` with `cargo run --release --bin m4d-bench` (GPU timestamp queries, warmup, percentiles, JSON baseline diffing).
 - Substitute only external OS surfaces (such as file dialogs), never first-party crates.
-- Check `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` at every increment.
+- Check `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` at every increment.
 
 ## Documentation
 
-- Keep `docs/architecture.md`, `docs/format.md`, and `docs/testing.md` concise, factual, and synchronized with the code.
+- Keep `docs/architecture.md`, `docs/format.md`, `docs/vr.md`, `docs/testing.md`, `docs/state-machines.md`, and `docs/issues.md` concise, factual, and synchronized with the code.

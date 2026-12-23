@@ -3,6 +3,7 @@ mod segmentation;
 mod session;
 mod store_integrity;
 mod tracks;
+mod validation_hardening;
 
 use m4d_format::{
     BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, ChannelInfo, FORMAT_VERSION,

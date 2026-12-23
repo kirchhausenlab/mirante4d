@@ -1,139 +1,22 @@
-use crate::background::{BackgroundMaskConfig, BrickBackgroundMask};
+use crate::background::BrickBackgroundMask;
 use crate::calibration::{ChannelCalibration, calibrate_channels};
 use crate::error::PackagingError;
 use crate::hierarchy::{HierarchyBuildParams, build_volume_hierarchy};
+use crate::pipeline_seg::{PackagedSegSpec, write_packaged_segmentation};
+pub use crate::pipeline_types::{
+    ChannelSourceConfig, ChannelSourceKind, PackagingConfig, PackagingOutput, PackagingPhase,
+    PackagingProgress, PackagingWarning,
+};
 use crate::source::{SourceDataset, SourceInspection};
 use crossbeam_channel::Sender;
-use m4d_annotations::{
-    LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, LabelInfo, SegmentationStore,
-    deterministic_label_color,
-};
 use m4d_format::{
-    BRICK_CORE_DIM, BRICK_HALO, ChannelInfo, FORMAT_VERSION, IntensityType, LevelInfo, Manifest,
-    PackageWriter, PackagedSegmentationInfo, PhysicalUnit, compute_anisotropy_aware_levels,
-    os::system_memory,
+    BRICK_CORE_DIM, BRICK_HALO, ChannelInfo, FORMAT_VERSION, Manifest, PackageWriter,
+    PackagedSegmentationInfo, compute_anisotropy_aware_levels,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ChannelSourceKind {
-    Intensity,
-    Segmentation,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelSourceConfig {
-    pub source_path: PathBuf,
-    pub label: String,
-    pub kind: ChannelSourceKind,
-    pub repeat_across_time: bool,
-    pub background: BackgroundMaskConfig,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PackagingWarning {
-    DiscardedLabels { channel: String, voxels: u64 },
-    PoorQuantization { channel: String },
-    NonfiniteReplacements { channel: String, count: u64 },
-}
-
-impl std::fmt::Display for PackagingWarning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DiscardedLabels { channel, voxels } => write!(
-                f,
-                "{channel}: Discarded {voxels} voxels beyond the 65,535-label limit"
-            ),
-            Self::PoorQuantization { channel } => write!(
-                f,
-                "{channel}: Quantization step exceeds one source-intensity unit"
-            ),
-            Self::NonfiniteReplacements { channel, count } => {
-                write!(f, "{channel}: Replaced {count} nonfinite source values")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackagingConfig {
-    pub source_path: PathBuf,
-    pub channels: Vec<ChannelSourceConfig>,
-    pub destination_path: PathBuf,
-    pub dataset_name: String,
-    pub dataset_description: String,
-    pub target_intensity: IntensityType,
-    pub voxel_spacing_micrometers: Option<[f64; 3]>,
-    pub preferred_physical_unit: Option<PhysicalUnit>,
-    pub time_step_seconds: Option<f64>,
-    pub channel_labels: Vec<String>,
-    pub background: BackgroundMaskConfig,
-    pub overwrite: bool,
-    pub zstd_level: i32,
-    pub ram_budget_bytes: u64,
-    pub force_mode_b: bool,
-}
-
-impl PackagingConfig {
-    pub fn default_for(source_path: PathBuf, destination_path: PathBuf) -> Self {
-        let name = source_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Dataset".to_string());
-        let avail = system_memory().available_bytes;
-        Self {
-            source_path,
-            channels: Vec::new(),
-            destination_path,
-            dataset_name: name,
-            dataset_description: String::new(),
-            target_intensity: IntensityType::U16,
-            voxel_spacing_micrometers: None,
-            preferred_physical_unit: None,
-            time_step_seconds: None,
-            channel_labels: Vec::new(),
-            background: BackgroundMaskConfig::default(),
-            overwrite: false,
-            zstd_level: 3,
-            ram_budget_bytes: (avail / 2).clamp(256 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
-            force_mode_b: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackagingPhase {
-    Inspecting,
-    Calibrating,
-    Building,
-    Finalizing,
-    Done,
-}
-
-#[derive(Debug, Clone)]
-pub struct PackagingProgress {
-    pub phase: PackagingPhase,
-    pub fraction: f32,
-    pub completed: u64,
-    pub total: u64,
-    pub elapsed_secs: f64,
-    pub eta_secs: Option<f64>,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PackagingOutput {
-    pub destination_path: PathBuf,
-    pub manifest: Manifest,
-    pub used_mode_b: bool,
-    pub warnings: Vec<PackagingWarning>,
-}
 
 struct OpenedRow {
     dataset: SourceDataset,
@@ -561,116 +444,6 @@ pub fn run_packaging(
         used_mode_b,
         warnings,
     })
-}
-
-struct PackagedSegSpec<'a> {
-    db_path: &'a std::path::Path,
-    label_name: &'a str,
-    dims: [u32; 3],
-    levels: &'a [LevelInfo],
-    target_timepoints: u32,
-    repeat_across_time: bool,
-    cancel: &'a AtomicBool,
-}
-
-fn write_packaged_segmentation(
-    source: &SourceDataset,
-    spec: &PackagedSegSpec<'_>,
-) -> Result<u64, PackagingError> {
-    let PackagedSegSpec {
-        db_path,
-        label_name,
-        dims,
-        levels,
-        target_timepoints,
-        repeat_across_time,
-        cancel,
-    } = *spec;
-    let mut store = SegmentationStore::open(db_path, dims, levels.to_vec())
-        .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
-    let ch = store
-        .create_channel(label_name)
-        .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
-
-    let [nx, ny, nz] = dims;
-    let src_t_count = source.timepoint_count();
-    let mut seen_labels: HashSet<u16> = HashSet::new();
-    let mut discarded = 0u64;
-
-    for t in 0..target_timepoints {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(PackagingError::Cancelled);
-        }
-        let src_t = if repeat_across_time && src_t_count == 1 {
-            0
-        } else {
-            t.min(src_t_count.saturating_sub(1))
-        };
-        let mut chunks: HashMap<LabelChunkKey, Vec<u16>> = HashMap::new();
-        for z in 0..nz {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(PackagingError::Cancelled);
-            }
-            let plane = source.read_plane_f32(src_t, 0, z)?;
-            let bz = z / LABEL_CHUNK_DIM;
-            let lz = (z % LABEL_CHUNK_DIM) as usize;
-            for y in 0..ny {
-                let by = y / LABEL_CHUNK_DIM;
-                let ly = (y % LABEL_CHUNK_DIM) as usize;
-                let row = &plane[(y * nx) as usize..((y + 1) * nx) as usize];
-                for (x, &v) in row.iter().enumerate() {
-                    if !v.is_finite() || v <= 0.0 {
-                        continue;
-                    }
-                    let rounded = v.round();
-                    if rounded > f32::from(u16::MAX) {
-                        discarded += 1;
-                        continue;
-                    }
-                    let lid = rounded as u16;
-                    if lid == 0 {
-                        continue;
-                    }
-                    seen_labels.insert(lid);
-                    let bx = (x as u32) / LABEL_CHUNK_DIM;
-                    let lx = ((x as u32) % LABEL_CHUNK_DIM) as usize;
-                    let key = LabelChunkKey {
-                        channel: ch.id,
-                        t,
-                        lod: 0,
-                        bx,
-                        by,
-                        bz,
-                    };
-                    let buf = chunks
-                        .entry(key)
-                        .or_insert_with(|| vec![0u16; LABEL_CHUNK_VOXELS]);
-                    buf[(lz * 64 + ly) * 64 + lx] = lid;
-                }
-            }
-        }
-        store
-            .apply_l0_edits("Package", chunks)
-            .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
-    }
-
-    let mut sorted_ids: Vec<u16> = seen_labels.into_iter().collect();
-    sorted_ids.sort_unstable();
-    for (idx, lid) in sorted_ids.into_iter().enumerate() {
-        store
-            .upsert_label(&LabelInfo {
-                channel_id: ch.id,
-                label_id: lid,
-                name: format!("Label {lid}"),
-                color_srgb: deterministic_label_color(lid),
-                visible: true,
-                locked: false,
-                sort_order: idx as i32,
-            })
-            .map_err(|e| PackagingError::InvalidConfig(e.to_string()))?;
-    }
-
-    Ok(discarded)
 }
 
 fn emit_progress(

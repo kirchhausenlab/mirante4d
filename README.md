@@ -45,7 +45,7 @@ Mirante4D is a portable app (~10 MB download). It does not require an installer 
 
 1. Download **`mirante4d-linux-x86_64.tar.gz`** from the Releases page and extract it.
 2. Open the extracted folder and double-click **`mirante4d`** (or run `./mirante4d` in a terminal).
-3. *(Optional)* Copy `mirante4d.desktop` to `~/.local/share/applications/` to add Mirante4D to your app launcher.
+3. *(Optional)* Copy `mirante4d.desktop` to `~/.local/share/applications/` to add Mirante4D to your app launcher (`Exec=mirante4d %f`, so either put `mirante4d` on your `$PATH` or update `Exec=` to the extracted binary path).
 
 ---
 
@@ -78,7 +78,7 @@ Found a bug, have a question, or want to request a feature? Please [open an issu
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p m4d-app -- /path/to/dataset.m4d
+cargo run --release -p m4d-app --bin m4d-app -- /path/to/dataset.m4d
 ```
 
 To run release GPU/CPU benchmarks:
@@ -97,6 +97,8 @@ cargo run --release --bin m4d-bench
 
 - [Architecture](docs/architecture.md)
 - [`.m4d` v1 Container Format](docs/format.md)
+- [State Machines](docs/state-machines.md)
+- [VR & Passthrough AR](docs/vr.md)
 - [Testing & Benchmarking](docs/testing.md)
-- [VR & Passthrough AR Architecture](docs/vr.md)
+- [Open Issues](docs/issues.md)
 - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [License (MIT)](LICENSE)

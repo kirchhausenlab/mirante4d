@@ -5,6 +5,8 @@ mod error;
 mod hierarchy;
 mod mrc_source;
 mod pipeline;
+mod pipeline_seg;
+mod pipeline_types;
 mod source;
 mod tiff_meta;
 mod tiff_source;
