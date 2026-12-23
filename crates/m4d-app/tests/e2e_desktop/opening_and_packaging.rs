@@ -422,3 +422,45 @@ fn start_page_recent_datasets_shows_at_least_six_rows_without_footer_overlap() {
         clip_a.height()
     );
 }
+
+#[test]
+fn initial_package_arg_filters_launch_flags_and_respects_double_dash() {
+    assert_eq!(
+        m4d_app::initial_package_path_from_args([] as [&str; 0]),
+        None
+    );
+    assert_eq!(m4d_app::initial_package_path_from_args(["mirante4d"]), None);
+    assert_eq!(
+        m4d_app::initial_package_path_from_args([
+            "mirante4d",
+            "-psn_0_98765",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+        ]),
+        None
+    );
+    assert_eq!(
+        m4d_app::initial_package_path_from_args([
+            "mirante4d",
+            "",
+            "-psn_0_98765",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+            "/datasets/sample.m4d",
+        ]),
+        Some(PathBuf::from("/datasets/sample.m4d"))
+    );
+    assert_eq!(
+        m4d_app::initial_package_path_from_args([
+            "mirante4d",
+            "-AppleLanguages",
+            "(en)",
+            "/datasets/lang.m4d",
+        ]),
+        Some(PathBuf::from("/datasets/lang.m4d"))
+    );
+    assert_eq!(
+        m4d_app::initial_package_path_from_args(["mirante4d", "--", "-dash-name.m4d"]),
+        Some(PathBuf::from("-dash-name.m4d"))
+    );
+}

@@ -438,9 +438,9 @@ impl VideoEncoder for VaApiEncoder {
                 max_num_ref_frames: 1,
                 picture_width_in_mbs: mb_w,
                 picture_height_in_mbs: mb_h,
-                seq_fields: 1 | (1 << 2) | (2 << 4),
+                seq_fields: 1 | (1 << 2) | (1 << 5),
                 vui_parameters_present_flag: 1,
-                vui_fields: (1 << 1) | (1 << 4),
+                vui_fields: (1 << 1) | (1 << 13),
                 num_units_in_tick: 1,
                 time_scale: self.config.fps.saturating_mul(2),
                 ..Default::default()
@@ -472,7 +472,7 @@ impl VideoEncoder for VaApiEncoder {
             bufs.push(self.create_param_buffer(VA_ENC_MISC_PARAMETER_BUFFER_TYPE, &rc)?);
             let fr = VaEncMiscFrameRate {
                 misc_type: VA_ENC_MISC_PARAMETER_TYPE_FRAMERATE,
-                framerate: self.config.fps,
+                framerate: self.config.fps.min(u16::MAX as u32),
                 ..Default::default()
             };
             bufs.push(self.create_param_buffer(VA_ENC_MISC_PARAMETER_BUFFER_TYPE, &fr)?);
@@ -490,7 +490,7 @@ impl VideoEncoder for VaApiEncoder {
             coded_buf: self.coded_buf,
             frame_num: pic_state.frame_num,
             pic_init_qp: 24,
-            pic_fields: u32::from(is_idr) | (1 << 1) | (1 << 2) | (1 << 4),
+            pic_fields: u32::from(is_idr) | (1 << 1) | (1 << 3) | (1 << 9),
             ..Default::default()
         };
         if !is_idr {

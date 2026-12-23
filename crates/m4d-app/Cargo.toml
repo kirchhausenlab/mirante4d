@@ -11,8 +11,11 @@ description.workspace = true
 [lib]
 doctest = false
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dependencies]
 m4d-format.workspace = true
@@ -37,6 +40,9 @@ tiff.workspace = true
 uuid.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
 
 [dev-dependencies]
 m4d-testkit.workspace = true

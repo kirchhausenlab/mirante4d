@@ -350,7 +350,7 @@ fn direct_brick_dir_nonzero_origin_and_focus_box_wireframe_match_oracle() {
     for (a, b) in ref_px.iter().zip(sub_px.iter()) {
         max_diff = max_diff.max(a.abs_diff(*b));
     }
-    for px in ref_px.chunks_exact(4) {
+    for px in ref_px.as_chunks::<4>().0 {
         if px[0] > 10 {
             lit_ref += 1;
         }
@@ -387,7 +387,9 @@ fn direct_brick_dir_nonzero_origin_and_focus_box_wireframe_match_oracle() {
     );
     let box_px = box_target.read_rgba8(gpu).unwrap();
     let cyan_pixels = box_px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[2] > 180 && p[1] > 160 && p[0] < 120)
         .count();
     assert!(

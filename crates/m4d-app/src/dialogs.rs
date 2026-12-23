@@ -106,6 +106,11 @@ impl DialogProvider for NativeDialogProvider {
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
+            #[cfg(target_os = "macos")]
+            let picked = dialog
+                .add_filter("Mirante4D Package", &["m4d"])
+                .pick_file_or_folder();
+            #[cfg(not(target_os = "macos"))]
             let picked = dialog.pick_folder();
             let _ = tx.send(DialogResult::OpenPackage(picked));
             notify_wakeup(wakeup.as_ref());

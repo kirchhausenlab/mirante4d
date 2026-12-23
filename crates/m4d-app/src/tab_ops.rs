@@ -31,6 +31,12 @@ impl AppUi {
             .is_some_and(TabEntry::is_preprocessing)
     }
 
+    pub fn active_tab_has_pending_warnings(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .is_some_and(TabEntry::has_pending_warnings)
+    }
+
     pub(crate) fn next_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);

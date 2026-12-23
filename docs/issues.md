@@ -1,16 +1,12 @@
 # Open Issues
 
-Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, and >700-LOC module debt have already been resolved.
+Verified open problems on `dev` (audited at `eb20fb3`, refined through two rounds of independent adversarial audits after commit `98b0708`; `main` (`e832c2f`, package version `0.2.0`) is 3 commits ahead of tag `v0.2.0`). Historical state-machine issues `#1`–`#14`, documentation drift, >700-LOC module debt, and Milestone 1 (`I-01`, `I-02`, `I-03` sync/COM/PTS fixes, `I-04`, `I-05`) have been resolved locally; remote multi-OS/Lavapipe CI verification for `I-01` and Windows AMD/Intel async hardware MFT support (`I-03` follow-up) remain tracked below.
 
 ## Summary
 
 | ID | Priority | Crate / Area | Summary |
 | --- | --- | --- | --- |
-| **I-01** | **P0** | CI / `m4d-render` tests | GitHub Actions CI fails on Rust 1.100 (`chunks_exact_to_as_chunks`); multi-OS/GPU CI expansion tracked as P1 follow-up |
-| **I-02** | **P0** | `m4d-video-enc` (Windows) | 28 untyped `transmute` calls fail `cargo clippy -- -D warnings` on Windows (blocks Windows CI) |
-| **I-03** | **P0** | `m4d-video-enc` (Windows/macOS) | `MediaFoundationEncoder` fails on locked async HW MFTs, omits `CoInitializeEx`, marks COM `Send`; duplicate PTS on error (MF & VT) |
-| **I-04** | **P0** | `m4d-video-enc` (Linux) | `VaApiEncoder` has wrong H.264 `pic_fields`/`vui_fields` bit offsets, wrong `FRAMERATE` enum (`3` = AIR), and wrong `va_reserved` sizes |
-| **I-05** | **P0** | `m4d-app` / macOS bundle | Bundled macOS `.app` cannot open `.m4d` datasets via Finder or Open dialog |
+| **I-03** | **P2** | `m4d-video-enc` (Windows) | Follow-up: `MediaFoundationEncoder` uses sync MFTs only (no async AMD/Intel HW MFT encode yet) |
 | **I-06** | **P1** | `m4d-render` | Calling `Buffer::unmap()` after `map_async` error panics in `wgpu` (`BufferAccessError::NotMapped`) |
 | **I-07** | **P1** | `m4d-annotations` / `m4d-packaging` | Packaged & exported SQLite DBs remain in WAL mode, failing on read-only/NFS shares |
 | **I-08** | **P1** | `m4d-format` / `m4d-viewer` | Path traversal & symlink escape via unvalidated `Manifest::packaged_segmentations[].relative_path` |
@@ -26,52 +22,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 | **I-18** | **P2** | `m4d-viewer` / `m4d-app` | Tracks undo dangling `active_track_id` spin, minimized `0×0` config clobber, hidden decode errors, HardSwap black flash, swallowed errors |
 | **I-19** | **P2** | `m4d-format` / `m4d-packaging` / `m4d-annotations` | Boundary validation gaps (panics / 1 GiB alloc), CSV BOM/self-parent bugs, TIFF truncation/`f16`, flood-fill bugs, Linux cgroup telemetry bug |
 | **I-20** | **P3** | Workspace-wide | Minor UX, validation, and robustness edge cases |
-
----
-
-## P0 — CI, Build & Platform Breakages
-
-### I-01: GitHub Actions CI fails on Rust 1.100 and lacks multi-OS/GPU coverage
-- **Locations:** `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `crates/m4d-render/tests/render_boundary/atlas_lifecycle.rs:208, 301`, `crates/m4d-render/tests/render_boundary/clip_and_focus.rs:353, 390`
-- **Details:** `ci.yml` (and `release.yml`, which runs zero tests) installs unpinned `dtolnay/rust-toolchain@stable` (Rust 1.100), failing with `clippy::chunks_exact_to_as_chunks` on the four `.chunks_exact(4)` calls in `render_boundary`. CI runs only on Linux (`ubuntu-24.04`), skipping all GPU/viewer/app/VR-controller tests (`m4d-render`, `m4d-viewer`, `m4d-app`, non-protocol `m4d-vr`) and never compiling macOS or Windows platform modules.
-- **Fix & Perf Guardrails:**
-  - **P0 (immediate):** Replace the four `.chunks_exact(4)` sites with `.as_chunks::<4>().0` and pin the CI toolchain (or update intentionally with `rust-version`).
-  - **P1 (follow-up):** Keep a fast CPU check/clippy/non-GPU test matrix across Linux/macOS/Windows separate from any validated Mesa Lavapipe GPU job so CI stays fast and non-flaky.
-
-### I-02: Windows Clippy fails on 28 untyped `std::mem::transmute` calls
-- **Locations:** `crates/m4d-video-enc/src/mediafoundation_ffi.rs:211, 256, 270, 279, 288, 400`, `crates/m4d-video-enc/src/mediafoundation.rs:128–489` (22 sites)
-- **Details:** Every COM vtable pointer load uses untyped `std::mem::transmute(*vt.add(N))`, triggering `clippy::missing_transmute_annotations` under `-D warnings`. `cargo build` and `release.yml` succeed on Windows, so this specifically blocks enabling Windows `cargo clippy -- -D warnings` in `I-01`.
-- **Fix:** Add explicit `transmute::<*const c_void, ...>` annotations at all 28 sites.
-
-### I-03: `MediaFoundationEncoder` fails on async hardware MFTs, omits `CoInitializeEx`, marks COM `Send`; duplicate PTS on error
-- **Locations:** `crates/m4d-video-enc/src/mediafoundation_ffi.rs:368–415`, `crates/m4d-video-enc/src/mediafoundation.rs:55–63, 76, 126–152, 491–552`, `crates/m4d-video-enc/src/videotoolbox.rs:435–474`
-- **Details:**
-  - `activate_sync_encoder` enumerates `MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER`, sorting locked asynchronous hardware MFTs first. `probe_mediafoundation_available()` falsely returns `true` (never validating type negotiation), then synchronous `SetOutputType` fails with `MF_E_TRANSFORM_ASYNC_LOCKED` without trying subsequent MFTs.
-  - `MfFns` never calls `CoInitializeEx` (failing with `CO_E_NOTINITIALIZED` on non-COM threads), and `unsafe impl Send for MediaFoundationEncoder` allows calling raw STA COM interfaces from another thread.
-  - `MediaFoundationEncoder::encode_nv12` and `VideoToolboxEncoder::encode_nv12` (including `videotoolbox.rs:435–454` when `st1 == 0 && st2 != 0`) fail to increment `frame_index` when input was accepted but output failed/dropped, submitting duplicate PTS on the next frame.
-- **Fix & Guardrails:**
-  - **HW-encode decision:** Dropping `MFT_ENUM_FLAG_HARDWARE` sacrifices hardware encode on Windows AMD/Intel GPUs (falling back to CPU SW H.264, and SW HEVC is often absent). Either implement async MFT support (`MF_TRANSFORM_ASYNC_UNLOCK` + `IMFMediaEventGenerator`) or explicitly treat MF as sync-only fallback and iterate all enumerated activates until `SetOutputType`/`SetInputType` succeeds.
-  - Because `VideoEncoder: Send` (`m4d-video-enc/src/lib.rs:128`) and Windows `winit`/`rfd` initializes the UI thread as STA (where `CoInitializeEx(COINIT_MULTITHREADED)` returns `RPC_E_CHANGED_MODE`), constructing COM MFTs on the calling thread inside a `Send` struct is unsound. Always drive `MediaFoundationEncoder` on a dedicated MTA worker thread (removing `unsafe impl Send` on raw COM pointers), and never call `CoUninitialize()` when `CoInitializeEx` returns `RPC_E_CHANGED_MODE` (only for `S_OK`/`S_FALSE`, e.g., in `probe_mediafoundation_available()`).
-  - Increment `frame_index` immediately after input submission succeeds (MF `proc_in >= 0`, VT `st1 == 0`).
-
-### I-04: `VaApiEncoder` H.264 bitfield offsets, `FRAMERATE` enum value, and `va_reserved` struct sizes mismatch `libva`
-- **Locations:** `crates/m4d-video-enc/src/vaapi.rs:441, 443, 493, 567`, `crates/m4d-video-enc/src/vaapi_ffi.rs:47, 99, 144, 169, 220, 263, 272` vs `crates/m4d-video-enc/src/vaapi_h264.rs:173–195`
-- **Details:** Verified against upstream `intel/libva` (`va/va.h`, `va/va_enc_h264.h`):
-  - `vaapi.rs:493`: `pic_fields` (`u32::from(is_idr) | (1 << 1) | (1 << 2) | (1 << 4)`) sets 2-bit `reference_pic_flag` (bits `1..2`) to `3` instead of `1`, leaves `entropy_coding_mode_flag` (bit 3) as CAVLC (`0`, contradicting packed CABAC PPS), enables `weighted_pred_flag` (bit 4, contradicting PPS), and leaves `deblocking_filter_control_present_flag` (bit 9) `0` (correct: `u32::from(is_idr) | (1 << 1) | (1 << 3) | (1 << 9)`).
-  - `vaapi.rs:443`: `vui_fields` (`(1 << 1) | (1 << 4)`) sets `log2_max_mv_length_horizontal = 2` instead of `fixed_frame_rate_flag = 1` (bit 13; correct: `(1 << 1) | (1 << 13)`). Also `seq_fields` at line `441` writes `(2 << 4)` rather than `(1 << 5)` (same bit 5 = `direct_8x8_inference_flag`).
-  - `vaapi_ffi.rs:47`: `VA_ENC_MISC_PARAMETER_TYPE_FRAMERATE = 3`, but in `va/va.h`, `VAEncMiscParameterTypeFrameRate = 0` and **`3` is `VAEncMiscParameterTypeAIR`** (Adaptive Intra Refresh) — framerate structs are submitted disguised as AIR parameters.
-  - `vaapi_ffi.rs:99`: `VaCodedBufferSegment` declares `va_reserved: [usize; 4]` (64 B struct on 64-bit) instead of `uint32_t va_reserved[VA_PADDING_LOW]` (`[c_uint; 4]` = 48 B struct), so `let seg = &*cur;` over driver-mapped memory at `vaapi.rs:567` forms an oversized Rust reference (UB near page boundaries).
-  - `vaapi_ffi.rs:263, 272`: `VaEncMiscRateControl` and `VaEncMiscFrameRate` declare `va_reserved: [c_uint; 2]` instead of `VA_PADDING_LOW = 4` (`[c_uint; 4]`, **8 bytes too short** — drivers can reject or read OOB).
-  - `vaapi_ffi.rs:144, 169, 220`: `VaEncSeqParamH264`, `VaEncPicParamH264`, and `VaEncSliceParamH264` declare `va_reserved: [c_uint; 8]` instead of `[c_uint; 4]` (**16 bytes too large**).
-- **Impact:** VA-API hardware drivers reject encoding or emit undecodable bitstreams / hit ABI mismatches.
-
-### I-05: macOS bundled `.app` cannot open `.m4d` datasets via Finder or Open dialog
-- **Locations:** `packaging/macos/Info.plist:23–59`, `crates/m4d-app/src/dialogs.rs:101–113`, `crates/m4d-app/src/main.rs:359–373`
-- **Details:** `Info.plist` registers `.m4d` as `com.apple.package` (`LSTypeIsPackage = true`), so AppKit treats `.m4d` bundles as files. `NativeDialogProvider::open_package` calls `rfd::FileDialog::pick_folder()`, which disables file selection and grays out `.m4d` bundles. `main.rs` only inspects `std::env::args_os().nth(1)` and handles neither macOS `application:openURLs:` Apple Events nor `-psn_*` launch flags.
-- **Fix & Guardrails:**
-  - Use `rfd 0.18.0`'s existing `#[cfg(target_os = "macos")] FileDialog::pick_file_or_folder()` + `.add_filter("Mirante4D Package", &["m4d"])` — works for both bundled `.app` (package/file) and dev builds (folder). AppKit `allowedFileTypes` only filters files/packages (plain non-`.m4d` folders remain selectable and are already rejected by `open_package` validation). Do **not** use `setTreatsFilePackagesAsDirectories(true)`, which lets users descend inside `.m4d` internals.
-  - `winit 0.30.13` has zero `application:openURLs:` support and explicitly documents registering a custom Cocoa `NSApplicationDelegate` (via `objc2-app-kit`) forwarding `UserEvent::OpenPackage(PathBuf)` via `EventLoopProxy`. Note `m4d-app` inherits workspace `unsafe_code = "forbid"`, so isolate any delegate FFI with `unsafe_code = "deny"` or a tiny macOS helper crate (and update `docs/architecture.md:31` when doing so).
-  - Filter out `-psn_*` (and `-`-prefixed) launch flags in `main.rs:360`.
 
 ---
 
@@ -170,6 +120,11 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 
 ## P2 — Medium (VR Receiver, Shaders, Viewer State & Validation)
 
+### I-03 (Follow-up): Windows AMD/Intel async hardware MFT support in `MediaFoundationEncoder`
+- **Location:** `crates/m4d-video-enc/src/mediafoundation_ffi.rs` (`enum_sync_activates`), `crates/m4d-video-enc/src/mediafoundation.rs`
+- **Details:** Milestone 1 moved `MediaFoundationEncoder` onto a dedicated MTA worker, added `CoInitializeEx`/`CoUninitialize` guards, iterated candidate activates, annotated all 28 `transmute` calls, and made `frame_index` monotonic on error. To avoid `MF_E_TRANSFORM_ASYNC_LOCKED`, `enum_sync_activates` restricts enumeration to `MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER`, which excludes asynchronous AMD AMF and Intel QSV hardware MFTs (falling back to CPU software H.264 or `LosslessZstd` when SW HEVC is absent). NVIDIA GPUs continue to use `NvencEncoder`.
+- **Fix:** Implement async MFT support (`MF_TRANSFORM_ASYNC_UNLOCK` + `IMFMediaEventGenerator`) when hardware AMD/Intel Windows encode is prioritized. *(Also note: confirm the new `ci.yml` 3-OS matrix and Lavapipe `gpu-tests` job pass on GitHub Actions upon next push.)*
+
 ### I-15: VR Passthrough AR negotiation, WebCodecs HEVC level, WebGL2 leaks & IPv6/TLS bugs
 - **Locations:** `crates/m4d-vr/src/lib.rs:292–304`, `crates/m4d-vr/receiver/app.js:18, 83–91, 115–123, 148–165, 236–243`, `crates/m4d-vr/receiver/decode.js:8, 90–156, 188–191, 301–348`, `crates/m4d-vr/src/lan/server.rs:138–149`, `crates/m4d-vr/src/lan/tls.rs:11–29`
 - **Details:**
@@ -217,7 +172,6 @@ Verified open problems on `dev` (audited at `eb20fb3`, refined through two round
 
 ## Cross-Issue Dependencies
 
-- `I-02 → I-01`: Fix Windows `transmute` Clippy errors before enabling Windows in the CI matrix.
 - `I-07 ↔ I-08`: Both touch packaged-segmentation loading in `crates/m4d-viewer/src/annotations.rs:289–294`.
 - `I-09 ↔ I-18`: Both touch `app_shell.rs`, `session_render.rs`, and `track_pulse_wait`.
 - `I-10 ↔ I-09 & I-18`: HiDPI `Volume3D` scaling raises raymarch cost and brick pressure, interacting directly with `Mailbox` pacing and HardSwap thresholds.

@@ -402,7 +402,7 @@ impl VideoEncoder for VideoToolboxEncoder {
             st.is_keyframe = false;
         }
 
-        let enc_st = unsafe {
+        let (st1, st2) = unsafe {
             let mut frame_props: CfMutableDictionaryRef = ptr::null_mut();
             let mut key_force: CfStringRef = ptr::null();
             if is_idr {
@@ -435,21 +435,31 @@ impl VideoEncoder for VideoToolboxEncoder {
             let st2 = if st1 == 0 {
                 (self.fns.vt_complete_frames)(self.session, pts)
             } else {
-                st1
+                0
             };
             (self.fns.cf_release)(pb);
-            st2
+            (st1, st2)
         };
+
+        if st1 == 0 {
+            self.frame_index += 1;
+        }
 
         let (cb_err, data, cb_keyframe) = {
             let mut st = self.cb_ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.error, std::mem::take(&mut st.output), st.is_keyframe)
         };
 
-        if enc_st != 0 {
+        if st1 != 0 {
             self.pending_idr = true;
             return Err(EncoderError::EncodeFailed(format!(
-                "VTCompressionSessionEncodeFrame failed ({enc_st})"
+                "VTCompressionSessionEncodeFrame failed ({st1})"
+            )));
+        }
+        if st2 != 0 {
+            self.pending_idr = true;
+            return Err(EncoderError::EncodeFailed(format!(
+                "VTCompressionSessionCompleteFrames failed ({st2})"
             )));
         }
         if let Some(cb_err) = cb_err {
@@ -471,7 +481,6 @@ impl VideoEncoder for VideoToolboxEncoder {
         } else if is_idr {
             self.pending_idr = true;
         }
-        self.frame_index += 1;
         Ok(EncodedPacket {
             data,
             is_keyframe: actual_keyframe,

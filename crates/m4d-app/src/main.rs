@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod macos_open;
+
 use m4d_app::AppUi;
 use m4d_render::GpuContext;
 use std::path::PathBuf;
@@ -11,10 +14,12 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-#[derive(Debug, Clone, Copy)]
-enum UserEvent {
+#[derive(Debug, Clone)]
+pub(crate) enum UserEvent {
     VrWake,
     DialogWake,
+    #[cfg(target_os = "macos")]
+    OpenPackage(PathBuf),
 }
 
 struct WindowState {
@@ -29,11 +34,7 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(
-        window: Arc<Window>,
-        initial_path: Option<PathBuf>,
-        proxy: EventLoopProxy<UserEvent>,
-    ) -> Result<Self, String> {
+    fn new(window: Arc<Window>, proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -90,12 +91,6 @@ impl WindowState {
         app_ui.set_vr_wakeup(Arc::new(move || {
             let _ = proxy.send_event(UserEvent::VrWake);
         }));
-        if let Some(path) = initial_path
-            && let Err(err) = app_ui.open_package(&gpu, &path)
-        {
-            eprintln!("Failed to open {}: {err}", path.display());
-            app_ui.set_status_error(err);
-        }
 
         Ok(Self {
             window,
@@ -107,6 +102,25 @@ impl WindowState {
             egui_renderer,
             app_ui,
         })
+    }
+
+    fn open_external_package(&mut self, path: PathBuf) {
+        if self.app_ui.session().is_none()
+            && self.app_ui.tab_count() == 1
+            && !self.app_ui.active_tab_is_preprocessing()
+            && !self.app_ui.active_tab_has_pending_warnings()
+        {
+            if let Err(err) = self.app_ui.open_package(&self.gpu, &path) {
+                eprintln!("Failed to open {}: {err}", path.display());
+                self.app_ui.set_status_error(err);
+            }
+        } else if self.app_ui.is_vr_active() {
+            self.app_ui
+                .set_status_error("Exit VR before opening another dataset".to_string());
+        } else {
+            self.app_ui.request_open_in_new_tab(&self.gpu, &path);
+        }
+        self.window.request_redraw();
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -226,7 +240,7 @@ impl WindowState {
 }
 
 struct DesktopApp {
-    initial_path: Option<PathBuf>,
+    pending_open_paths: Vec<PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
     state: Option<WindowState>,
     next_redraw: Option<Instant>,
@@ -246,8 +260,11 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
                 f64::from(cfg.window_height.clamp(480.0, 2160.0)),
             ));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        match WindowState::new(window, self.initial_path.take(), self.proxy.clone()) {
-            Ok(state) => {
+        match WindowState::new(window, self.proxy.clone()) {
+            Ok(mut state) => {
+                for path in std::mem::take(&mut self.pending_open_paths) {
+                    state.open_external_package(path);
+                }
                 self.state = Some(state);
             }
             Err(err) => {
@@ -258,17 +275,26 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(state) = self.state.as_mut() else {
-            return;
-        };
         match event {
+            #[cfg(target_os = "macos")]
+            UserEvent::OpenPackage(path) => {
+                if let Some(state) = self.state.as_mut() {
+                    state.open_external_package(path);
+                } else {
+                    self.pending_open_paths.push(path);
+                }
+            }
             UserEvent::VrWake => {
-                if state.app_ui.tick_vr(&state.gpu, Instant::now()) {
+                if let Some(state) = self.state.as_mut()
+                    && state.app_ui.tick_vr(&state.gpu, Instant::now())
+                {
                     state.window.request_redraw();
                 }
             }
             UserEvent::DialogWake => {
-                state.window.request_redraw();
+                if let Some(state) = self.state.as_mut() {
+                    state.window.request_redraw();
+                }
             }
         }
     }
@@ -357,13 +383,17 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
 }
 
 fn main() {
-    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let pending_open_paths = m4d_app::initial_package_path_from_args(std::env::args_os())
+        .into_iter()
+        .collect();
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("create event loop");
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    macos_open::install_open_url_handler(proxy.clone());
     let mut app = DesktopApp {
-        initial_path,
+        pending_open_paths,
         proxy,
         state: None,
         next_redraw: None,

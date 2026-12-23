@@ -1613,6 +1613,7 @@ dependencies = [
  "m4d-video-enc",
  "m4d-viewer",
  "m4d-vr",
+ "objc2 0.6.5",
  "png",
  "pollster",
  "rfd",

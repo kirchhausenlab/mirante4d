@@ -7,11 +7,15 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: rustfmt, clippy
 
@@ -24,6 +28,27 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run headless tests
+        shell: bash
         run: |
           cargo test -p m4d-format -p m4d-packaging -p m4d-annotations -p m4d-video-enc
           cargo test -p m4d-vr --test protocol_boundary
+
+  gpu-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Mesa Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Run GPU, viewer, VR, and app tests
+        run: |
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          VK_DRIVER_FILES="$LVP_ICD" cargo test -p m4d-render -p m4d-viewer -p m4d-vr -p m4d-app

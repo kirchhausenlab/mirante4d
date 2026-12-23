@@ -1,16 +1,15 @@
 #![allow(unsafe_code)]
 
 use crate::mediafoundation_ffi::{
-    CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, CODECAPI_AV_LOW_LATENCY_MODE, ComPtr, HResult,
-    IID_ICODEC_API, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MEDIA_TYPE_VIDEO, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_VERSION, MF_VIDEO_FORMAT_H264, MF_VIDEO_FORMAT_HEVC, MF_VIDEO_FORMAT_NV12,
+    CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, CODECAPI_AV_LOW_LATENCY_MODE, ComInitGuard, ComPtr,
+    FnAddBuf, FnGetOutAvail, FnGetOutInfo, FnLockBuf, FnProcIn, FnProcMsg, FnProcOut,
+    FnSetCodecVal, FnSetI64, FnSetLen, FnSetType, FnToContig, FnUnlockBuf, HResult, IID_ICODEC_API,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_MT_AVG_BITRATE, MF_VIDEO_FORMAT_H264, MF_VIDEO_FORMAT_HEVC, MF_VIDEO_FORMAT_NV12,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MfFns,
-    MftOutputDataBuffer, MftOutputStreamInfo, VariantBool, VariantU32, attr_set_guid, attr_set_u32,
-    attr_set_u64, com_query_interface, com_release,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MfFns, MfSessionGuard,
+    MftOutputDataBuffer, MftOutputStreamInfo, VariantBool, VariantU32, attr_set_u32,
+    com_query_interface, com_release, set_common_video_attrs,
 };
 use crate::{
     EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderError, VideoCodec, VideoEncoder,
@@ -18,54 +17,23 @@ use crate::{
 };
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
-struct MfSessionGuard<'a> {
+enum MfCommand {
+    Encode {
+        nv12: Vec<u8>,
+        force_idr: bool,
+        reply: mpsc::SyncSender<(Vec<u8>, Result<EncodedPacket, EncoderError>)>,
+    },
+    ForceIdr,
+    Shutdown,
+}
+
+struct MfInner<'a> {
     fns: &'a MfFns,
-    armed: bool,
-}
-
-impl<'a> MfSessionGuard<'a> {
-    fn startup(fns: &'a MfFns) -> Result<Self, EncoderError> {
-        let hr = unsafe { (fns.mf_startup)(MF_VERSION, 0) };
-        if hr < 0 {
-            return Err(EncoderError::UnsupportedDevice(format!(
-                "MFStartup failed (0x{:08x})",
-                hr as u32
-            )));
-        }
-        Ok(Self { fns, armed: true })
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for MfSessionGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            unsafe {
-                let _ = (self.fns.mf_shutdown)();
-            }
-            self.armed = false;
-        }
-    }
-}
-
-pub fn probe_mediafoundation_available() -> bool {
-    let Ok(fns) = MfFns::load() else {
-        return false;
-    };
-    let Ok(_guard) = MfSessionGuard::startup(&fns) else {
-        return false;
-    };
-    fns.activate_sync_encoder(VideoCodec::H264).is_ok()
-}
-
-pub struct MediaFoundationEncoder {
-    fns: MfFns,
-    mft: *mut c_void,
-    codec_api: *mut c_void,
+    codec_api: ComPtr,
+    mft: ComPtr,
     provides_samples: bool,
     out_buf_size: u32,
     config: EncoderConfig,
@@ -73,92 +41,83 @@ pub struct MediaFoundationEncoder {
     pending_idr: bool,
 }
 
-unsafe impl Send for MediaFoundationEncoder {}
-
-impl MediaFoundationEncoder {
-    pub fn new(config: EncoderConfig) -> Result<Self, EncoderError> {
-        config.validate()?;
-        let fns = MfFns::load()?;
-        let mf_guard = MfSessionGuard::startup(&fns)?;
-        let mft = fns.activate_sync_encoder(config.codec)?;
-
+impl<'a> MfInner<'a> {
+    fn new(fns: &'a MfFns, config: EncoderConfig) -> Result<Self, EncoderError> {
         let out_sub = match config.codec {
             VideoCodec::H264 => MF_VIDEO_FORMAT_H264,
             VideoCodec::Hevc => MF_VIDEO_FORMAT_HEVC,
-            VideoCodec::LosslessZstd => unreachable!(),
+            VideoCodec::LosslessZstd => {
+                return Err(EncoderError::InvalidConfig(
+                    "MediaFoundation does not encode LosslessZstd".to_string(),
+                ));
+            }
         };
+        let activates = fns.enum_sync_activates(config.codec)?;
         let frame_size = (u64::from(config.width) << 32) | u64::from(config.height);
         let frame_rate = (u64::from(config.fps) << 32) | 1u64;
 
-        let mut out_type = ComPtr::null();
-        let mut in_type = ComPtr::null();
         unsafe {
-            if (fns.mf_create_media_type)(out_type.as_mut_ptr()) < 0
-                || out_type.is_null()
-                || (fns.mf_create_media_type)(in_type.as_mut_ptr()) < 0
-                || in_type.is_null()
-            {
-                return Err(EncoderError::EncodeFailed(
-                    "MFCreateMediaType failed".to_string(),
-                ));
+            let mut selected = None;
+            let mut last_hr = None;
+            for act in &activates {
+                let Some(candidate) = MfFns::activate_transform(act.as_ptr()) else {
+                    continue;
+                };
+                let mut out_type = ComPtr::null();
+                let mut in_type = ComPtr::null();
+                if (fns.mf_create_media_type)(out_type.as_mut_ptr()) < 0
+                    || out_type.is_null()
+                    || (fns.mf_create_media_type)(in_type.as_mut_ptr()) < 0
+                    || in_type.is_null()
+                {
+                    return Err(EncoderError::EncodeFailed(
+                        "MFCreateMediaType failed".to_string(),
+                    ));
+                }
+                set_common_video_attrs(out_type.as_ptr(), &out_sub, frame_size, frame_rate);
+                attr_set_u32(out_type.as_ptr(), &MF_MT_AVG_BITRATE, config.bitrate_bps);
+                set_common_video_attrs(
+                    in_type.as_ptr(),
+                    &MF_VIDEO_FORMAT_NV12,
+                    frame_size,
+                    frame_rate,
+                );
+                let vt = *(candidate.as_ptr() as *const *const *const c_void);
+                let set_out = std::mem::transmute::<*const c_void, FnSetType>(*vt.add(16));
+                let set_in = std::mem::transmute::<*const c_void, FnSetType>(*vt.add(15));
+                let hr1 = set_out(candidate.as_ptr(), 0, out_type.as_ptr(), 0);
+                let hr2 = if hr1 >= 0 {
+                    set_in(candidate.as_ptr(), 0, in_type.as_ptr(), 0)
+                } else {
+                    hr1
+                };
+                if hr2 >= 0 {
+                    selected = Some(candidate);
+                    break;
+                }
+                last_hr = Some(hr2);
             }
-            attr_set_guid(out_type.as_ptr(), &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
-            attr_set_guid(out_type.as_ptr(), &MF_MT_SUBTYPE, &out_sub);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_AVG_BITRATE, config.bitrate_bps);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_INTERLACE_MODE, 2);
-            attr_set_u64(out_type.as_ptr(), &MF_MT_FRAME_SIZE, frame_size);
-            attr_set_u64(out_type.as_ptr(), &MF_MT_FRAME_RATE, frame_rate);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_VIDEO_NOMINAL_RANGE, 1);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_VIDEO_PRIMARIES, 2);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_TRANSFER_FUNCTION, 5);
-            attr_set_u32(out_type.as_ptr(), &MF_MT_YUV_MATRIX, 1);
+            drop(activates);
 
-            attr_set_guid(in_type.as_ptr(), &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
-            attr_set_guid(in_type.as_ptr(), &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
-            attr_set_u32(in_type.as_ptr(), &MF_MT_INTERLACE_MODE, 2);
-            attr_set_u64(in_type.as_ptr(), &MF_MT_FRAME_SIZE, frame_size);
-            attr_set_u64(in_type.as_ptr(), &MF_MT_FRAME_RATE, frame_rate);
-            attr_set_u32(in_type.as_ptr(), &MF_MT_VIDEO_NOMINAL_RANGE, 1);
-            attr_set_u32(in_type.as_ptr(), &MF_MT_VIDEO_PRIMARIES, 2);
-            attr_set_u32(in_type.as_ptr(), &MF_MT_TRANSFER_FUNCTION, 5);
-            attr_set_u32(in_type.as_ptr(), &MF_MT_YUV_MATRIX, 1);
+            let Some(mft) = selected else {
+                let msg = match last_hr {
+                    Some(hr) => format!(
+                        "no MediaFoundation sync encoder MFT accepted type negotiation (last 0x{:08x})",
+                        hr as u32
+                    ),
+                    None => "failed to activate any MediaFoundation sync encoder MFT".to_string(),
+                };
+                return Err(EncoderError::UnsupportedDevice(msg));
+            };
 
             let vt = *(mft.as_ptr() as *const *const *const c_void);
-            let set_out: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult =
-                std::mem::transmute(*vt.add(16));
-            let set_in: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult =
-                std::mem::transmute(*vt.add(15));
-            let get_out_info: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                *mut MftOutputStreamInfo,
-            ) -> HResult = std::mem::transmute(*vt.add(7));
-            let proc_msg: unsafe extern "system" fn(*mut c_void, u32, usize) -> HResult =
-                std::mem::transmute(*vt.add(23));
-
-            let hr1 = set_out(mft.as_ptr(), 0, out_type.as_ptr(), 0);
-            let hr2 = if hr1 >= 0 {
-                set_in(mft.as_ptr(), 0, in_type.as_ptr(), 0)
-            } else {
-                hr1
-            };
-            drop(out_type);
-            drop(in_type);
-            if hr2 < 0 {
-                return Err(EncoderError::UnsupportedDevice(format!(
-                    "IMFTransform type negotiation failed (0x{:08x})",
-                    hr2 as u32
-                )));
-            }
+            let get_out_info = std::mem::transmute::<*const c_void, FnGetOutInfo>(*vt.add(7));
+            let proc_msg = std::mem::transmute::<*const c_void, FnProcMsg>(*vt.add(23));
 
             let codec_api = ComPtr(com_query_interface(mft.as_ptr(), &IID_ICODEC_API));
             if !codec_api.is_null() {
                 let api_vt = *(codec_api.as_ptr() as *const *const *const c_void);
-                let set_val: unsafe extern "system" fn(
-                    *mut c_void,
-                    *const crate::mediafoundation_ffi::Guid,
-                    *const c_void,
-                ) -> HResult = std::mem::transmute(*api_vt.add(9));
+                let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*api_vt.add(9));
                 let low_lat = VariantBool {
                     vt: 11,
                     r1: 0,
@@ -183,11 +142,10 @@ impl MediaFoundationEncoder {
             let _ = proc_msg(mft.as_ptr(), MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = proc_msg(mft.as_ptr(), MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-            mf_guard.disarm();
             Ok(Self {
                 fns,
-                mft: mft.into_raw(),
-                codec_api: codec_api.into_raw(),
+                codec_api,
+                mft,
                 provides_samples: (info.flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0,
                 out_buf_size: info.size.max(config.width * config.height * 3 / 2),
                 config,
@@ -200,12 +158,8 @@ impl MediaFoundationEncoder {
     unsafe fn request_hw_keyframe(&self) {
         if !self.codec_api.is_null() {
             unsafe {
-                let api_vt = *(self.codec_api as *const *const *const c_void);
-                let set_val: unsafe extern "system" fn(
-                    *mut c_void,
-                    *const crate::mediafoundation_ffi::Guid,
-                    *const c_void,
-                ) -> HResult = std::mem::transmute(*api_vt.add(9));
+                let api_vt = *(self.codec_api.as_ptr() as *const *const *const c_void);
+                let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*api_vt.add(9));
                 let one = VariantU32 {
                     vt: 19,
                     r1: 0,
@@ -216,7 +170,7 @@ impl MediaFoundationEncoder {
                     pad2: 0,
                 };
                 let _ = set_val(
-                    self.codec_api,
+                    self.codec_api.as_ptr(),
                     &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
                     (&one as *const VariantU32) as *const c_void,
                 );
@@ -226,30 +180,20 @@ impl MediaFoundationEncoder {
 
     unsafe fn renegotiate_output_type(&mut self) -> Result<(), EncoderError> {
         unsafe {
-            let vt = *(self.mft as *const *const *const c_void);
-            let get_out_avail: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                *mut *mut c_void,
-            ) -> HResult = std::mem::transmute(*vt.add(14));
-            let set_out: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult =
-                std::mem::transmute(*vt.add(16));
-            let get_out_info: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                *mut MftOutputStreamInfo,
-            ) -> HResult = std::mem::transmute(*vt.add(7));
+            let vt = *(self.mft.as_ptr() as *const *const *const c_void);
+            let get_out_avail = std::mem::transmute::<*const c_void, FnGetOutAvail>(*vt.add(14));
+            let set_out = std::mem::transmute::<*const c_void, FnSetType>(*vt.add(16));
+            let get_out_info = std::mem::transmute::<*const c_void, FnGetOutInfo>(*vt.add(7));
 
             let mut new_type = ComPtr::null();
-            let hr = get_out_avail(self.mft, 0, 0, new_type.as_mut_ptr());
+            let hr = get_out_avail(self.mft.as_ptr(), 0, 0, new_type.as_mut_ptr());
             if hr < 0 || new_type.is_null() {
                 return Err(EncoderError::EncodeFailed(format!(
                     "IMFTransform::GetOutputAvailableType failed (0x{:08x})",
                     hr as u32
                 )));
             }
-            let hr = set_out(self.mft, 0, new_type.as_ptr(), 0);
+            let hr = set_out(self.mft.as_ptr(), 0, new_type.as_ptr(), 0);
             if hr < 0 {
                 return Err(EncoderError::EncodeFailed(format!(
                     "IMFTransform::SetOutputType after STREAM_CHANGE failed (0x{:08x})",
@@ -261,7 +205,7 @@ impl MediaFoundationEncoder {
                 size: 0,
                 alignment: 0,
             };
-            let _ = get_out_info(self.mft, 0, &mut info);
+            let _ = get_out_info(self.mft.as_ptr(), 0, &mut info);
             self.provides_samples = (info.flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
             self.out_buf_size = info
                 .size
@@ -272,14 +216,8 @@ impl MediaFoundationEncoder {
 
     unsafe fn pull_output_once(&mut self) -> Result<(HResult, Vec<u8>), EncoderError> {
         unsafe {
-            let mvt = *(self.mft as *const *const *const c_void);
-            let proc_out: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                *mut MftOutputDataBuffer,
-                *mut u32,
-            ) -> HResult = std::mem::transmute(*mvt.add(25));
+            let mvt = *(self.mft.as_ptr() as *const *const *const c_void);
+            let proc_out = std::mem::transmute::<*const c_void, FnProcOut>(*mvt.add(25));
 
             let mut owned_sample = ComPtr::null();
             if !self.provides_samples {
@@ -294,8 +232,7 @@ impl MediaFoundationEncoder {
                     ));
                 }
                 let osvt = *(owned_sample.as_ptr() as *const *const *const c_void);
-                let oadd: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult =
-                    std::mem::transmute(*osvt.add(42));
+                let oadd = std::mem::transmute::<*const c_void, FnAddBuf>(*osvt.add(42));
                 let hr_add = oadd(owned_sample.as_ptr(), obuf.as_ptr());
                 if hr_add < 0 {
                     return Err(EncoderError::EncodeFailed(format!(
@@ -312,14 +249,13 @@ impl MediaFoundationEncoder {
                 events: ptr::null_mut(),
             };
             let mut status = 0u32;
-            let hr_out = proc_out(self.mft, 0, 1, &mut odb, &mut status);
+            let hr_out = proc_out(self.mft.as_ptr(), 0, 1, &mut odb, &mut status);
 
             let mut bytes = Vec::new();
             let mut read_err = None;
             if hr_out >= 0 && !odb.sample.is_null() {
                 let osvt = *(odb.sample as *const *const *const c_void);
-                let to_contig: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
-                    std::mem::transmute(*osvt.add(41));
+                let to_contig = std::mem::transmute::<*const c_void, FnToContig>(*osvt.add(41));
                 let mut cbuf = ComPtr::null();
                 let hr_c = to_contig(odb.sample, cbuf.as_mut_ptr());
                 if hr_c < 0 || cbuf.is_null() {
@@ -329,14 +265,8 @@ impl MediaFoundationEncoder {
                     )));
                 } else {
                     let cbvt = *(cbuf.as_ptr() as *const *const *const c_void);
-                    let clock: unsafe extern "system" fn(
-                        *mut c_void,
-                        *mut *mut u8,
-                        *mut u32,
-                        *mut u32,
-                    ) -> HResult = std::mem::transmute(*cbvt.add(3));
-                    let cunlock: unsafe extern "system" fn(*mut c_void) -> HResult =
-                        std::mem::transmute(*cbvt.add(4));
+                    let clock = std::mem::transmute::<*const c_void, FnLockBuf>(*cbvt.add(3));
+                    let cunlock = std::mem::transmute::<*const c_void, FnUnlockBuf>(*cbvt.add(4));
                     let mut ptr_out: *mut u8 = ptr::null_mut();
                     let mut cur_len = 0u32;
                     let hr_lock = clock(cbuf.as_ptr(), &mut ptr_out, ptr::null_mut(), &mut cur_len);
@@ -370,32 +300,6 @@ impl MediaFoundationEncoder {
             }
             Ok((hr_out, bytes))
         }
-    }
-}
-
-impl Drop for MediaFoundationEncoder {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.mft.is_null() {
-                let vt = *(self.mft as *const *const *const c_void);
-                let proc_msg: unsafe extern "system" fn(*mut c_void, u32, usize) -> HResult =
-                    std::mem::transmute(*vt.add(23));
-                let _ = proc_msg(self.mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            }
-            com_release(self.codec_api);
-            com_release(self.mft);
-            (self.fns.mf_shutdown)();
-        }
-    }
-}
-
-impl VideoEncoder for MediaFoundationEncoder {
-    fn backend(&self) -> EncoderBackendKind {
-        EncoderBackendKind::MediaFoundation
-    }
-
-    fn codec(&self) -> VideoCodec {
-        self.config.codec
     }
 
     fn encode_nv12(&mut self, nv12: &[u8], force_idr: bool) -> Result<EncodedPacket, EncoderError> {
@@ -433,16 +337,9 @@ impl VideoEncoder for MediaFoundationEncoder {
                 ));
             }
             let bvt = *(buf.as_ptr() as *const *const *const c_void);
-            let lock: unsafe extern "system" fn(
-                *mut c_void,
-                *mut *mut u8,
-                *mut u32,
-                *mut u32,
-            ) -> HResult = std::mem::transmute(*bvt.add(3));
-            let unlock: unsafe extern "system" fn(*mut c_void) -> HResult =
-                std::mem::transmute(*bvt.add(4));
-            let set_len: unsafe extern "system" fn(*mut c_void, u32) -> HResult =
-                std::mem::transmute(*bvt.add(6));
+            let lock = std::mem::transmute::<*const c_void, FnLockBuf>(*bvt.add(3));
+            let unlock = std::mem::transmute::<*const c_void, FnUnlockBuf>(*bvt.add(4));
+            let set_len = std::mem::transmute::<*const c_void, FnSetLen>(*bvt.add(6));
 
             let mut dst: *mut u8 = ptr::null_mut();
             let mut max_len = 0u32;
@@ -467,12 +364,9 @@ impl VideoEncoder for MediaFoundationEncoder {
             }
 
             let svt = *(sample.as_ptr() as *const *const *const c_void);
-            let add_buf: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult =
-                std::mem::transmute(*svt.add(42));
-            let set_time: unsafe extern "system" fn(*mut c_void, i64) -> HResult =
-                std::mem::transmute(*svt.add(36));
-            let set_dur: unsafe extern "system" fn(*mut c_void, i64) -> HResult =
-                std::mem::transmute(*svt.add(38));
+            let add_buf = std::mem::transmute::<*const c_void, FnAddBuf>(*svt.add(42));
+            let set_time = std::mem::transmute::<*const c_void, FnSetI64>(*svt.add(36));
+            let set_dur = std::mem::transmute::<*const c_void, FnSetI64>(*svt.add(38));
             let hr_add = add_buf(sample.as_ptr(), buf.as_ptr());
             if hr_add < 0 {
                 return Err(EncoderError::EncodeFailed(format!(
@@ -484,11 +378,10 @@ impl VideoEncoder for MediaFoundationEncoder {
             let _ = set_dur(sample.as_ptr(), dur);
             drop(buf);
 
-            let mvt = *(self.mft as *const *const *const c_void);
-            let proc_in: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult =
-                std::mem::transmute(*mvt.add(24));
+            let mvt = *(self.mft.as_ptr() as *const *const *const c_void);
+            let proc_in = std::mem::transmute::<*const c_void, FnProcIn>(*mvt.add(24));
 
-            let mut hr_in = proc_in(self.mft, 0, sample.as_ptr(), 0);
+            let mut hr_in = proc_in(self.mft.as_ptr(), 0, sample.as_ptr(), 0);
             if hr_in == MF_E_NOTACCEPTING {
                 self.pending_idr = true;
                 let (drain_hr, _) = self.pull_output_once()?;
@@ -497,7 +390,7 @@ impl VideoEncoder for MediaFoundationEncoder {
                     let _ = self.pull_output_once()?;
                 }
                 self.request_hw_keyframe();
-                hr_in = proc_in(self.mft, 0, sample.as_ptr(), 0);
+                hr_in = proc_in(self.mft.as_ptr(), 0, sample.as_ptr(), 0);
             }
             drop(sample);
             if hr_in < 0 {
@@ -506,41 +399,51 @@ impl VideoEncoder for MediaFoundationEncoder {
                     hr_in as u32
                 )));
             }
+            self.frame_index += 1;
 
-            let pull_res = (|| -> Result<Vec<u8>, EncoderError> {
-                let (mut hr_out, mut bytes) = unsafe { self.pull_output_once()? };
-                if hr_out == MF_E_TRANSFORM_STREAM_CHANGE {
-                    unsafe { self.renegotiate_output_type()? };
-                    let retry = unsafe { self.pull_output_once()? };
-                    hr_out = retry.0;
-                    bytes = retry.1;
-                }
-                if hr_out == MF_E_TRANSFORM_NEED_MORE_INPUT {
-                    return Err(EncoderError::EncodeFailed(
-                        "IMFTransform::ProcessOutput returned MF_E_TRANSFORM_NEED_MORE_INPUT"
-                            .to_string(),
-                    ));
-                }
-                if hr_out < 0 {
-                    return Err(EncoderError::EncodeFailed(format!(
-                        "IMFTransform::ProcessOutput failed (0x{:08x})",
-                        hr_out as u32
-                    )));
-                }
-                if bytes.is_empty() {
-                    return Err(EncoderError::EncodeFailed(
-                        "IMFTransform::ProcessOutput produced empty bitstream".to_string(),
-                    ));
-                }
-                Ok(bytes)
-            })();
-            match pull_res {
-                Ok(bytes) => bytes,
+            let (mut hr_out, mut bytes) = match self.pull_output_once() {
+                Ok(out) => out,
                 Err(err) => {
                     self.pending_idr = true;
                     return Err(err);
                 }
+            };
+            if hr_out == MF_E_TRANSFORM_STREAM_CHANGE {
+                if let Err(err) = self.renegotiate_output_type() {
+                    self.pending_idr = true;
+                    return Err(err);
+                }
+                let retry = match self.pull_output_once() {
+                    Ok(out) => out,
+                    Err(err) => {
+                        self.pending_idr = true;
+                        return Err(err);
+                    }
+                };
+                hr_out = retry.0;
+                bytes = retry.1;
             }
+            if hr_out == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                self.pending_idr = true;
+                return Err(EncoderError::EncodeFailed(
+                    "IMFTransform::ProcessOutput returned MF_E_TRANSFORM_NEED_MORE_INPUT"
+                        .to_string(),
+                ));
+            }
+            if hr_out < 0 {
+                self.pending_idr = true;
+                return Err(EncoderError::EncodeFailed(format!(
+                    "IMFTransform::ProcessOutput failed (0x{:08x})",
+                    hr_out as u32
+                )));
+            }
+            if bytes.is_empty() {
+                self.pending_idr = true;
+                return Err(EncoderError::EncodeFailed(
+                    "IMFTransform::ProcessOutput produced empty bitstream".to_string(),
+                ));
+            }
+            bytes
         };
 
         let actual_keyframe = annex_b_contains_idr(&data, self.config.codec);
@@ -549,13 +452,208 @@ impl VideoEncoder for MediaFoundationEncoder {
         } else if is_idr {
             self.pending_idr = true;
         }
-        self.frame_index += 1;
         Ok(EncodedPacket {
             data,
             is_keyframe: actual_keyframe,
             codec: self.config.codec,
             backend: EncoderBackendKind::MediaFoundation,
         })
+    }
+}
+
+impl Drop for MfInner<'_> {
+    fn drop(&mut self) {
+        if !self.mft.is_null() {
+            unsafe {
+                let vt = *(self.mft.as_ptr() as *const *const *const c_void);
+                let proc_msg = std::mem::transmute::<*const c_void, FnProcMsg>(*vt.add(23));
+                let _ = proc_msg(self.mft.as_ptr(), MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            }
+        }
+    }
+}
+
+pub fn probe_mediafoundation_available() -> bool {
+    let Ok(handle) = std::thread::Builder::new()
+        .name("m4d-mf-probe".to_string())
+        .spawn(|| {
+            let Ok(fns) = MfFns::load() else {
+                return false;
+            };
+            let Ok(_com) = ComInitGuard::init_mta(&fns) else {
+                return false;
+            };
+            let Ok(_mf) = MfSessionGuard::startup(&fns) else {
+                return false;
+            };
+            let cfg = EncoderConfig {
+                width: 256,
+                height: 128,
+                fps: 30,
+                bitrate_bps: 2_000_000,
+                codec: VideoCodec::H264,
+                zstd_level: 1,
+            };
+            MfInner::new(&fns, cfg).is_ok()
+        })
+    else {
+        return false;
+    };
+    handle.join().unwrap_or(false)
+}
+
+pub struct MediaFoundationEncoder {
+    tx: Option<mpsc::Sender<MfCommand>>,
+    worker: Option<JoinHandle<()>>,
+    scratch_nv12: Vec<u8>,
+    expected_nv12: usize,
+    codec: VideoCodec,
+}
+
+impl MediaFoundationEncoder {
+    pub fn new(config: EncoderConfig) -> Result<Self, EncoderError> {
+        config.validate()?;
+        if config.codec == VideoCodec::LosslessZstd {
+            return Err(EncoderError::InvalidConfig(
+                "MediaFoundation does not encode LosslessZstd".to_string(),
+            ));
+        }
+        let expected_nv12 = (config.width as usize) * (config.height as usize) * 3 / 2;
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), EncoderError>>(1);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MfCommand>();
+        let worker = std::thread::Builder::new()
+            .name("m4d-mf-enc".to_string())
+            .spawn(move || {
+                let fns = match MfFns::load() {
+                    Ok(fns) => fns,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let _com = match ComInitGuard::init_mta(&fns) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let _mf = match MfSessionGuard::startup(&fns) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let mut inner = match MfInner::new(&fns, config) {
+                    Ok(inner) => inner,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if init_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        MfCommand::Encode {
+                            nv12,
+                            force_idr,
+                            reply,
+                        } => {
+                            let res = inner.encode_nv12(&nv12, force_idr);
+                            let _ = reply.send((nv12, res));
+                        }
+                        MfCommand::ForceIdr => {
+                            inner.pending_idr = true;
+                        }
+                        MfCommand::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|e| {
+                EncoderError::EncodeFailed(format!("failed to spawn MediaFoundation worker: {e}"))
+            })?;
+
+        let init_res = match init_rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(EncoderError::EncodeFailed(
+                "MediaFoundation worker exited during initialization".to_string(),
+            )),
+        };
+        if let Err(err) = init_res {
+            let _ = worker.join();
+            return Err(err);
+        }
+
+        Ok(Self {
+            tx: Some(cmd_tx),
+            worker: Some(worker),
+            scratch_nv12: Vec::with_capacity(expected_nv12),
+            expected_nv12,
+            codec: config.codec,
+        })
+    }
+}
+
+impl Drop for MediaFoundationEncoder {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(MfCommand::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl VideoEncoder for MediaFoundationEncoder {
+    fn backend(&self) -> EncoderBackendKind {
+        EncoderBackendKind::MediaFoundation
+    }
+
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn encode_nv12(&mut self, nv12: &[u8], force_idr: bool) -> Result<EncodedPacket, EncoderError> {
+        if nv12.len() < self.expected_nv12 {
+            return Err(EncoderError::InvalidConfig(
+                "nv12 buffer smaller than width*height*3/2".to_string(),
+            ));
+        }
+        let mut buf = std::mem::take(&mut self.scratch_nv12);
+        buf.clear();
+        buf.extend_from_slice(&nv12[..self.expected_nv12]);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let Some(tx) = self.tx.as_ref() else {
+            self.scratch_nv12 = buf;
+            return Err(EncoderError::EncodeFailed(
+                "MediaFoundation encoder worker stopped".to_string(),
+            ));
+        };
+        if tx
+            .send(MfCommand::Encode {
+                nv12: buf,
+                force_idr,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err(EncoderError::EncodeFailed(
+                "MediaFoundation encoder worker stopped".to_string(),
+            ));
+        }
+        match reply_rx.recv() {
+            Ok((returned_buf, res)) => {
+                self.scratch_nv12 = returned_buf;
+                res
+            }
+            Err(_) => Err(EncoderError::EncodeFailed(
+                "MediaFoundation encoder worker exited during encode".to_string(),
+            )),
+        }
     }
 
     fn reconfigure(&mut self, config: EncoderConfig) -> Result<(), EncoderError> {
@@ -565,6 +663,8 @@ impl VideoEncoder for MediaFoundationEncoder {
     }
 
     fn force_idr(&mut self) {
-        self.pending_idr = true;
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(MfCommand::ForceIdr);
+        }
     }
 }

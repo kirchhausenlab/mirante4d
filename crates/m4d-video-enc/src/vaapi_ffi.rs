@@ -44,7 +44,7 @@ pub const VA_ENC_PACKED_HEADER_DATA_BUFFER_TYPE: c_int = 26;
 pub const VA_ENC_MISC_PARAMETER_BUFFER_TYPE: c_int = 27;
 
 pub const VA_ENC_MISC_PARAMETER_TYPE_RATE_CONTROL: c_int = 1;
-pub const VA_ENC_MISC_PARAMETER_TYPE_FRAMERATE: c_int = 3;
+pub const VA_ENC_MISC_PARAMETER_TYPE_FRAMERATE: c_int = 0;
 
 pub const VA_FOURCC_NV12: c_uint = 0x3231_564E;
 pub const VA_PICTURE_H264_INVALID: c_uint = 0x0000_0001;
@@ -96,7 +96,7 @@ pub struct VaCodedBufferSegment {
     pub reserved: c_uint,
     pub buf: *mut c_void,
     pub next: *mut VaCodedBufferSegment,
-    pub va_reserved: [usize; 4],
+    pub va_reserved: [c_uint; 4],
 }
 
 #[repr(C)]
@@ -141,7 +141,7 @@ pub struct VaEncSeqParamH264 {
     pub sar_height: c_uint,
     pub num_units_in_tick: c_uint,
     pub time_scale: c_uint,
-    pub va_reserved: [c_uint; 8],
+    pub va_reserved: [c_uint; 4],
 }
 
 impl Default for VaEncSeqParamH264 {
@@ -166,7 +166,7 @@ pub struct VaEncPicParamH264 {
     pub chroma_qp_index_offset: i8,
     pub second_chroma_qp_index_offset: i8,
     pub pic_fields: c_uint,
-    pub va_reserved: [c_uint; 8],
+    pub va_reserved: [c_uint; 4],
 }
 
 impl Default for VaEncPicParamH264 {
@@ -217,7 +217,7 @@ pub struct VaEncSliceParamH264 {
     pub disable_deblocking_filter_idc: u8,
     pub slice_alpha_c0_offset_div2: i8,
     pub slice_beta_offset_div2: i8,
-    pub va_reserved: [c_uint; 8],
+    pub va_reserved: [c_uint; 4],
 }
 
 #[repr(C)]
@@ -260,7 +260,7 @@ pub struct VaEncMiscRateControl {
     pub max_qp: c_uint,
     pub quality_factor: c_uint,
     pub target_frame_size: c_uint,
-    pub va_reserved: [c_uint; 2],
+    pub va_reserved: [c_uint; 4],
 }
 
 #[repr(C)]
@@ -269,8 +269,23 @@ pub struct VaEncMiscFrameRate {
     pub misc_type: c_int,
     pub framerate: c_uint,
     pub framerate_flags: c_uint,
-    pub va_reserved: [c_uint; 2],
+    pub va_reserved: [c_uint; 4],
 }
+
+const _: () = {
+    assert!(VA_ENC_MISC_PARAMETER_TYPE_FRAMERATE == 0);
+    assert!(VA_ENC_MISC_PARAMETER_TYPE_RATE_CONTROL == 1);
+    assert!(std::mem::size_of::<VaPictureH264>() == 36);
+    assert!(std::mem::size_of::<VaEncSeqParamH264>() == 1132);
+    assert!(std::mem::size_of::<VaEncPicParamH264>() == 648);
+    assert!(std::mem::size_of::<VaEncSliceParamH264>() == 3140);
+    assert!(std::mem::size_of::<VaEncPackedHeaderParamBuffer>() == 28);
+    assert!(std::mem::size_of::<VaEncMiscRateControl>() == 64);
+    assert!(std::mem::size_of::<VaEncMiscFrameRate>() == 28);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VaCodedBufferSegment>() == 48);
 
 pub type FnVaGetDisplayDrm = unsafe extern "C" fn(fd: c_int) -> VaDisplay;
 pub type FnVaInitialize =

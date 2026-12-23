@@ -205,7 +205,7 @@ fn resize_atlas_budget_clears_page_table_and_scalar_clear_resets_masks() {
         (0.2_f32 * 255.0).round() as i32,
         (0.3_f32 * 255.0).round() as i32,
     ];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         assert!((i32::from(px[0]) - expected_bg[0]).abs() <= 2);
         assert!((i32::from(px[1]) - expected_bg[1]).abs() <= 2);
         assert!((i32::from(px[2]) - expected_bg[2]).abs() <= 2);
@@ -298,7 +298,7 @@ fn resize_atlas_budget_clears_page_table_and_scalar_clear_resets_masks() {
         &target,
     );
     let rgba_after = target.read_rgba8(gpu).unwrap();
-    let any_bright = rgba_after.chunks_exact(4).any(|px| {
+    let any_bright = rgba_after.as_chunks::<4>().0.iter().any(|px| {
         i32::from(px[0]) > expected_bg[0] + 40
             || i32::from(px[1]) > expected_bg[1] + 40
             || i32::from(px[2]) > expected_bg[2] + 40

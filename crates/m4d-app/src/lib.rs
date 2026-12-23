@@ -38,3 +38,37 @@ mod widgets;
 pub use app::AppUi;
 pub use config::{AppConfig, ThemeMode};
 pub use dialogs::{DialogMapFn, DialogProvider, DialogResult, NativeDialogProvider};
+
+pub fn initial_package_path_from_args<I, S>(args: I) -> Option<std::path::PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+    for arg in args.into_iter().skip(1) {
+        let os = arg.into();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if os.is_empty() {
+            continue;
+        }
+        if !after_double_dash {
+            if os == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if os == "-NSDocumentRevisionsDebugMode" || os == "-AppleLanguages" {
+                skip_next = true;
+                continue;
+            }
+            if os.as_encoded_bytes().starts_with(b"-") {
+                continue;
+            }
+        }
+        return Some(std::path::PathBuf::from(os));
+    }
+    None
+}

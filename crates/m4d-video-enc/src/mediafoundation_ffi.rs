@@ -62,8 +62,11 @@ pub(crate) struct VariantU32 {
 
 pub(crate) const MF_VERSION: u32 = 0x0002_0070;
 pub(crate) const MFT_ENUM_FLAG_SYNCMFT: u32 = 0x0000_0001;
-pub(crate) const MFT_ENUM_FLAG_HARDWARE: u32 = 0x0000_0004;
 pub(crate) const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040;
+pub(crate) const COINIT_MULTITHREADED: u32 = 0x0;
+pub(crate) const S_OK: HResult = 0;
+pub(crate) const S_FALSE: HResult = 1;
+pub(crate) const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
 pub(crate) const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
 pub(crate) const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
 pub(crate) const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x1000_0001;
@@ -202,13 +205,18 @@ pub(crate) type FnMfCreateSample = unsafe extern "system" fn(out: *mut *mut c_vo
 pub(crate) type FnMfCreateMemoryBuffer =
     unsafe extern "system" fn(max_len: u32, out: *mut *mut c_void) -> HResult;
 pub(crate) type FnCoTaskMemFree = unsafe extern "system" fn(pv: *mut c_void);
+pub(crate) type FnCoInitializeEx =
+    unsafe extern "system" fn(reserved: *mut c_void, coinit: u32) -> HResult;
+pub(crate) type FnCoUninitialize = unsafe extern "system" fn();
 
 pub(crate) unsafe fn com_release(obj: *mut c_void) {
     if !obj.is_null() {
         unsafe {
             let vt = *(obj as *const *const *const c_void);
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*vt.add(2));
+            let release = std::mem::transmute::<
+                *const c_void,
+                unsafe extern "system" fn(*mut c_void) -> u32,
+            >(*vt.add(2));
             release(obj);
         }
     }
@@ -232,12 +240,6 @@ impl ComPtr {
     pub(crate) fn is_null(&self) -> bool {
         self.0.is_null()
     }
-
-    pub(crate) fn into_raw(mut self) -> *mut c_void {
-        let p = self.0;
-        self.0 = ptr::null_mut();
-        p
-    }
 }
 
 impl Drop for ComPtr {
@@ -252,8 +254,10 @@ impl Drop for ComPtr {
 pub(crate) unsafe fn com_query_interface(obj: *mut c_void, iid: &Guid) -> *mut c_void {
     unsafe {
         let vt = *(obj as *const *const *const c_void);
-        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult =
-            std::mem::transmute(*vt);
+        let qi = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        >(*vt);
         let mut out = ptr::null_mut();
         if qi(obj, iid, &mut out) >= 0 {
             out
@@ -266,8 +270,10 @@ pub(crate) unsafe fn com_query_interface(obj: *mut c_void, iid: &Guid) -> *mut c
 pub(crate) unsafe fn attr_set_guid(obj: *mut c_void, key: &Guid, val: &Guid) -> HResult {
     unsafe {
         let vt = *(obj as *const *const *const c_void);
-        let f: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HResult =
-            std::mem::transmute(*vt.add(24));
+        let f = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HResult,
+        >(*vt.add(24));
         f(obj, key, val)
     }
 }
@@ -275,8 +281,10 @@ pub(crate) unsafe fn attr_set_guid(obj: *mut c_void, key: &Guid, val: &Guid) -> 
 pub(crate) unsafe fn attr_set_u32(obj: *mut c_void, key: &Guid, val: u32) -> HResult {
     unsafe {
         let vt = *(obj as *const *const *const c_void);
-        let f: unsafe extern "system" fn(*mut c_void, *const Guid, u32) -> HResult =
-            std::mem::transmute(*vt.add(21));
+        let f = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "system" fn(*mut c_void, *const Guid, u32) -> HResult,
+        >(*vt.add(21));
         f(obj, key, val)
     }
 }
@@ -284,9 +292,72 @@ pub(crate) unsafe fn attr_set_u32(obj: *mut c_void, key: &Guid, val: u32) -> HRe
 pub(crate) unsafe fn attr_set_u64(obj: *mut c_void, key: &Guid, val: u64) -> HResult {
     unsafe {
         let vt = *(obj as *const *const *const c_void);
-        let f: unsafe extern "system" fn(*mut c_void, *const Guid, u64) -> HResult =
-            std::mem::transmute(*vt.add(22));
+        let f = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "system" fn(*mut c_void, *const Guid, u64) -> HResult,
+        >(*vt.add(22));
         f(obj, key, val)
+    }
+}
+
+pub(crate) struct ComInitGuard<'a> {
+    fns: &'a MfFns,
+    should_uninit: bool,
+}
+
+impl<'a> ComInitGuard<'a> {
+    pub(crate) fn init_mta(fns: &'a MfFns) -> Result<Self, EncoderError> {
+        let hr = unsafe { (fns.co_initialize_ex)(ptr::null_mut(), COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                fns,
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                fns,
+                should_uninit: false,
+            })
+        } else {
+            Err(EncoderError::UnsupportedDevice(format!(
+                "CoInitializeEx failed (0x{:08x})",
+                hr as u32
+            )))
+        }
+    }
+}
+
+impl Drop for ComInitGuard<'_> {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { (self.fns.co_uninitialize)() };
+            self.should_uninit = false;
+        }
+    }
+}
+
+pub(crate) struct MfSessionGuard<'a> {
+    fns: &'a MfFns,
+}
+
+impl<'a> MfSessionGuard<'a> {
+    pub(crate) fn startup(fns: &'a MfFns) -> Result<Self, EncoderError> {
+        let hr = unsafe { (fns.mf_startup)(MF_VERSION, 0) };
+        if hr < 0 {
+            return Err(EncoderError::UnsupportedDevice(format!(
+                "MFStartup failed (0x{:08x})",
+                hr as u32
+            )));
+        }
+        Ok(Self { fns })
+    }
+}
+
+impl Drop for MfSessionGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.fns.mf_shutdown)();
+        }
     }
 }
 
@@ -300,6 +371,47 @@ pub(crate) struct MfFns {
     pub mf_create_sample: FnMfCreateSample,
     pub mf_create_memory_buffer: FnMfCreateMemoryBuffer,
     pub co_task_mem_free: FnCoTaskMemFree,
+    pub co_initialize_ex: FnCoInitializeEx,
+    pub co_uninitialize: FnCoUninitialize,
+}
+
+pub(crate) type FnSetType =
+    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult;
+pub(crate) type FnProcIn = FnSetType;
+pub(crate) type FnGetOutInfo =
+    unsafe extern "system" fn(*mut c_void, u32, *mut MftOutputStreamInfo) -> HResult;
+pub(crate) type FnGetOutAvail =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HResult;
+pub(crate) type FnProcMsg = unsafe extern "system" fn(*mut c_void, u32, usize) -> HResult;
+pub(crate) type FnProcOut =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *mut MftOutputDataBuffer, *mut u32) -> HResult;
+pub(crate) type FnSetCodecVal =
+    unsafe extern "system" fn(*mut c_void, *const Guid, *const c_void) -> HResult;
+pub(crate) type FnAddBuf = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult;
+pub(crate) type FnToContig = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult;
+pub(crate) type FnLockBuf =
+    unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HResult;
+pub(crate) type FnUnlockBuf = unsafe extern "system" fn(*mut c_void) -> HResult;
+pub(crate) type FnSetLen = unsafe extern "system" fn(*mut c_void, u32) -> HResult;
+pub(crate) type FnSetI64 = unsafe extern "system" fn(*mut c_void, i64) -> HResult;
+
+pub(crate) unsafe fn set_common_video_attrs(
+    mt: *mut c_void,
+    subtype: &Guid,
+    frame_size: u64,
+    frame_rate: u64,
+) {
+    unsafe {
+        attr_set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+        attr_set_guid(mt, &MF_MT_SUBTYPE, subtype);
+        attr_set_u32(mt, &MF_MT_INTERLACE_MODE, 2);
+        attr_set_u64(mt, &MF_MT_FRAME_SIZE, frame_size);
+        attr_set_u64(mt, &MF_MT_FRAME_RATE, frame_rate);
+        attr_set_u32(mt, &MF_MT_VIDEO_NOMINAL_RANGE, 1);
+        attr_set_u32(mt, &MF_MT_VIDEO_PRIMARIES, 2);
+        attr_set_u32(mt, &MF_MT_TRANSFER_FUNCTION, 5);
+        attr_set_u32(mt, &MF_MT_YUV_MATRIX, 1);
+    }
 }
 
 impl MfFns {
@@ -331,6 +443,12 @@ impl MfFns {
             let co_task_mem_free = *ole32
                 .get::<FnCoTaskMemFree>(b"CoTaskMemFree\0")
                 .map_err(|e| EncoderError::LibraryNotFound(e.to_string()))?;
+            let co_initialize_ex = *ole32
+                .get::<FnCoInitializeEx>(b"CoInitializeEx\0")
+                .map_err(|e| EncoderError::LibraryNotFound(e.to_string()))?;
+            let co_uninitialize = *ole32
+                .get::<FnCoUninitialize>(b"CoUninitialize\0")
+                .map_err(|e| EncoderError::LibraryNotFound(e.to_string()))?;
             Ok(Self {
                 _mfplat: mfplat,
                 _ole32: ole32,
@@ -341,11 +459,16 @@ impl MfFns {
                 mf_create_sample,
                 mf_create_memory_buffer,
                 co_task_mem_free,
+                co_initialize_ex,
+                co_uninitialize,
             })
         }
     }
 
-    pub(crate) fn activate_sync_encoder(&self, codec: VideoCodec) -> Result<ComPtr, EncoderError> {
+    pub(crate) fn enum_sync_activates(
+        &self,
+        codec: VideoCodec,
+    ) -> Result<Vec<ComPtr>, EncoderError> {
         let out_sub = match codec {
             VideoCodec::H264 => MF_VIDEO_FORMAT_H264,
             VideoCodec::Hevc => MF_VIDEO_FORMAT_HEVC,
@@ -368,50 +491,51 @@ impl MfFns {
         let hr = unsafe {
             (self.mft_enum_ex)(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 &in_info,
                 &out_info,
                 &mut activates,
                 &mut count,
             )
         };
-        if hr < 0 || count == 0 || activates.is_null() {
-            if !activates.is_null() {
-                unsafe { (self.co_task_mem_free)(activates as *mut c_void) };
-            }
-            return Err(EncoderError::UnsupportedDevice(
-                "no MediaFoundation hardware/sync video encoder MFT available".to_string(),
-            ));
-        }
-
-        let mut activated: *mut c_void = ptr::null_mut();
-        unsafe {
-            for i in 0..count as usize {
-                let act = *activates.add(i);
-                if act.is_null() {
-                    continue;
-                }
-                if activated.is_null() {
-                    let vt = *(act as *const *const *const c_void);
-                    let activate_obj: unsafe extern "system" fn(
-                        *mut c_void,
-                        *const Guid,
-                        *mut *mut c_void,
-                    ) -> HResult = std::mem::transmute(*vt.add(33));
-                    let mut mft = ptr::null_mut();
-                    if activate_obj(act, &IID_IMF_TRANSFORM, &mut mft) >= 0 && !mft.is_null() {
-                        activated = mft;
+        let mut out = Vec::new();
+        if hr >= 0 && !activates.is_null() {
+            unsafe {
+                for i in 0..count as usize {
+                    let act = *activates.add(i);
+                    if !act.is_null() {
+                        out.push(ComPtr(act));
                     }
                 }
-                com_release(act);
             }
-            (self.co_task_mem_free)(activates as *mut c_void);
         }
-        if activated.is_null() {
+        if !activates.is_null() {
+            unsafe { (self.co_task_mem_free)(activates as *mut c_void) };
+        }
+        if out.is_empty() {
             return Err(EncoderError::UnsupportedDevice(
-                "failed to activate MediaFoundation video encoder MFT".to_string(),
+                "no MediaFoundation sync video encoder MFT available".to_string(),
             ));
         }
-        Ok(ComPtr(activated))
+        Ok(out)
+    }
+
+    pub(crate) unsafe fn activate_transform(activate: *mut c_void) -> Option<ComPtr> {
+        if activate.is_null() {
+            return None;
+        }
+        unsafe {
+            let vt = *(activate as *const *const *const c_void);
+            let activate_obj = std::mem::transmute::<
+                *const c_void,
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+            >(*vt.add(33));
+            let mut mft = ptr::null_mut();
+            if activate_obj(activate, &IID_IMF_TRANSFORM, &mut mft) >= 0 && !mft.is_null() {
+                Some(ComPtr(mft))
+            } else {
+                None
+            }
+        }
     }
 }
