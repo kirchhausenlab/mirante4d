@@ -454,6 +454,11 @@ impl SegmentationStore {
             ));
         }
         ensure_channel_writable(&self.conn, channel_id)?;
+        if self.locked_label_ids(channel_id)?.contains(&label_id) {
+            return Err(AnnotationError::InvalidInput(format!(
+                "label {label_id} is locked"
+            )));
+        }
         let mut touched = HashMap::new();
         for key in self.list_all_occupied_l0_chunks(channel_id)? {
             let mut vox = self.read_chunk(key)?;
@@ -478,6 +483,11 @@ impl SegmentationStore {
         t: u32,
     ) -> Result<Vec<LabelChunkKey>, AnnotationError> {
         ensure_channel_writable(&self.conn, channel_id)?;
+        if self.locked_label_ids(channel_id)?.contains(&label_id) {
+            return Err(AnnotationError::InvalidInput(format!(
+                "label {label_id} is locked"
+            )));
+        }
         let mut touched = HashMap::new();
         for key in self.list_occupied_l0_chunks(channel_id, t)? {
             let mut vox = self.read_chunk(key)?;

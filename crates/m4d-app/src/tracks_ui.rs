@@ -199,7 +199,10 @@ pub fn show_tracks_panel(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ui
-                .add(egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)))
+                .add_enabled(
+                    !tr.locked,
+                    egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)),
+                )
                 .clicked()
             {
                 let c = session.state().slices.cursor_world;
@@ -209,7 +212,10 @@ pub fn show_tracks_panel(
                 session.mark_all_dirty();
             }
             if ui
-                .add(egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)))
+                .add_enabled(
+                    !tr.locked,
+                    egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)),
+                )
                 .on_hover_text("Clear object at this timepoint")
                 .clicked()
             {

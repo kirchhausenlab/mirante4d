@@ -466,3 +466,180 @@ fn read_only_and_locked_undo_enforcement_and_lod2_coarse_preview() {
     assert_eq!(lod2[0], 7);
     assert_eq!(lod2[32], 9);
 }
+
+#[test]
+fn store_layer_lock_guards_and_brush_skips_unchanged_chunks() {
+    let dir = tempdir().unwrap();
+    let mut seg = SegmentationStore::open(
+        &dir.path().join("locks.sqlite"),
+        [128, 64, 64],
+        vec![LevelInfo {
+            dimensions_xyz: [128, 64, 64],
+            scale_xyz: [1, 1, 1],
+        }],
+    )
+    .unwrap();
+    let ch = seg.create_channel("Locks").unwrap();
+    let mut lbl = seg.allocate_label(ch.id, Some("Cell")).unwrap();
+    let painted = apply_brush_stroke(
+        &mut seg,
+        &BrushParams {
+            channel_id: ch.id,
+            t: 0,
+            label_id: lbl.label_id,
+            shape: BrushShape::Sphere3D,
+            radius_voxels: 4.0,
+            spacing_um: [1.0, 1.0, 1.0],
+            physical_radius: false,
+            only_unlabeled: false,
+            erase_only_label: None,
+        },
+        &[[32.0, 32.0, 32.0]],
+    )
+    .unwrap();
+    let k_left = LabelChunkKey {
+        channel: ch.id,
+        t: 0,
+        lod: 0,
+        bx: 0,
+        by: 0,
+        bz: 0,
+    };
+    let k_right = LabelChunkKey {
+        channel: ch.id,
+        t: 0,
+        lod: 0,
+        bx: 1,
+        by: 0,
+        bz: 0,
+    };
+    assert_eq!(painted, vec![k_left]);
+
+    let second = apply_brush_stroke(
+        &mut seg,
+        &BrushParams {
+            channel_id: ch.id,
+            t: 0,
+            label_id: lbl.label_id,
+            shape: BrushShape::Sphere3D,
+            radius_voxels: 2.0,
+            spacing_um: [1.0, 1.0, 1.0],
+            physical_radius: false,
+            only_unlabeled: false,
+            erase_only_label: None,
+        },
+        &[[32.0, 32.0, 32.0], [96.0, 32.0, 32.0]],
+    )
+    .unwrap();
+    assert_eq!(second, vec![k_right]);
+
+    lbl.locked = true;
+    seg.upsert_label(&lbl).unwrap();
+    assert!(seg.clear_label_at_t(ch.id, lbl.label_id, 0).is_err());
+    assert!(seg.delete_label(ch.id, lbl.label_id, 1).is_err());
+    assert_eq!(
+        seg.pick_label_at(ch.id, 0, [32, 32, 32]).unwrap(),
+        lbl.label_id
+    );
+    lbl.locked = false;
+    seg.upsert_label(&lbl).unwrap();
+    seg.clear_label_at_t(ch.id, lbl.label_id, 0).unwrap();
+    assert_eq!(seg.pick_label_at(ch.id, 0, [32, 32, 32]).unwrap(), 0);
+    seg.delete_label(ch.id, lbl.label_id, 1).unwrap();
+    assert!(seg.list_labels(ch.id).unwrap().is_empty());
+
+    let mut tracks = TracksStore::open(&dir.path().join("track_locks.sqlite")).unwrap();
+    let tch = tracks.create_channel("T").unwrap();
+    let mut tr = tracks.create_track(tch.id, Some("A"), None).unwrap();
+    let child = tracks
+        .create_track(tch.id, Some("Child"), Some(tr.id))
+        .unwrap();
+    tr.locked = true;
+    tracks.update_track_metadata(&tr).unwrap();
+    assert!(tracks.delete_track(tr.id).is_err());
+    tr.locked = false;
+    tracks.update_track_metadata(&tr).unwrap();
+
+    let mut child_locked = tracks.get_track(child.id).unwrap().unwrap();
+    child_locked.locked = true;
+    tracks.update_track_metadata(&child_locked).unwrap();
+    assert!(tracks.delete_track(tr.id).is_err());
+    assert_eq!(
+        tracks.get_track(child.id).unwrap().unwrap().parent_id,
+        Some(tr.id)
+    );
+    child_locked.locked = false;
+    tracks.update_track_metadata(&child_locked).unwrap();
+
+    tracks.delete_track(tr.id).unwrap();
+    let mut child = tracks.get_track(child.id).unwrap().unwrap();
+    child.locked = true;
+    tracks.update_track_metadata(&child).unwrap();
+    assert!(tracks.undo().is_err());
+    child.locked = false;
+    tracks.update_track_metadata(&child).unwrap();
+    assert!(tracks.undo().unwrap());
+    let mut child_relocked = tracks.get_track(child.id).unwrap().unwrap();
+    child_relocked.locked = true;
+    tracks.update_track_metadata(&child_relocked).unwrap();
+    assert!(tracks.redo().is_err());
+    child_relocked.locked = false;
+    tracks.update_track_metadata(&child_relocked).unwrap();
+    tr.locked = true;
+    tracks.update_track_metadata(&tr).unwrap();
+    assert!(tracks.redo().is_err());
+    tr.locked = false;
+    tracks.update_track_metadata(&tr).unwrap();
+    assert!(tracks.redo().unwrap());
+    assert!(tracks.undo().unwrap());
+
+    tracks.set_point(tr.id, 0, [1.0, 2.0, 3.0]).unwrap();
+    tracks.set_point(tr.id, 1, [4.0, 5.0, 6.0]).unwrap();
+    assert!(tracks.undo().unwrap());
+    assert!(tracks.can_undo());
+    assert!(tracks.can_redo());
+
+    tr.locked = true;
+    tracks.update_track_metadata(&tr).unwrap();
+    assert!(tracks.can_undo());
+    assert!(tracks.can_redo());
+    assert!(tracks.undo().is_err());
+    assert!(tracks.redo().is_err());
+    assert!(tracks.delete_track(tr.id).is_err());
+    tr.locked = false;
+    tracks.update_track_metadata(&tr).unwrap();
+    assert!(tracks.redo().unwrap());
+    assert_eq!(tracks.points_for_track(tr.id).unwrap().len(), 2);
+
+    let mut renamed = tr.clone();
+    renamed.name = "Renamed".to_string();
+    tracks.update_track_metadata(&renamed).unwrap();
+    let mut toggled = renamed.clone();
+    toggled.visible = false;
+    tracks.update_track_metadata(&toggled).unwrap();
+    toggled.locked = true;
+    tracks.update_track_metadata(&toggled).unwrap();
+    assert!(tracks.undo().is_err());
+    toggled.locked = false;
+    tracks.update_track_metadata(&toggled).unwrap();
+    assert!(tracks.undo().unwrap());
+    let cur = tracks.get_track(tr.id).unwrap().unwrap();
+    assert_eq!(cur.name, "A");
+    assert!(!cur.visible);
+    assert!(tracks.redo().unwrap());
+    let cur2 = tracks.get_track(tr.id).unwrap().unwrap();
+    assert_eq!(cur2.name, "Renamed");
+    assert!(!cur2.visible);
+    tracks.delete_track(tr.id).unwrap();
+    assert!(tracks.get_track(tr.id).unwrap().is_none());
+
+    let orphan = tracks.create_track(tch.id, Some("Orphan"), None).unwrap();
+    let mut lock_orphan = orphan.clone();
+    lock_orphan.locked = true;
+    tracks.update_track_metadata(&lock_orphan).unwrap();
+    assert!(tracks.undo().is_err());
+    lock_orphan.locked = false;
+    tracks.update_track_metadata(&lock_orphan).unwrap();
+    assert!(tracks.undo().unwrap());
+    assert!(tracks.get_track(orphan.id).unwrap().is_none());
+}

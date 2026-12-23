@@ -307,16 +307,14 @@ pub fn draw_vr_in_headset_menu(
             if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
                 session.toggle_playback(now);
             }
-            let mut t_val = cur_t;
+            let mut t_display = cur_t + 1;
             if ui
-                .add_enabled(
-                    !playing,
-                    egui::Slider::new(&mut t_val, 0..=t_count.saturating_sub(1)),
-                )
+                .add_enabled(!playing, egui::Slider::new(&mut t_display, 1..=t_count))
                 .changed()
             {
-                session.dispatch(ViewerCommand::SetTimepoint(t_val));
-                session.playback_mut().on_manual_seek(t_val, now);
+                let next_t = t_display.saturating_sub(1);
+                session.dispatch(ViewerCommand::SetTimepoint(next_t));
+                session.playback_mut().on_manual_seek(next_t, now);
             }
         });
         ui.separator();

@@ -426,10 +426,17 @@ pub fn local_disk_scratch_root() -> io::Result<PathBuf> {
 }
 
 fn existing_ancestor(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
     while !current.exists() {
-        if !current.pop() {
-            return PathBuf::from("/");
+        if !current.pop() || current.as_os_str().is_empty() {
+            return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         }
     }
     current

@@ -34,6 +34,7 @@ pub struct E2eApp {
     pub last_texts: Vec<(String, Rect)>,
     pub last_clipped_texts: Vec<(String, Rect, Rect)>,
     pub last_accessible: Vec<(String, Rect)>,
+    pub last_cursor_icon: egui::CursorIcon,
     last_pointer: Option<Pos2>,
 }
 
@@ -92,6 +93,7 @@ impl E2eApp {
             last_texts: Vec::new(),
             last_clipped_texts: Vec::new(),
             last_accessible: Vec::new(),
+            last_cursor_icon: egui::CursorIcon::Default,
             last_pointer: None,
         }
     }
@@ -158,6 +160,7 @@ impl E2eApp {
             app.draw_ui(ui, gpu, Some(egui_renderer), now);
         });
 
+        self.last_cursor_icon = full_output.platform_output.cursor_icon;
         self.last_texts.clear();
         self.last_clipped_texts.clear();
         for cs in &full_output.shapes {

@@ -114,6 +114,15 @@ enum FocusDrag3d {
     },
 }
 
+pub fn clear_focus_3d_drag(ui: &egui::Ui) {
+    let drag_id = ui.scope_id().with("focus_drag_3d");
+    let hover_id = ui.scope_id().with("focus_hover_3d");
+    ui.data_mut(|d| {
+        d.remove::<FocusDrag3d>(drag_id);
+        d.remove::<FocusHandle3d>(hover_id);
+    });
+}
+
 pub fn handle_focus_3d_input(
     ui: &egui::Ui,
     session: &mut ViewerSession,

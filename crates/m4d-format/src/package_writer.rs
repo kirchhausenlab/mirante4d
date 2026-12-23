@@ -46,6 +46,7 @@ pub struct PackageWriter {
     current_shard_id: u32,
     current_shard_offset: u64,
     current_shard_writer: Option<BufWriter<File>>,
+    poisoned: bool,
     read_fd_cache: Mutex<WriterFdCache>,
     sections: HashMap<(u32, u32, u32), Vec<BrickRecord>>,
     zstd_level: i32,
@@ -88,6 +89,7 @@ impl PackageWriter {
             current_shard_id: 0,
             current_shard_offset: 0,
             current_shard_writer: None,
+            poisoned: false,
             read_fd_cache: Mutex::new(WriterFdCache::new()),
             sections,
             zstd_level: 1,
@@ -98,15 +100,33 @@ impl PackageWriter {
         self.target_shard_bytes = bytes.max(1024 * 1024);
     }
 
+    fn check_not_poisoned(&self) -> Result<(), FormatError> {
+        if self.poisoned {
+            return Err(FormatError::io(
+                &self.temp_dir,
+                std::io::Error::other("package writer poisoned after shard write error"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn start_new_shard(&mut self) -> Result<(), FormatError> {
+        self.check_not_poisoned()?;
         if let Some(writer) = self.current_shard_writer.as_mut() {
-            writer
-                .flush()
-                .map_err(|e| FormatError::io(&self.temp_dir, e))?;
-            writer
-                .get_ref()
-                .sync_all()
-                .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+            if let Err(err) = writer.flush() {
+                if let Some(bad) = self.current_shard_writer.take() {
+                    let _ = bad.into_parts();
+                }
+                self.poisoned = true;
+                return Err(FormatError::io(&self.temp_dir, err));
+            }
+            if let Err(err) = writer.get_ref().sync_all() {
+                if let Some(bad) = self.current_shard_writer.take() {
+                    let _ = bad.into_parts();
+                }
+                self.poisoned = true;
+                return Err(FormatError::io(&self.temp_dir, err));
+            }
             self.current_shard_writer = None;
             self.current_shard_id += 1;
             self.current_shard_offset = 0;
@@ -119,6 +139,7 @@ impl PackageWriter {
         key: BrickKey,
         payload: &EncodedBrickPayload,
     ) -> Result<(), FormatError> {
+        self.check_not_poisoned()?;
         let level = self
             .manifest
             .levels
@@ -184,6 +205,7 @@ impl PackageWriter {
     }
 
     fn append_shard_bytes(&mut self, bytes: &[u8]) -> Result<(u32, u64), FormatError> {
+        self.check_not_poisoned()?;
         if self.current_shard_writer.is_some()
             && self.current_shard_offset > 0
             && self.current_shard_offset + bytes.len() as u64 > self.target_shard_bytes
@@ -203,13 +225,20 @@ impl PackageWriter {
         let shard_id = self.current_shard_id;
         let writer = self.current_shard_writer.as_mut().expect("shard writer");
         if let Err(err) = writer.write_all(bytes) {
-            if writer.buffer().is_empty() {
-                let _ = writer.get_ref().set_len(offset);
-                let synced = writer.get_ref().sync_all().is_ok();
-                if offset == 0 || synced {
-                    self.current_shard_writer = None;
-                    self.current_shard_id += 1;
-                    self.current_shard_offset = 0;
+            if let Some(bad) = self.current_shard_writer.take() {
+                let clean = bad.buffer().is_empty();
+                let (file, _) = bad.into_parts();
+                if clean {
+                    let truncated = file.set_len(offset).is_ok();
+                    let synced = file.sync_all().is_ok();
+                    if truncated && synced {
+                        self.current_shard_id += 1;
+                        self.current_shard_offset = 0;
+                    } else {
+                        self.poisoned = true;
+                    }
+                } else {
+                    self.poisoned = true;
                 }
             }
             return Err(FormatError::io(&self.temp_dir, err));
@@ -233,15 +262,21 @@ impl PackageWriter {
     }
 
     pub fn flush_current_shard(&mut self) -> Result<(), FormatError> {
-        if let Some(writer) = self.current_shard_writer.as_mut() {
-            writer
-                .flush()
-                .map_err(|e| FormatError::io(&self.temp_dir, e))?;
+        self.check_not_poisoned()?;
+        if let Some(writer) = self.current_shard_writer.as_mut()
+            && let Err(err) = writer.flush()
+        {
+            if let Some(bad) = self.current_shard_writer.take() {
+                let _ = bad.into_parts();
+            }
+            self.poisoned = true;
+            return Err(FormatError::io(&self.temp_dir, err));
         }
         Ok(())
     }
 
     pub fn read_written_brick(&self, key: BrickKey) -> Result<BrickData, FormatError> {
+        self.check_not_poisoned()?;
         let level = self
             .manifest
             .levels
@@ -327,6 +362,7 @@ impl PackageWriter {
         histograms: &[Vec<u64>],
         overwrite: bool,
     ) -> Result<PathBuf, FormatError> {
+        self.check_not_poisoned()?;
         if !overwrite && fs::symlink_metadata(&self.destination).is_ok() {
             return Err(FormatError::io(
                 &self.destination,
@@ -421,7 +457,9 @@ impl PackageWriter {
 
 impl Drop for PackageWriter {
     fn drop(&mut self) {
-        self.current_shard_writer = None;
+        if let Some(writer) = self.current_shard_writer.take() {
+            let _ = writer.into_parts();
+        }
         self.read_fd_cache
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())

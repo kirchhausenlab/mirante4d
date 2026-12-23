@@ -245,6 +245,8 @@ pub fn apply_brush_stroke(
     if changed.is_empty() {
         return Ok(Vec::new());
     }
+    let changed_set: HashSet<LabelChunkKey> = changed.into_iter().collect();
+    touched.retain(|k, _| changed_set.contains(k));
     let step_name = if params.label_id == 0 {
         "Erase"
     } else {

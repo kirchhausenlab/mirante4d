@@ -55,6 +55,8 @@ pub fn show_render_tab(
         let mut crosshairs = show_crosshairs;
         if ui.checkbox(&mut crosshairs, "Slice crosshairs").changed() {
             session.dispatch(ViewerCommand::SetShowCrosshairs(crosshairs));
+            config.show_crosshairs = crosshairs;
+            config.save();
         }
     } else {
         let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
@@ -126,12 +128,16 @@ pub fn show_render_tab(
                     .clicked()
                 {
                     session.dispatch(ViewerCommand::SetFiltering(Filtering::Nearest));
+                    config.default_filtering = Filtering::Nearest;
+                    config.save();
                 }
                 if ui
                     .selectable_label(vp.filtering == Filtering::Trilinear, "Trilinear")
                     .clicked()
                 {
                     session.dispatch(ViewerCommand::SetFiltering(Filtering::Trilinear));
+                    config.default_filtering = Filtering::Trilinear;
+                    config.save();
                 }
             });
     });

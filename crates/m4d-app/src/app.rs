@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidebarTab {
+pub enum SidebarTab {
     Dynamic,
     Render,
     Settings,

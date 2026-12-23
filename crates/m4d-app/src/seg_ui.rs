@@ -7,6 +7,7 @@ use crate::widgets::{
 };
 use egui::RichText;
 use m4d_annotations::{FillScope, LabelInfo};
+use m4d_format::PhysicalUnit;
 use m4d_viewer::{ChannelSelection, SegJobStatus, SegTool, ViewerCommand, ViewerSession};
 
 pub enum SegUiAction {
@@ -350,6 +351,12 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
             .fold(f64::INFINITY, f64::min)
             .max(1e-4);
 
+        let phys_unit = session
+            .state()
+            .effective_physical_unit(session.manifest())
+            .unwrap_or(PhysicalUnit::Micrometer);
+        let um_per_unit = phys_unit.micrometers_per_unit();
+        let unit_sym = phys_unit.symbol();
         let active_lbl_editable = labels
             .iter()
             .any(|l| l.label_id == session.annotations().active_label_id && !l.locked);
@@ -384,11 +391,19 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                         ann.brush_radius = (ann.brush_radius / min_sp).clamp(0.5, 100.0);
                     }
                 }
-                let mut diameter = (ann.brush_radius * 2.0) as f32;
-                let (d_min, d_max, is_phys) = if ann.brush_physical {
-                    (min_sp as f32, (min_sp * 200.0) as f32, true)
+                let is_phys = ann.brush_physical;
+                let mut diameter = if is_phys {
+                    phys_unit.from_micrometers(ann.brush_radius * 2.0) as f32
                 } else {
-                    (1.0, 200.0, false)
+                    (ann.brush_radius * 2.0) as f32
+                };
+                let (d_min, d_max) = if is_phys {
+                    (
+                        phys_unit.from_micrometers(min_sp) as f32,
+                        phys_unit.from_micrometers(min_sp * 200.0) as f32,
+                    )
+                } else {
+                    (1.0, 200.0)
                 };
                 if labeled_slider_f32(
                     ui,
@@ -397,14 +412,18 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                     d_min..=d_max,
                     |v| {
                         if is_phys {
-                            format!("{v:.2} µm")
+                            format!("{v:.2} {unit_sym}")
                         } else {
                             format!("{v:.1} vox")
                         }
                     },
                     false,
                 ) {
-                    ann.brush_radius = (f64::from(diameter) * 0.5).max(f64::from(d_min) * 0.5);
+                    ann.brush_radius = if is_phys {
+                        (f64::from(diameter) * um_per_unit * 0.5).max(min_sp * 0.5)
+                    } else {
+                        (f64::from(diameter) * 0.5).max(0.5)
+                    };
                 }
                 if ann.seg_tool == SegTool::PaintBrush {
                     ui.checkbox(&mut ann.brush_overwrite_others, "Overwrite other labels");

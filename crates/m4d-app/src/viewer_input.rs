@@ -222,7 +222,7 @@ pub(crate) fn handle_panel_input(
                 session.set_hover_on_panel(Some(kind), Some(pick));
             }
         }
-    } else if ctrl_held
+    } else if (ctrl_held || session.annotations().drag_track_override.is_some())
         && primary_down
         && resp.dragged()
         && let ChannelSelection::Tracks(ch_id) = session.state().selection
@@ -233,16 +233,21 @@ pub(crate) fn handle_panel_input(
         let py = f64::from(pos.y - rect.top());
         let pick = session.pick_panel(kind, px, py, vp);
         if pick.hit
-            && let Some(tid) = session.annotations().active_track_id
+            && let Some((tid, drag_t)) = session
+                .annotations()
+                .drag_track_override
+                .map(|(tid, t, _)| (tid, t))
+                .or_else(|| {
+                    session
+                        .annotations()
+                        .active_track_id
+                        .map(|tid| (tid, session.displayed_timepoint()))
+                })
             && session
                 .annotations()
                 .track_record(tid)
-                .is_some_and(|r| r.channel_id == ch_id)
+                .is_some_and(|r| r.channel_id == ch_id && !r.locked)
         {
-            let drag_t = session
-                .annotations()
-                .drag_track_override
-                .map_or(session.displayed_timepoint(), |(_, t, _)| t);
             session.annotations_mut().drag_track_override = Some((tid, drag_t, pick.world_pos));
             session.mark_all_dirty();
         }
@@ -261,7 +266,11 @@ pub(crate) fn handle_panel_input(
         rect.width().round().max(1.0) as u32,
         rect.height().round().max(1.0) as u32,
     ];
-    if resp.dragged_by(egui::PointerButton::Primary) && !ctrl_held && !stroke_on_this_panel {
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && !ctrl_held
+        && !stroke_on_this_panel
+        && session.annotations().drag_track_override.is_none()
+    {
         let d = resp.drag_delta();
         let dx = f64::from(d.x);
         let dy = f64::from(d.y);
@@ -501,9 +510,13 @@ fn execute_active_tool_press(
                 }
                 TrackTool::Edit => {
                     if let Some(tid) = valid_tid
-                        && let Some(tracks) = session.annotations_mut().tracks_mut()
+                        && session
+                            .annotations()
+                            .track_record(tid)
+                            .is_some_and(|r| !r.locked)
                     {
-                        let _ = tracks.set_point(tid, t, p);
+                        session.annotations_mut().drag_track_override =
+                            Some((tid, t, pick.world_pos));
                         session.mark_all_dirty();
                     }
                 }

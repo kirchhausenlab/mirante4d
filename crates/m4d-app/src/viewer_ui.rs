@@ -1,5 +1,5 @@
-use crate::focus_3d::handle_focus_3d_input;
-use crate::focus_ui::handle_focus_2d_input;
+use crate::focus_3d::{clear_focus_3d_drag, handle_focus_3d_input};
+use crate::focus_ui::{clear_focus_2d_drag, handle_focus_2d_input};
 use crate::icons::{Icon, overlay_icon_button};
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_input::handle_panel_input;
@@ -142,6 +142,11 @@ pub fn show_viewports(
             session.mark_all_dirty();
         }
     }
+    if escape_pressed && !modal_dismissed_esc && session.annotations().drag_track_override.is_some()
+    {
+        session.annotations_mut().drag_track_override = None;
+        session.mark_all_dirty();
+    }
     if !primary_down {
         if session.state().is_interacting {
             session.dispatch(ViewerCommand::SetInteracting(false));
@@ -236,6 +241,13 @@ fn draw_panel(
             )
         }
     } else {
+        if !ui.input(|i| i.pointer.primary_down()) || !session.state().focus_roi.editing {
+            if kind == PanelKind::Volume3D {
+                clear_focus_3d_drag(ui);
+            } else {
+                clear_focus_2d_drag(ui, kind);
+            }
+        }
         false
     };
 

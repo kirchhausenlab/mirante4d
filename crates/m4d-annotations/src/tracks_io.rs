@@ -258,9 +258,65 @@ impl TracksStore {
         Ok(created)
     }
 
+    fn is_track_locked(&self, track_id: u32) -> Result<bool, AnnotationError> {
+        Ok(self.get_track(track_id)?.is_some_and(|t| t.locked))
+    }
+
+    fn has_locked_child(&self, parent_id: u32) -> Result<bool, AnnotationError> {
+        let locked: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE parent_id = ?1 AND locked != 0)",
+            params![parent_id],
+            |r| r.get(0),
+        )?;
+        Ok(locked != 0)
+    }
+
+    fn locked_undo_err() -> AnnotationError {
+        AnnotationError::InvalidInput("cannot undo or redo edits affecting a locked track".into())
+    }
+
     pub fn undo(&mut self) -> Result<bool, AnnotationError> {
         let Some(op) = self.undo.back().cloned() else {
             return Ok(false);
+        };
+        let meta_target = match &op {
+            TrackUndoOp::CreateTrack(tr) => {
+                if self.is_track_locked(tr.id)? || self.has_locked_child(tr.id)? {
+                    return Err(Self::locked_undo_err());
+                }
+                None
+            }
+            TrackUndoOp::DeleteTrack {
+                cleared_children, ..
+            } => {
+                for &child_id in cleared_children {
+                    if self.is_track_locked(child_id)? {
+                        return Err(Self::locked_undo_err());
+                    }
+                }
+                None
+            }
+            TrackUndoOp::SetPoint { track_id, .. } => {
+                if self.is_track_locked(*track_id)? {
+                    return Err(Self::locked_undo_err());
+                }
+                None
+            }
+            TrackUndoOp::UpdateTrackMeta { before, after } => {
+                let mut target = before.clone();
+                if let Some(cur) = self.get_track(before.id)? {
+                    if cur.locked {
+                        return Err(Self::locked_undo_err());
+                    }
+                    if before.visible == after.visible {
+                        target.visible = cur.visible;
+                    }
+                    if before.locked == after.locked {
+                        target.locked = cur.locked;
+                    }
+                }
+                Some(target)
+            }
         };
         let dirty_ch = op.channel_id();
         let tx = self.conn.unchecked_transaction()?;
@@ -300,8 +356,9 @@ impl TracksStore {
             } => {
                 apply_point_opt(&tx, *track_id, *t, *before)?;
             }
-            TrackUndoOp::UpdateTrackMeta { before, .. } => {
-                update_track_row(&tx, before)?;
+            TrackUndoOp::UpdateTrackMeta { .. } => {
+                let target = meta_target.as_ref().expect("meta target");
+                update_track_row(&tx, target)?;
             }
         }
         tx.commit()?;
@@ -314,6 +371,36 @@ impl TracksStore {
     pub fn redo(&mut self) -> Result<bool, AnnotationError> {
         let Some(op) = self.redo.last().cloned() else {
             return Ok(false);
+        };
+        let meta_target = match &op {
+            TrackUndoOp::CreateTrack(_) => None,
+            TrackUndoOp::DeleteTrack { track, .. } => {
+                if self.is_track_locked(track.id)? || self.has_locked_child(track.id)? {
+                    return Err(Self::locked_undo_err());
+                }
+                None
+            }
+            TrackUndoOp::SetPoint { track_id, .. } => {
+                if self.is_track_locked(*track_id)? {
+                    return Err(Self::locked_undo_err());
+                }
+                None
+            }
+            TrackUndoOp::UpdateTrackMeta { before, after } => {
+                let mut target = after.clone();
+                if let Some(cur) = self.get_track(after.id)? {
+                    if cur.locked {
+                        return Err(Self::locked_undo_err());
+                    }
+                    if before.visible == after.visible {
+                        target.visible = cur.visible;
+                    }
+                    if before.locked == after.locked {
+                        target.locked = cur.locked;
+                    }
+                }
+                Some(target)
+            }
         };
         let dirty_ch = op.channel_id();
         let tx = self.conn.unchecked_transaction()?;
@@ -337,8 +424,9 @@ impl TracksStore {
             } => {
                 apply_point_opt(&tx, *track_id, *t, *after)?;
             }
-            TrackUndoOp::UpdateTrackMeta { after, .. } => {
-                update_track_row(&tx, after)?;
+            TrackUndoOp::UpdateTrackMeta { .. } => {
+                let target = meta_target.as_ref().expect("meta target");
+                update_track_row(&tx, target)?;
             }
         }
         tx.commit()?;

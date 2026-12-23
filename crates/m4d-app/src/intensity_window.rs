@@ -70,7 +70,10 @@ pub fn format_compact_number(val: f64, resolution: Option<f64>) -> String {
         .filter(|r| r.is_finite() && *r > 0.0)
         .map(|r| r.log10().floor() as i32);
     let rounded = match context_exp {
-        Some(exp) => round_to_pow10(val, exp),
+        Some(exp) => {
+            let r = round_to_pow10(val, exp);
+            if r.is_finite() { r } else { val }
+        }
         None => val,
     };
     if rounded == 0.0 {
@@ -107,7 +110,11 @@ fn round_to_pow10(val: f64, exp: i32) -> f64 {
         if !scale.is_finite() || scale == 0.0 {
             return val;
         }
-        (val * scale).round() / scale
+        let scaled = val * scale;
+        if !scaled.is_finite() {
+            return val;
+        }
+        scaled.round() / scale
     }
 }
 
@@ -126,7 +133,35 @@ fn trim_fixed_zeros(mut s: String) -> String {
     s
 }
 
+fn scale_mantissa(val: f64, exp: i32) -> f64 {
+    let p = 10f64.powi(exp);
+    if p.is_finite() && p != 0.0 {
+        val / p
+    } else if exp < 0 {
+        val * 1e300 * 10f64.powi(-exp - 300)
+    } else {
+        val / 1e300 / 10f64.powi(exp - 300)
+    }
+}
+
+fn format_sci(sign: &str, mantissa: f64, frac: usize, exp: i32) -> String {
+    let m_str = trim_fixed_zeros(format!("{mantissa:.frac$}"));
+    let (m_out, exp_out) = if m_str == "10" {
+        ("1", exp + 1)
+    } else {
+        (m_str.as_str(), exp)
+    };
+    let exp_sign = if exp_out >= 0 { '+' } else { '-' };
+    format!("{sign}{m_out}e{exp_sign}{}", exp_out.unsigned_abs())
+}
+
 fn format_compact_scientific(val: f64, context_exp: Option<i32>) -> String {
+    if !val.is_finite() {
+        return "—".to_string();
+    }
+    if val == 0.0 {
+        return "0".to_string();
+    }
     let sign = if val < 0.0 { "-" } else { "" };
     let abs_v = val.abs();
     let mut exp = abs_v.log10().floor() as i32;
@@ -138,6 +173,11 @@ fn format_compact_scientific(val: f64, context_exp: Option<i32>) -> String {
             None => exp - mantissa_digits + 1,
         };
         let rounded = round_to_pow10(abs_v, target_exp);
+        if !rounded.is_finite() {
+            let mantissa = scale_mantissa(abs_v, exp);
+            let frac = (exp - target_exp).clamp(0, (mantissa_digits - 1).max(0)) as usize;
+            return format_sci(sign, mantissa, frac, exp);
+        }
         if rounded == 0.0 {
             return "0".to_string();
         }
@@ -154,11 +194,9 @@ fn format_compact_scientific(val: f64, context_exp: Option<i32>) -> String {
                 trim_fixed_zeros(format!("{rounded:.*}", frac as usize))
             );
         }
-        let mantissa = rounded / 10f64.powi(exp);
+        let mantissa = scale_mantissa(rounded, exp);
         let frac = (exp - target_exp).clamp(0, (mantissa_digits - 1).max(0)) as usize;
-        let m_str = trim_fixed_zeros(format!("{mantissa:.frac$}"));
-        let exp_sign = if exp >= 0 { '+' } else { '-' };
-        return format!("{sign}{m_str}e{exp_sign}{}", exp.unsigned_abs());
+        return format_sci(sign, mantissa, frac, exp);
     }
 }
 

@@ -1,3 +1,4 @@
+const MAX_WASM_LEN = 0x7fffffff;
 let wasmPromise = null;
 
 function ensureWasm() {
@@ -21,11 +22,18 @@ self.onmessage = async (ev) => {
   const { kind, epoch, seq, width, height, expectedLen, compressed } = ev.data;
   try {
     const src = new Uint8Array(compressed);
-    if (src.length === 0 || !Number.isInteger(expectedLen) || expectedLen <= 0) {
+    if (
+      src.length === 0 ||
+      src.length > MAX_WASM_LEN ||
+      !Number.isInteger(expectedLen) ||
+      expectedLen <= 0 ||
+      expectedLen > MAX_WASM_LEN
+    ) {
       self.postMessage({ kind, epoch, seq, error: "invalid zstd input" });
       return;
     }
-    const { inst, mem } = await ensureWasm();
+    const modPromise = ensureWasm();
+    const { inst, mem } = await modPromise;
     let srcPtr = 0;
     let dstPtr = 0;
     try {
@@ -45,9 +53,24 @@ self.onmessage = async (ev) => {
       copy.set(new Uint8Array(mem.buffer, dstPtr, expectedLen));
       const outBuf = copy.buffer;
       self.postMessage({ kind, epoch, seq, width, height, data: outBuf }, [outBuf]);
+    } catch (err) {
+      if (wasmPromise === modPromise) wasmPromise = null;
+      throw err;
     } finally {
-      if (srcPtr) inst.dealloc(srcPtr, src.length);
-      if (dstPtr) inst.dealloc(dstPtr, expectedLen);
+      if (srcPtr) {
+        try {
+          inst.dealloc(srcPtr, src.length);
+        } catch (_) {
+          if (wasmPromise === modPromise) wasmPromise = null;
+        }
+      }
+      if (dstPtr) {
+        try {
+          inst.dealloc(dstPtr, expectedLen);
+        } catch (_) {
+          if (wasmPromise === modPromise) wasmPromise = null;
+        }
+      }
     }
   } catch (err) {
     self.postMessage({ kind, epoch, seq, error: String(err) });

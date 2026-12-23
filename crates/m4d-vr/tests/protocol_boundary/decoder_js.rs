@@ -239,8 +239,25 @@ assert.ok(workerReplies[2].error.includes("mismatch"));
 assert.equal(liveAllocs, 0);
 
 forceTrap = true;
+const fetchesBeforeTrap = fetchAttempts;
 await selfObj.onmessage({ data: { kind: "rgba", epoch: 1, seq: 4, width: 4, height: 4, expectedLen: 64, compressed: compBytes.slice().buffer } });
 assert.ok(workerReplies[3].error.includes("wasm trap"));
+assert.equal(liveAllocs, 0);
+
+forceTrap = false;
+await selfObj.onmessage({ data: { kind: "rgba", epoch: 1, seq: 5, width: 4, height: 4, expectedLen: 64, compressed: compBytes.slice().buffer } });
+assert.equal(fetchAttempts, fetchesBeforeTrap + 1);
+assert.equal(workerReplies[4].error, undefined);
+assert.equal(toHex(workerReplies[4].data), rawHex);
+assert.equal(liveAllocs, 0);
+
+const fetchesBeforeInvalid = fetchAttempts;
+const invalidLens = [0x80000000, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY];
+for (const [idx, badLen] of invalidLens.entries()) {
+  await selfObj.onmessage({ data: { kind: "rgba", epoch: 1, seq: 6 + idx, width: 4, height: 4, expectedLen: badLen, compressed: compBytes.slice().buffer } });
+  assert.equal(workerReplies[5 + idx].error, "invalid zstd input");
+}
+assert.equal(fetchAttempts, fetchesBeforeInvalid);
 assert.equal(liveAllocs, 0);
 
 assert.equal(mod.HEVC_CODEC, "hvc1.1.6.L153.90");

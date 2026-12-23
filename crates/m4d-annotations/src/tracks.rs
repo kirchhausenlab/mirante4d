@@ -419,14 +419,28 @@ impl TracksStore {
         let Some(track) = self.get_track(track_id)? else {
             return Ok(());
         };
+        if track.locked {
+            return Err(AnnotationError::InvalidInput(format!(
+                "track {track_id} is locked"
+            )));
+        }
         let points = self.points_for_track(track_id)?;
         let cleared_children = {
             let tx = self.conn.unchecked_transaction()?;
-            let mut stmt = tx.prepare("SELECT id FROM tracks WHERE parent_id = ?1 ORDER BY id")?;
-            let children: Vec<u32> = stmt
-                .query_map(params![track_id], |r| r.get(0))?
+            let mut stmt =
+                tx.prepare("SELECT id, locked FROM tracks WHERE parent_id = ?1 ORDER BY id")?;
+            let child_rows: Vec<(u32, bool)> = stmt
+                .query_map(params![track_id], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
+            if child_rows.iter().any(|(_, locked)| *locked) {
+                return Err(AnnotationError::InvalidInput(format!(
+                    "track {track_id} has a locked child track"
+                )));
+            }
+            let children: Vec<u32> = child_rows.into_iter().map(|(id, _)| id).collect();
             tx.execute(
                 "UPDATE tracks SET parent_id = NULL WHERE parent_id = ?1",
                 params![track_id],
@@ -505,10 +519,16 @@ impl TracksStore {
         }
         update_track_row(&self.conn, updated)?;
         self.dirty_channels.insert(before.channel_id);
-        self.push_undo(TrackUndoOp::UpdateTrackMeta {
-            before,
-            after: updated.clone(),
-        });
+        let only_ui_flags_changed = before.name == updated.name
+            && before.color_override == updated.color_override
+            && before.parent_id == updated.parent_id
+            && before.sort_order == updated.sort_order;
+        if !only_ui_flags_changed {
+            self.push_undo(TrackUndoOp::UpdateTrackMeta {
+                before,
+                after: updated.clone(),
+            });
+        }
         Ok(())
     }
 

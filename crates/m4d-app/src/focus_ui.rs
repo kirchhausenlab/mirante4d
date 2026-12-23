@@ -638,6 +638,11 @@ fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
+pub fn clear_focus_2d_drag(ui: &egui::Ui, kind: PanelKind) {
+    let drag_id = ui.scope_id().with(("focus_drag_2d", kind));
+    ui.data_mut(|d| d.remove::<FocusDrag2d>(drag_id));
+}
+
 pub(crate) fn shift_axis_bounds(bounds: &mut ClipBounds, axis: usize, delta: f64) {
     let span = (bounds.max_norm[axis] - bounds.min_norm[axis]).clamp(0.0, 1.0);
     let lo = (bounds.min_norm[axis] + delta).clamp(0.0, 1.0 - span);

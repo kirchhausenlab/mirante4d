@@ -611,3 +611,69 @@ fn manifest_index_and_package_reader_reject_traversal_overflow_and_alloc_bombs()
         Err(FormatError::InvalidIndex(_))
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn package_writer_poisons_on_dirty_buffer_error_and_scratch_resolves_relative_paths() {
+    const SENTINEL: &str = "M4D_TEST_SCRATCH_CHILD";
+    const REL: &str = "m4d_rel_scratch_probe_nonexistent/sub";
+    if std::env::var_os(SENTINEL).is_some() {
+        let root = m4d_format::os::local_disk_scratch_root().unwrap();
+        assert_ne!(root, Path::new(REL));
+        assert!(!Path::new("/dev/shm/m4d_rel_scratch_probe_nonexistent").exists());
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("poison.m4d");
+    let mut writer =
+        PackageWriter::create(&dest, make_manifest("Poison", [64, 64, 64], 1)).unwrap();
+    let temp_dir = writer.temp_dir().to_path_buf();
+    let shard0 = temp_dir.join("shards").join("s000000.bin");
+    if Path::new("/dev/full").exists() {
+        std::os::unix::fs::symlink("/dev/full", &shard0).unwrap();
+        let small = EncodedBrickPayload {
+            kind: m4d_format::EncodedBrickKind::AllValid,
+            min_val: 0,
+            max_val: 1,
+            bytes: Some(vec![7u8; 4096]),
+        };
+        let big = EncodedBrickPayload {
+            kind: m4d_format::EncodedBrickKind::AllValid,
+            min_val: 0,
+            max_val: 1,
+            bytes: Some(vec![9u8; 300 * 1024]),
+        };
+        let k0 = BrickKey {
+            t: 0,
+            c: 0,
+            lod: 0,
+            bx: 0,
+            by: 0,
+            bz: 0,
+        };
+        writer.write_encoded_brick(k0, &small).unwrap();
+        assert!(matches!(
+            writer.write_encoded_brick(k0, &big),
+            Err(FormatError::Io { .. })
+        ));
+        assert!(writer.write_encoded_brick(k0, &small).is_err());
+        assert!(writer.flush_current_shard().is_err());
+        assert!(writer.start_new_shard().is_err());
+        let hist = vec![0u64; IntensityType::U16.histogram_bins()];
+        assert!(writer.finish(&[hist], true).is_err());
+        assert!(!temp_dir.exists());
+    }
+
+    if Path::new("/dev/shm").is_dir() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("package_writer_poisons_on_dirty_buffer_error_and_scratch_resolves_relative_paths")
+            .current_dir("/dev/shm")
+            .env(SENTINEL, "1")
+            .env("MIRANTE4D_SCRATCH_DIR", REL)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}

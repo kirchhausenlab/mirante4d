@@ -155,7 +155,8 @@ impl AppUi {
                         }
                     }
                     ChannelSelection::Tracks(ch_id) => {
-                        if let Some(tracks) = session.annotations().tracks()
+                        if session.annotations().drag_track_override.is_none()
+                            && let Some(tracks) = session.annotations().tracks()
                             && let Ok(list) = tracks.list_tracks(ch_id)
                             && !list.is_empty()
                         {

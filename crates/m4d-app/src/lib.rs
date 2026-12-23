@@ -35,9 +35,10 @@ mod viewer_ui;
 mod vr_ui;
 mod widgets;
 
-pub use app::AppUi;
+pub use app::{AppUi, SidebarTab};
 pub use config::{AppConfig, ThemeMode};
 pub use dialogs::{DialogMapFn, DialogProvider, DialogResult, NativeDialogProvider};
+pub use vr_ui::draw_vr_in_headset_menu;
 
 pub fn initial_package_path_from_args<I, S>(args: I) -> Option<std::path::PathBuf>
 where
