@@ -407,7 +407,12 @@ fn async_dialogs_bind_channels_survive_row_delete_and_stale_fill_confirm_prunes(
     let mut saw_pruned_repaint = false;
     while Instant::now() < deadline {
         app.step();
-        let fill_done = !app.app.session().unwrap().annotations().is_fill_running();
+        let fill_done = !app
+            .app
+            .session()
+            .unwrap()
+            .annotations()
+            .is_seg_job_running();
         if fill_done {
             saw_pruned_repaint = app.app.needs_repaint();
             if app.find_exact_text("Cancel Connected Fill").is_some() {

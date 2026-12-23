@@ -99,7 +99,7 @@ pub fn show_menu_bar(
     let row_h = 30.0;
     let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, row_h));
 
-    let seg_busy = session.annotations().is_fill_running();
+    let seg_busy = session.annotations().is_seg_job_running();
     let stroke_active = session.annotations().has_active_seg_stroke();
     let has_seg_channels = !session.annotations().seg_channels().is_empty();
     let has_track_channels = !session.annotations().track_channels().is_empty();

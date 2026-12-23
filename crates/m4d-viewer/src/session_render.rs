@@ -144,11 +144,11 @@ impl ViewerSession {
             self.state.mark_all_dirty();
         }
         let displayed_t = pub_report.displayed_timepoint;
-        let fill_was_running = self.annotations.is_fill_running();
-        if self.annotations.poll_pending_fill() {
+        let job_was_running = self.annotations.is_seg_job_running();
+        if self.annotations.poll_pending_seg_job() {
             self.state.mark_all_dirty();
         }
-        let fill_finished = fill_was_running && !self.annotations.is_fill_running();
+        let job_finished = job_was_running && !self.annotations.is_seg_job_running();
         let desired_seg_2d = pub_report
             .published_slice_lods
             .iter()
@@ -313,8 +313,8 @@ impl ViewerSession {
             || pub_report.tail_warming
             || any_visible_dirty
             || (show_3d && self.state.hover_dirty_3d)
-            || self.annotations.is_fill_running()
-            || fill_finished;
+            || self.annotations.is_seg_job_running()
+            || job_finished;
 
         FrameReport {
             rendered_panels,
@@ -328,7 +328,7 @@ impl ViewerSession {
             slice_lods: pub_report.published_slice_lods,
             has_published: pub_report.has_published,
             seg_label_lods: self.annotations.active_label_lods(),
-            seg_updating: self.annotations.is_fill_running(),
+            seg_updating: self.annotations.is_seg_job_running(),
             active_brick_count: pub_report.target_bricks,
             ready_brick_count: pub_report.ready_bricks,
             needs_repaint,

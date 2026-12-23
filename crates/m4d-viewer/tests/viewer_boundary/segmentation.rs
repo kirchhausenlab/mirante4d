@@ -436,7 +436,7 @@ fn stroke_full_sync_fill_cancel_lod1_picking_and_selection_reconciliation() {
             displayed_scale: 1.0,
         },
     ));
-    assert!(session.annotations().is_fill_running());
+    assert!(session.annotations().is_seg_job_running());
 
     session.annotations_mut().brush_3d = true;
     session.annotations_mut().brush_radius = 10.0;
@@ -453,7 +453,7 @@ fn stroke_full_sync_fill_cancel_lod1_picking_and_selection_reconciliation() {
             )
             .unwrap()
     );
-    assert!(!session.annotations().is_fill_running());
+    assert!(!session.annotations().is_seg_job_running());
     assert!(session.annotations().has_active_seg_stroke());
 
     session.dispatch(ViewerCommand::StepTimepoint(1));

@@ -123,7 +123,7 @@ impl AnnotationBridge {
     }
 
     pub fn delete_seg_channel(&mut self, ch_id: u32) -> Result<(), AnnotationError> {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         if self
             .active_stroke
             .as_ref()
@@ -189,7 +189,7 @@ impl AnnotationBridge {
     }
 
     pub fn delete_label(&mut self, label_id: u16) -> Result<(), AnnotationError> {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(());
         };
@@ -214,7 +214,7 @@ impl AnnotationBridge {
     }
 
     pub fn clear_label_at_t(&mut self, label_id: u16, t: u32) -> Result<bool, AnnotationError> {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         let Some(ch) = self.active_seg_channel else {
             return Ok(false);
         };
@@ -243,7 +243,7 @@ impl AnnotationBridge {
     }
 
     pub fn clear_all_labels_for_channel(&mut self, ch: u32) -> Result<(), AnnotationError> {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         if self
             .active_stroke
             .as_ref()

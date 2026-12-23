@@ -459,3 +459,76 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
         Some(ch_id)
     );
 }
+
+#[test]
+fn expand_shrink_runs_async_from_apply_and_ignores_background_clicks() {
+    let fx = shared_fixtures();
+    let mut app = E2eApp::new(1280, 800);
+    app.open_package(&fx.multi_2lod);
+
+    let ch_id = {
+        let s = app.app.session_mut().unwrap();
+        let ch = s.annotations_mut().create_seg_channel("MorphE2e").unwrap();
+        s.annotations_mut().brush_3d = true;
+        s.annotations_mut().brush_radius = 4.0;
+        s.annotations_mut()
+            .paint_at(0, [64.5, 64.5, 32.5], false, None)
+            .unwrap();
+        s.annotations_mut().seg_tool = SegTool::ExpandShrink;
+        s.annotations_mut().expand_shrink_voxels = 3;
+        s.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
+            ch.id,
+        )));
+        ch.id
+    };
+    app.settle(5);
+
+    let xy_rect = app.panel_rect(PanelKind::Xy);
+    let corner = Pos2::new(xy_rect.left() + 12.0, xy_rect.top() + 12.0);
+    app.ctrl_click(corner);
+    app.settle(5);
+    assert!(
+        !app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .is_seg_job_running()
+    );
+    assert_eq!(
+        app.app
+            .session_mut()
+            .unwrap()
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .pick_label_at(ch_id, 0, [70, 64, 32])
+            .unwrap(),
+        0
+    );
+
+    app.click_exact_text("Apply");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .is_seg_job_running()
+        && std::time::Instant::now() < deadline
+    {
+        app.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.settle(3);
+    assert_eq!(
+        app.app
+            .session_mut()
+            .unwrap()
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .pick_label_at(ch_id, 0, [70, 64, 32])
+            .unwrap(),
+        1
+    );
+}

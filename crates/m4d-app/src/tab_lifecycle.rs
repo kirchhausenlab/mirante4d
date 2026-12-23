@@ -186,7 +186,7 @@ impl AppUi {
             import_wizard.decline_pending_warnings();
         }
         if let Some(session) = self.session.as_mut() {
-            session.annotations_mut().cancel_pending_fill_and_wait();
+            session.annotations_mut().cancel_pending_seg_job_and_wait();
         }
     }
 
@@ -198,7 +198,7 @@ impl AppUi {
             }
         }
         if let Some(session) = self.session.as_mut() {
-            session.annotations_mut().cancel_pending_fill_and_wait();
+            session.annotations_mut().cancel_pending_seg_job_and_wait();
         }
     }
 

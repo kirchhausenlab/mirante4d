@@ -1,4 +1,5 @@
 mod authoring_hardening;
+mod morphology_hardening;
 mod segmentation;
 mod session;
 mod store_integrity;

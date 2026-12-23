@@ -417,11 +417,11 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         .mutated
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while session.annotations().is_fill_running() && Instant::now() < deadline {
-        let _ = session.annotations_mut().poll_pending_fill();
+    while session.annotations().is_seg_job_running() && Instant::now() < deadline {
+        let _ = session.annotations_mut().poll_pending_seg_job();
         std::thread::sleep(Duration::from_millis(2));
     }
-    let _ = session.annotations_mut().poll_pending_fill();
+    let _ = session.annotations_mut().poll_pending_seg_job();
     assert_eq!(
         session
             .annotations_mut()

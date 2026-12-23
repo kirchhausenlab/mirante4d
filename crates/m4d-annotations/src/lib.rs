@@ -8,6 +8,7 @@ mod label_chunks;
 mod label_io;
 mod labels;
 mod morphology;
+mod morphology_edt;
 mod seg_to_tracks;
 mod session;
 mod sqlite_util;
@@ -28,7 +29,10 @@ pub use labels::{
     LABEL_CHUNK_DIM, LABEL_CHUNK_VOXELS, LabelChunkKey, LabelInfo, MAX_LABEL_ID,
     SegmentationChannel, SegmentationStore, deterministic_label_color,
 };
-pub use morphology::{MorphOp, MorphologyParams, apply_morphology, expand_or_shrink_label};
+pub use morphology::{
+    MorphOp, MorphologyApplyResult, MorphologyDelta, MorphologyParams, MorphologySnapshot,
+    apply_morphology, apply_morphology_result, compute_morphology, expand_or_shrink_label,
+};
 pub use seg_to_tracks::{SegToTracksResult, convert_segmentation_to_tracks};
 pub use session::{AnnotationSessionDir, RecoverableSession, SessionMetadata};
 pub use tracks::{TrackChannel, TrackPoint, TrackRecord, TracksStore};

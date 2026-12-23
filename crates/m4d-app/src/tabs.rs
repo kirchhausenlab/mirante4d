@@ -120,6 +120,7 @@ pub(crate) enum TabConfirmReason {
     CancelPreprocessing,
     DiscardPendingPackage,
     CancelFill,
+    CancelMorph,
     ClearUndoRedo,
     DiscardUnsaved,
 }
@@ -361,6 +362,21 @@ pub(crate) fn show_tab_confirm_modal(
         (_, TabConfirmReason::CancelFill) => (
             "Cancel Connected Fill",
             "Switching tabs will cancel the running Connected Fill. Continue?",
+            "Cancel & Switch",
+        ),
+        (PendingTabOp::QuitApp, TabConfirmReason::CancelMorph) => (
+            "Cancel Morphology",
+            "Quitting will cancel the running morphology operation. Continue?",
+            "Cancel & Quit",
+        ),
+        (PendingTabOp::CloseTab(_), TabConfirmReason::CancelMorph) => (
+            "Cancel Morphology",
+            "Closing this tab will cancel the running morphology operation. Continue?",
+            "Cancel & Close",
+        ),
+        (_, TabConfirmReason::CancelMorph) => (
+            "Cancel Morphology",
+            "Switching tabs will cancel the running morphology operation. Continue?",
             "Cancel & Switch",
         ),
         (_, TabConfirmReason::ClearUndoRedo) => (

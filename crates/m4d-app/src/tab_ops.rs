@@ -89,10 +89,18 @@ impl AppUi {
                     .get(self.active_tab)
                     .is_some_and(TabEntry::has_pending_warnings),
             },
-            TabConfirmReason::CancelFill => self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.annotations().is_fill_running()),
+            TabConfirmReason::CancelFill => matches!(
+                self.session
+                    .as_ref()
+                    .and_then(|s| s.annotations().pending_seg_job_status()),
+                Some(m4d_viewer::SegJobStatus::Fill { .. })
+            ),
+            TabConfirmReason::CancelMorph => matches!(
+                self.session
+                    .as_ref()
+                    .and_then(|s| s.annotations().pending_seg_job_status()),
+                Some(m4d_viewer::SegJobStatus::Morph { .. })
+            ),
             TabConfirmReason::ClearUndoRedo | TabConfirmReason::DiscardUnsaved => true,
         };
         if !still_valid {
@@ -111,8 +119,11 @@ impl AppUi {
             }
         }
         if let Some(session) = self.session.as_ref() {
-            if session.annotations().is_fill_running() {
-                return Some(TabConfirmReason::CancelFill);
+            if let Some(status) = session.annotations().pending_seg_job_status() {
+                return Some(match status {
+                    m4d_viewer::SegJobStatus::Fill { .. } => TabConfirmReason::CancelFill,
+                    m4d_viewer::SegJobStatus::Morph { .. } => TabConfirmReason::CancelMorph,
+                });
             }
             if session.has_undo_or_redo() {
                 return Some(TabConfirmReason::ClearUndoRedo);
@@ -130,12 +141,15 @@ impl AppUi {
             return Some(TabConfirmReason::DiscardPendingPackage);
         }
         if idx == self.active_tab
-            && self
+            && let Some(status) = self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.annotations().is_fill_running())
+                .and_then(|s| s.annotations().pending_seg_job_status())
         {
-            return Some(TabConfirmReason::CancelFill);
+            return Some(match status {
+                m4d_viewer::SegJobStatus::Fill { .. } => TabConfirmReason::CancelFill,
+                m4d_viewer::SegJobStatus::Morph { .. } => TabConfirmReason::CancelMorph,
+            });
         }
         if tab.has_unsaved_changes(if idx == self.active_tab {
             self.session.as_ref()
@@ -154,12 +168,15 @@ impl AppUi {
         if self.tabs.iter().any(TabEntry::has_pending_warnings) {
             return Some(TabConfirmReason::DiscardPendingPackage);
         }
-        if self
+        if let Some(status) = self
             .session
             .as_ref()
-            .is_some_and(|s| s.annotations().is_fill_running())
+            .and_then(|s| s.annotations().pending_seg_job_status())
         {
-            return Some(TabConfirmReason::CancelFill);
+            return Some(match status {
+                m4d_viewer::SegJobStatus::Fill { .. } => TabConfirmReason::CancelFill,
+                m4d_viewer::SegJobStatus::Morph { .. } => TabConfirmReason::CancelMorph,
+            });
         }
         for (i, tab) in self.tabs.iter().enumerate() {
             let active_s = (i == self.active_tab)
@@ -242,6 +259,7 @@ impl AppUi {
             TabConfirmReason::CancelPreprocessing
                 | TabConfirmReason::DiscardPendingPackage
                 | TabConfirmReason::CancelFill
+                | TabConfirmReason::CancelMorph
         );
         match conf.op {
             PendingTabOp::SwitchTo(target_id) => {
@@ -288,7 +306,7 @@ impl AppUi {
                 if idx == self.active_tab
                     && let Some(session) = self.session.as_mut()
                 {
-                    session.annotations_mut().cancel_pending_fill_and_wait();
+                    session.annotations_mut().cancel_pending_seg_job_and_wait();
                 }
                 if was_cancel_job && let Some(next_reason) = self.tab_close_guard(idx) {
                     self.open_tab_confirm(PendingTabOp::CloseTab(tab_id), next_reason);

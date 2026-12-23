@@ -449,13 +449,21 @@ fn execute_active_tool_press(
                     }
                 }
                 SegTool::ExpandShrink => {
-                    let _ = session.annotations_mut().pick_label_at(t, v_ijk);
-                    if session
-                        .annotations_mut()
-                        .run_expand_shrink(t)
-                        .unwrap_or(false)
+                    if !session.annotations().is_seg_job_running()
+                        && session.annotations().expand_shrink_voxels != 0
                     {
-                        session.mark_all_dirty();
+                        let picked = session
+                            .annotations_mut()
+                            .pick_label_at(t, v_ijk)
+                            .unwrap_or(0);
+                        if picked != 0
+                            && session
+                                .annotations_mut()
+                                .start_expand_shrink(t)
+                                .unwrap_or(false)
+                        {
+                            session.mark_all_dirty();
+                        }
                     }
                 }
                 SegTool::PickLabel => {

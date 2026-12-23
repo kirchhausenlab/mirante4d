@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 use egui::RichText;
 use m4d_annotations::{FillScope, LabelInfo};
-use m4d_viewer::{ChannelSelection, SegTool, ViewerCommand, ViewerSession};
+use m4d_viewer::{ChannelSelection, SegJobStatus, SegTool, ViewerCommand, ViewerSession};
 
 pub enum SegUiAction {
     OpenCopyModal(u32),
@@ -350,6 +350,9 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
             .fold(f64::INFINITY, f64::min)
             .max(1e-4);
 
+        let active_lbl_editable = labels
+            .iter()
+            .any(|l| l.label_id == session.annotations().active_label_id && !l.locked);
         let ann = session.annotations_mut();
         ui.add_space(4.0);
         match ann.seg_tool {
@@ -524,12 +527,14 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
                     &mut ann.expand_shrink_overwrite_others,
                     "Overwrite other labels",
                 );
+                let busy = ann.is_seg_job_running();
                 if ui
-                    .add(
+                    .add_enabled(
+                        !busy && ann.expand_shrink_voxels != 0 && active_lbl_editable,
                         egui::Button::new("Apply").min_size(egui::vec2(ui.available_width(), 24.0)),
                     )
                     .clicked()
-                    && ann.run_expand_shrink(cur_t).unwrap_or(false)
+                    && ann.start_expand_shrink(cur_t).unwrap_or(false)
                 {
                     session.mark_all_dirty();
                 }
@@ -537,17 +542,24 @@ pub fn show_seg_panel(ui: &mut egui::Ui, session: &mut ViewerSession) -> Option<
             SegTool::Hand | SegTool::PickLabel => {}
         }
 
-        if let Some(count) = session.annotations().pending_fill_progress() {
+        if let Some(status) = session.annotations().pending_seg_job_status() {
+            let text = match status {
+                SegJobStatus::Fill { visited_voxels } => {
+                    format!("Filling… {visited_voxels} voxels")
+                }
+                SegJobStatus::Morph {
+                    label,
+                    done_chunks,
+                    total_chunks,
+                } if total_chunks > 0 => format!("{label}… {done_chunks}/{total_chunks} chunks"),
+                SegJobStatus::Morph { label, .. } => format!("{label}…"),
+            };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Filling… {count} voxels"))
-                        .size(11.5)
-                        .color(pal.warn),
-                );
+                ui.label(RichText::new(text).size(11.5).color(pal.warn));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Cancel").clicked() {
-                        session.annotations_mut().cancel_pending_fill();
+                        session.annotations_mut().cancel_pending_seg_job();
                     }
                 });
             });

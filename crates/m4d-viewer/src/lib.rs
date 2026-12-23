@@ -2,6 +2,7 @@ mod annotations;
 mod annotations_channels;
 mod annotations_edit;
 mod annotations_gpu;
+mod annotations_jobs;
 mod brick_cache;
 mod camera_state;
 mod commands;
@@ -21,7 +22,7 @@ mod state;
 mod stereo_session;
 mod track_geom;
 
-pub use annotations::{AnnotationBridge, ParkedAnnotations, SegTool, TrackTool};
+pub use annotations::{AnnotationBridge, ParkedAnnotations, SegJobStatus, SegTool, TrackTool};
 pub use annotations_edit::FillSeedRequest;
 pub use camera_state::{OrbitCameraState, SliceGroupState, orientation_from_angles};
 pub use commands::{CommandEffects, ViewerCommand, apply_command};

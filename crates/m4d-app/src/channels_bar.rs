@@ -175,7 +175,7 @@ pub fn show_channels_bar(
 
     assign_label_widths(&mut specs, strip_w, 5.0, TAB_HEIGHT);
 
-    let seg_busy = session.annotations().is_fill_running();
+    let seg_busy = session.annotations().is_seg_job_running();
 
     ui.horizontal(|ui| {
         ui.set_height(30.0);

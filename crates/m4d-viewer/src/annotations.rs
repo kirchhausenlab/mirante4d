@@ -2,7 +2,8 @@ use crate::seg_stroke::ActiveSegStroke;
 use glam::DVec3;
 use m4d_annotations::{
     AnnotationError, AnnotationSessionDir, ConnectedFillParams, ConnectedRegion, FillScope,
-    LabelChunkKey, RecoverableSession, SegmentationStore, TracksStore,
+    LabelChunkKey, MorphologyDelta, MorphologyParams, RecoverableSession, SegmentationStore,
+    TracksStore,
 };
 use m4d_format::Manifest;
 use std::collections::{HashMap, HashSet};
@@ -30,12 +31,40 @@ pub enum TrackTool {
     Erase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegJobStatus {
+    Fill {
+        visited_voxels: usize,
+    },
+    Morph {
+        label: &'static str,
+        done_chunks: usize,
+        total_chunks: usize,
+    },
+}
+
 pub(crate) struct PendingFillJob {
     pub params: ConnectedFillParams,
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicUsize>,
     pub rx: mpsc::Receiver<Result<ConnectedRegion, AnnotationError>>,
     pub worker: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(crate) struct PendingMorphJob {
+    pub params: MorphologyParams,
+    pub summary_label: &'static str,
+    pub expand_shrink_delta: Option<i32>,
+    pub total_chunks: usize,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<AtomicUsize>,
+    pub rx: mpsc::Receiver<Result<MorphologyDelta, AnnotationError>>,
+    pub worker: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(crate) enum PendingSegJob {
+    Fill(PendingFillJob),
+    Morph(PendingMorphJob),
 }
 
 pub struct ParkedAnnotations {
@@ -120,7 +149,7 @@ pub struct AnnotationBridge {
     pub morph_physical: bool,
     pub last_op_summary: Option<String>,
     pub(crate) active_stroke: Option<ActiveSegStroke>,
-    pub(crate) pending_fill: Option<PendingFillJob>,
+    pub(crate) pending_job: Option<PendingSegJob>,
     pub(crate) dirty_chunks: Vec<LabelChunkKey>,
     pub(crate) palette_dirty: bool,
     pub(crate) full_sync_needed: bool,
@@ -180,7 +209,7 @@ impl AnnotationBridge {
             last_tracks_save_path: None,
             last_op_summary: None,
             active_stroke: None,
-            pending_fill: None,
+            pending_job: None,
             dirty_chunks: Vec::new(),
             palette_dirty: true,
             full_sync_needed: true,
@@ -373,7 +402,7 @@ impl AnnotationBridge {
         };
 
         let had_unsaved = self.has_unsaved_changes();
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         self.active_stroke = None;
         self.seg = None;
         self.tracks = None;
@@ -416,7 +445,7 @@ impl AnnotationBridge {
     }
 
     pub fn mark_clean_close(&mut self) {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         self.seg = None;
         self.tracks = None;
         if let Some(dir) = self.session_dir.as_mut() {
@@ -442,7 +471,7 @@ impl AnnotationBridge {
 
     pub fn park(mut self) -> ParkedAnnotations {
         let _ = self.finish_seg_stroke(false);
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
         let seg_dirty_channels = self
             .seg
             .as_ref()
@@ -578,7 +607,7 @@ impl AnnotationBridge {
             morph_physical: parked.morph_physical,
             last_op_summary: None,
             active_stroke: None,
-            pending_fill: None,
+            pending_job: None,
             dirty_chunks: Vec::new(),
             palette_dirty: true,
             full_sync_needed: true,
@@ -635,6 +664,6 @@ impl AnnotationBridge {
 
 impl Drop for AnnotationBridge {
     fn drop(&mut self) {
-        self.cancel_pending_fill_and_wait();
+        self.cancel_pending_seg_job_and_wait();
     }
 }

@@ -9,7 +9,7 @@ Concise reference of explicit and implicit state machines across Mirante4D's eig
 | **Desktop Main Thread** | SM-05..10, SM-12..15, SM-17, SM-19..20 | Single-threaded owner of `wgpu::Device`/`Queue`, `egui`, `ViewerSession`, `VrController`; woken via `EventLoopProxy<UserEvent>` |
 | **Brick Decode Pool** (`1..=8` threads) | SM-11 (`BrickCache` workers) | `crossbeam-channel` `req_tx`/`res_rx`, `Arc<AtomicU64>` generation, `Arc<PackageReader>` (`Mutex<FdCache>`, `Mutex<BlockCache>`) |
 | **Packaging Worker** (1 per active import) | SM-01 (`PackageWriter`), SM-03 (`run_packaging`) | `Arc<AtomicBool>` cancel, `progress_rx`/`done_rx`, Rayon pools |
-| **Connected Fill Worker** (1 per active fill) | SM-14 (`PendingFillJob`) | `Arc<AtomicBool>` cancel, `Arc<AtomicUsize>` progress, `mpsc` result |
+| **Seg Job Worker** (1 per active fill/morph) | SM-14 (`PendingSegJob`) | `Arc<AtomicBool>` cancel, `Arc<AtomicUsize>` progress, `mpsc` result |
 | **Native File Dialog Threads** | SM-20 (`NativeDialogProvider`) | `DialogChannel { tx, rx }` + optional wakeup callback |
 | **Telemetry Thread** (1 OS thread) | SM-04 (`TelemetryMonitor`) | `AtomicBool` `active`/`stop`, `Arc<(Mutex<u64>, Condvar)>`, `Mutex<SystemTelemetry>` |
 | **LAN VR Threads** (1 accept + `<= 16` conns) | SM-16 (`LanServer` + per-WS sessions) | `SessionSlot { next_gen, current: Option<ActiveSession { generation, stop, out_tx, ctrl_tx }> }` paired with `ServerShared::active_gen: Arc<AtomicU32>` (updated under the `session_slot` mutex), `shutdown`, `event_tx`, bounded(8) `out_tx`, dedicated `ctrl_tx` |
@@ -39,7 +39,7 @@ Concise reference of explicit and implicit state machines across Mirante4D's eig
 - **SM-05 — Annotation Session Dir, Lock & Crash Recovery** (`m4d-annotations/src/session.rs`, `m4d-viewer/src/annotations.rs`)
   - *States:* `Scanning` → (`PendingRecovery` | `ActiveLocked`) → `CleanClosing` → `Removed` | `CrashedRetained`.
   - *Invariants:* Exclusive `session.lock` is held across inspection/open/recovery/discard and dropped before `remove_dir_all` (Windows safe); both segmentation-only and track-only crashed sessions are discovered and recovered as dirty; failed recovery preserves `recoverable` and surfaces the error.
-- **SM-06 — `SegmentationStore`** (`m4d-annotations/src/{labels,label_chunks,label_io,undo,morphology,export_tiff}.rs`)
+- **SM-06 — `SegmentationStore`** (`m4d-annotations/src/{labels,label_chunks,label_io,undo,morphology,morphology_edt,export_tiff}.rs`)
   - *States:* `Clean` ⇄ `Dirty(UndoAvail / RedoAvail)` with 256-chunk LRU cache and bounded undo history (`50` steps / `256 MiB`).
   - *Invariants:* L0 and coarse LODs commit in one SQLite transaction; undo/redo stacks mutate only after commit; channel/label deletes purge stale undo entries and monotonic IDs prevent reuse collisions; `read_only` channels block edits/undo, and `locked` labels block brush/fill/morphology/undo (*caveat:* `delete_label` and `clear_label_at_t` currently omit store-layer `locked` guards; see [issues.md](issues.md) `I-20`).
 - **SM-07 — `TracksStore`** (`m4d-annotations/src/{tracks,tracks_io,tracks_csv,seg_to_tracks}.rs`)
@@ -70,9 +70,9 @@ Concise reference of explicit and implicit state machines across Mirante4D's eig
 - **SM-13 — `PlaybackController`** (`m4d-viewer/src/playback.rs`)
   - *States:* `Stopped` → `Preparing` → `Advancing` ⇄ `Delayed` → `Stopped`.
   - *Invariants:* `timepoint_count <= 1` or zero visible intensity channels stays `Stopped`; demand/navigation changes while playing call `reprepare()`.
-- **SM-14 — `ViewerSession` Lifecycle, Active Stroke & Async Fill** (`m4d-viewer/src/{session,session_lifecycle,annotations,annotations_edit,annotations_gpu,seg_stroke}.rs`)
-  - *States:* `ViewerSession` ⇄ `ParkedSession` → `Closed`; `active_stroke: Idle | Active`; `pending_fill: Idle | Running`.
-  - *Invariants:* `resume` validates `package_identifier` and reconciles dimensions/channels; destructive mutations, timepoint changes, and VR transitions cancel or commit strokes/fills cleanly; full label resync preserves active stroke previews across all LODs (*known bug:* `finish_seg_stroke` SQLite commit failure currently leaves uncommitted preview voxels in `LabelAtlas`; see [issues.md](issues.md) `I-18`).
+- **SM-14 — `ViewerSession` Lifecycle, Active Stroke & Async Seg Jobs** (`m4d-viewer/src/{session,session_lifecycle,annotations,annotations_edit,annotations_jobs,annotations_gpu,seg_stroke}.rs`)
+  - *States:* `ViewerSession` ⇄ `ParkedSession` → `Closed`; `active_stroke: Idle | Active`; `pending_job: Idle | Fill | Morph`.
+  - *Invariants:* `resume` validates `package_identifier` and reconciles dimensions/channels; destructive mutations and VR transitions cancel or commit strokes/jobs cleanly (timepoint changes are gated only on `has_active_seg_stroke()` while jobs commit to captured `params.t`); full label resync preserves active stroke previews across all LODs (*known bug:* `finish_seg_stroke` SQLite commit failure currently leaves uncommitted preview voxels in `LabelAtlas`; see [issues.md](issues.md) `I-18`).
 - **SM-15 — `ViewerState` Reducer** (`m4d-viewer/src/{state,commands,commands_params,focus,camera_state}.rs`)
   - *States:* `FocusRoiState` (`None` → `EditingEmpty` → `BoxDefined` → `Active` ⇄ `ActiveDraft`), `MeasurementState`, `LayoutMode`, 3D motion settle timer.
   - *Invariants:* `focus_roi.editing` and `measurement.active` are mutually exclusive; leaving editing commits/clears `draft_bounds`; `active_panel` is always visible in `layout`; slice cursor moves dirty `Volume3D`.

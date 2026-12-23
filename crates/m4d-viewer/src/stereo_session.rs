@@ -345,7 +345,7 @@ impl ViewerSession {
         }
 
         let displayed_t = pub_report.displayed_timepoint;
-        if self.annotations.poll_pending_fill() {
+        if self.annotations.poll_pending_seg_job() {
             self.state.mark_all_dirty();
             needs_redraw = true;
         }
@@ -378,7 +378,7 @@ impl ViewerSession {
             || self.residency.has_pending_work()
             || (pub_report.stats.missing_active > 0 && !pub_report.target_stalled)
             || pub_report.tail_warming
-            || self.annotations.is_fill_running();
+            || self.annotations.is_seg_job_running();
 
         StereoResidencyReport {
             residency: pub_report.stats,

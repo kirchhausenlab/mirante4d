@@ -356,21 +356,21 @@ impl AppUi {
             Some(TabContent::Start { import_wizard, .. }) => import_wizard.poll(),
             _ => false,
         };
-        let fill_was_running = self
+        let job_was_running = self
             .session
             .as_ref()
-            .is_some_and(|s| s.annotations().is_fill_running());
+            .is_some_and(|s| s.annotations().is_seg_job_running());
         if let Some(session) = self.session.as_mut()
-            && session.annotations_mut().poll_pending_fill()
+            && session.annotations_mut().poll_pending_seg_job()
         {
             session.mark_all_dirty();
         }
-        let fill_finished = fill_was_running
+        let job_finished = job_was_running
             && self
                 .session
                 .as_ref()
-                .is_none_or(|s| !s.annotations().is_fill_running());
-        if fill_finished {
+                .is_none_or(|s| !s.annotations().is_seg_job_running());
+        if job_finished {
             self.needs_repaint = true;
         }
         self.prune_stale_tab_confirm();
