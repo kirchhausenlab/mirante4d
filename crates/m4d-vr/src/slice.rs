@@ -142,7 +142,7 @@ impl VrSliceRig {
     }
 
     pub fn nudge_depth_m(&mut self, delta_m: f64) {
-        if self.mode == VrSliceMode::Off {
+        if self.mode == VrSliceMode::Off || !delta_m.is_finite() {
             return;
         }
         let normal_room = (self.rotation * DVec3::Z).normalize_or_zero();

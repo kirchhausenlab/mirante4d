@@ -88,12 +88,11 @@ struct ActiveGrab {
     pre_grab: RigPose,
     anchor_mid_ds: DVec3,
     start_span_m: f64,
-    start_axis_room: DVec3,
     start_meters_per_um: f64,
-    start_rotation: DQuat,
     prev_axis_room: DVec3,
-    prev_twist_ref: DVec3,
-    accumulated_twist_rad: f64,
+    prev_left_rot: DQuat,
+    prev_right_rot: DQuat,
+    reanchor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -282,12 +281,17 @@ impl DatasetRig {
         let tr = f64::from(eye.tan_right);
         let tb = f64::from(eye.tan_bottom);
         let tt = f64::from(eye.tan_top);
-        let (tan_left, tan_right, tan_bottom, tan_top) =
-            if tl.is_finite() && tr.is_finite() && tb.is_finite() && tt.is_finite() {
-                (tl * os, tr * os, tb * os, tt * os)
-            } else {
-                (-os, os, -os, os)
-            };
+        let (tan_left, tan_right, tan_bottom, tan_top) = if tl.is_finite()
+            && tr.is_finite()
+            && tb.is_finite()
+            && tt.is_finite()
+            && tl < tr
+            && tb < tt
+        {
+            (tl * os, tr * os, tb * os, tt * os)
+        } else {
+            (-os, os, -os, os)
+        };
         CameraView {
             eye_world: self.room_to_dataset(eye_room),
             orientation: self.room_rot_to_dataset(eye_rot_room),
@@ -366,14 +370,15 @@ impl DatasetRig {
         let vec_lr = p_r - p_l;
         let span = vec_lr.length();
         if !span.is_finite() || span < MIN_GRAB_SPAN_M {
+            if let Some(ref mut active) = self.grab {
+                active.reanchor = true;
+            }
             return false;
         }
         let axis = vec_lr / span;
         let mid_room = (p_l + p_r) * 0.5;
+        let l_rot = hand_rotation(left);
         let r_rot = hand_rotation(right);
-        let right_up = project_perpendicular(r_rot * DVec3::Y, axis)
-            .or_else(|| project_perpendicular(r_rot * DVec3::X, axis))
-            .unwrap_or(DVec3::Y);
 
         if self.grab.is_none() {
             let anchor_mid_ds = self.room_to_dataset(mid_room);
@@ -384,12 +389,11 @@ impl DatasetRig {
                 pre_grab: self.pose,
                 anchor_mid_ds,
                 start_span_m: span,
-                start_axis_room: axis,
                 start_meters_per_um: self.pose.meters_per_um,
-                start_rotation: self.pose.rotation,
                 prev_axis_room: axis,
-                prev_twist_ref: right_up,
-                accumulated_twist_rad: 0.0,
+                prev_left_rot: l_rot,
+                prev_right_rot: r_rot,
+                reanchor: false,
             });
             return false;
         }
@@ -401,25 +405,42 @@ impl DatasetRig {
             .max(self.extent_um.y)
             .max(self.extent_um.z)
             .max(1e-6);
-        let active = self.grab.as_mut().unwrap();
-        let step_swing = DQuat::from_rotation_arc(active.prev_axis_room, axis);
-        let transported_prev_ref = (step_swing * active.prev_twist_ref).normalize_or_zero();
-        let cos_a = transported_prev_ref.dot(right_up).clamp(-1.0, 1.0);
-        let sin_a = transported_prev_ref.cross(right_up).dot(axis);
-        let delta_twist = sin_a.atan2(cos_a);
-        if !delta_twist.is_finite() {
+        let active_reanchor = self
+            .grab
+            .as_ref()
+            .is_some_and(|a| a.reanchor || a.prev_axis_room.dot(axis) < -0.5);
+        if active_reanchor {
+            let anchor_mid_ds = self.room_to_dataset(mid_room);
+            if !anchor_mid_ds.is_finite() {
+                return false;
+            }
+            let active = self.grab.as_mut().unwrap();
+            active.anchor_mid_ds = anchor_mid_ds;
+            active.start_span_m = span;
+            active.start_meters_per_um = self.pose.meters_per_um;
+            active.prev_axis_room = axis;
+            active.prev_left_rot = l_rot;
+            active.prev_right_rot = r_rot;
+            active.reanchor = false;
             return false;
         }
-        let next_twist = active.accumulated_twist_rad + delta_twist;
+        let active = self.grab.as_mut().unwrap();
+        let step_swing = DQuat::from_rotation_arc(active.prev_axis_room, axis);
+        let delta_l = (l_rot * (step_swing * active.prev_left_rot).inverse()).normalize();
+        let delta_r = (r_rot * (step_swing * active.prev_right_rot).inverse()).normalize();
+        let delta_twist =
+            0.5 * (signed_twist_about_axis(delta_l, axis) + signed_twist_about_axis(delta_r, axis));
+        if !step_swing.is_finite() || !delta_twist.is_finite() {
+            return false;
+        }
 
         let min_mpu = 0.05 / max_dim;
         let max_mpu = 25.0 / max_dim;
         let new_mpu =
             (active.start_meters_per_um * (span / active.start_span_m)).clamp(min_mpu, max_mpu);
 
-        let total_swing = DQuat::from_rotation_arc(active.start_axis_room, axis);
-        let total_twist = DQuat::from_axis_angle(axis, next_twist);
-        let new_rot = (total_twist * total_swing * active.start_rotation).normalize();
+        let step_twist = DQuat::from_axis_angle(axis, delta_twist);
+        let new_rot = (step_twist * step_swing * self.pose.rotation).normalize();
 
         let anchor_offset_ds = active.anchor_mid_ds - ds_center;
         let new_center = mid_room - new_rot * (anchor_offset_ds * new_mpu);
@@ -427,9 +448,9 @@ impl DatasetRig {
             return false;
         }
 
-        active.accumulated_twist_rad = next_twist;
         active.prev_axis_room = axis;
-        active.prev_twist_ref = right_up;
+        active.prev_left_rot = l_rot;
+        active.prev_right_rot = r_rot;
 
         self.pose = RigPose {
             center_room: new_center,
@@ -441,11 +462,8 @@ impl DatasetRig {
     }
 }
 
-fn project_perpendicular(v: DVec3, axis: DVec3) -> Option<DVec3> {
-    let proj = v - axis * v.dot(axis);
-    if proj.length_squared() > 1e-8 {
-        Some(proj.normalize())
-    } else {
-        None
-    }
+fn signed_twist_about_axis(q: DQuat, axis: DVec3) -> f64 {
+    let q = if q.w < 0.0 { -q } else { q };
+    let s = DVec3::new(q.x, q.y, q.z).dot(axis);
+    2.0 * s.atan2(q.w)
 }

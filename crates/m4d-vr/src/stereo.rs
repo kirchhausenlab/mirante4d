@@ -132,6 +132,11 @@ impl StereoPipeline {
         }
     }
 
+    pub fn reset_hw_failures(&mut self) {
+        self.hw_failed_codecs = [false; 2];
+        self.encoder_dirty = true;
+    }
+
     pub fn set_preferences(&mut self, prefs: VrPreferences) {
         if self.prefs != prefs {
             let encoder_cfg_changed = self.prefs.compression != prefs.compression
@@ -165,6 +170,17 @@ impl StereoPipeline {
         if let Some(i) = Self::codec_fail_slot(codec) {
             self.hw_failed_codecs[i] = true;
         }
+    }
+
+    pub fn fallback_active_codec(&mut self) -> bool {
+        if self.active_codec == VideoCodec::LosslessZstd {
+            return false;
+        }
+        self.mark_hw_codec_failed(self.active_codec);
+        self.hw_encoder = None;
+        self.encoder_dirty = false;
+        self.rebuild_encoder(self.active_eye_size);
+        true
     }
 
     pub fn force_idr(&mut self) {
@@ -475,8 +491,10 @@ impl StereoPipeline {
                         let failed_codec = hw.codec();
                         self.hw_encoder = None;
                         self.mark_hw_codec_failed(failed_codec);
-                        self.active_backend = EncoderBackendKind::LosslessZstd;
-                        self.active_codec = VideoCodec::LosslessZstd;
+                        self.rebuild_encoder(eye_size);
+                        if self.hw_encoder.is_some() {
+                            self.encoder_dirty = false;
+                        }
                     }
                 }
             }

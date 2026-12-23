@@ -145,8 +145,15 @@ pub fn draw_vr_desktop_screen(
                                     ui.separator();
                                     ui.add_space(8.0);
 
+                                    let ar_enabled = matches!(
+                                        status.state,
+                                        VrSessionState::Pairing | VrSessionState::Inactive
+                                    ) || status.supports_ar;
                                     labeled_row(ui, "Passthrough", |ui| {
-                                        ui.checkbox(&mut prefs.passthrough, "");
+                                        ui.add_enabled(
+                                            ar_enabled,
+                                            egui::Checkbox::new(&mut prefs.passthrough, ""),
+                                        );
                                     });
                                     labeled_row(ui, "Compression", |ui| {
                                         ui.horizontal(|ui| {
@@ -400,7 +407,7 @@ pub fn draw_vr_in_headset_menu(
     }
 
     egui::ScrollArea::vertical()
-        .max_height(390.0)
+        .max_height(ui.available_height().max(80.0))
         .auto_shrink([false, false])
         .show(ui, |ui| match *tab {
             SidebarTab::Dynamic => match session.state().selection {
@@ -464,7 +471,10 @@ pub fn draw_vr_in_headset_menu(
             SidebarTab::Settings => {
                 section_heading(ui, "VR");
                 labeled_row(ui, "Passthrough", |ui| {
-                    ui.checkbox(&mut actions.prefs.passthrough, "");
+                    ui.add_enabled(
+                        actions.supports_ar,
+                        egui::Checkbox::new(&mut actions.prefs.passthrough, ""),
+                    );
                 });
                 labeled_row(ui, "Compression", |ui| {
                     ui.horizontal(|ui| {

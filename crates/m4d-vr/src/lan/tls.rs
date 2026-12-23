@@ -8,14 +8,25 @@ use std::sync::Arc;
 const CERT_VALIDITY_DAYS: i64 = 365;
 const CERT_RENEW_MARGIN_DAYS: i64 = 7;
 
+pub fn is_stable_san_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast() && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 pub fn collect_lan_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if let Ok(ip) = local_ip_address::local_ip() {
+    if let Ok(ip) = local_ip_address::local_ip()
+        && is_stable_san_ip(ip)
+    {
         ips.push(ip);
     }
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
         for (_, ip) in ifaces {
-            if !ip.is_loopback() && !ips.contains(&ip) {
+            if !ip.is_loopback() && is_stable_san_ip(ip) && !ips.contains(&ip) {
                 ips.push(ip);
             }
         }
@@ -24,24 +35,51 @@ pub fn collect_lan_ips() -> Vec<IpAddr> {
     if !ips.contains(&lo_v4) {
         ips.push(lo_v4);
     }
+    let lo_v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    if !ips.contains(&lo_v6) {
+        ips.push(lo_v6);
+    }
     ips.sort();
     ips
 }
 
 pub fn primary_lan_ip() -> IpAddr {
-    if let Ok(ip) = local_ip_address::local_ip()
+    primary_lan_ip_for(false)
+}
+
+pub fn primary_lan_ip_for(prefer_ipv6: bool) -> IpAddr {
+    if !prefer_ipv6
+        && let Ok(ip) = local_ip_address::local_ip()
         && !ip.is_loopback()
+        && is_stable_san_ip(ip)
     {
         return ip;
     }
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        if prefer_ipv6 {
+            for (_, ip) in &ifaces {
+                if ip.is_ipv6() && !ip.is_loopback() && is_stable_san_ip(*ip) {
+                    return *ip;
+                }
+            }
+            return IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        }
+        for (_, ip) in &ifaces {
+            if ip.is_ipv4() && !ip.is_loopback() && is_stable_san_ip(*ip) {
+                return *ip;
+            }
+        }
         for (_, ip) in ifaces {
-            if ip.is_ipv4() && !ip.is_loopback() {
+            if ip.is_ipv6() && !ip.is_loopback() && is_stable_san_ip(ip) {
                 return ip;
             }
         }
     }
-    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    if prefer_ipv6 {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    }
 }
 
 fn tls_cache_dir() -> Option<PathBuf> {

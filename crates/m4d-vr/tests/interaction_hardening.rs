@@ -430,13 +430,23 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
             ..Default::default()
         },
         |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                let _ = ui.button("QuickClick");
-                ui.text_edit_singleline(&mut buf_a);
-                ui.text_edit_singleline(&mut buf_b);
-                ui.allocate_space(egui::vec2(200.0, 40.0));
-                menu.keyboard_mut().show(ui);
-            });
+            egui::Panel::bottom("vr-virtual-keyboard")
+                .default_size(232.0)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    menu.keyboard_mut().show(ui);
+                });
+            ui.scope_builder(
+                egui::UiBuilder::new().scope_id(egui::Id::unique("vr-menu-body")),
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = ui.button("QuickClick");
+                        ui.text_edit_singleline(&mut buf_a);
+                        ui.text_edit_singleline(&mut buf_b);
+                        ui.allocate_space(egui::vec2(200.0, 40.0));
+                    });
+                },
+            );
         },
     );
     probe_out.textures_delta.clear();

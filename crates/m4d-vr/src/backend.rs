@@ -1,7 +1,7 @@
 use crate::lan::pipeline::CreditPipeline;
 use crate::lan::protocol::{
-    ClientMessage, ControllerSample, EyePoseFrustum, SceneOverlayPacket, ServerMessage,
-    StereoFramePacket,
+    ClientMessage, ControllerSample, EyePoseFrustum, IDR_REASON_WATCHDOG, SceneOverlayPacket,
+    ServerMessage, StereoFramePacket, is_pose_snapshot_valid,
 };
 use crate::lan::server::{LanEvent, LanServer, PairingInfo, WakeupCallback};
 use std::net::SocketAddr;
@@ -27,13 +27,19 @@ pub struct VrPoseSnapshot {
     pub reference_reset_seq: u32,
 }
 
+impl VrPoseSnapshot {
+    pub fn is_valid(&self) -> bool {
+        is_pose_snapshot_valid(self.head_pos, self.head_rot, &self.eyes, &self.hands)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VrBackendEvent {
     Paired { generation: u32, caps: VrClientCaps },
     Disconnected { generation: u32 },
     Pose(Box<VrPoseSnapshot>),
     SessionEvent { generation: u32, kind: u8 },
-    IdrRequested,
+    IdrRequested { reason: u8 },
 }
 
 pub trait VrBackend {
@@ -146,10 +152,10 @@ impl VrBackend for LanVrBackend {
                         menu_seq,
                     );
                 }
-                LanEvent::Message(ClientMessage::RequestIdr { generation, .. }) => {
+                LanEvent::Message(ClientMessage::RequestIdr { generation, reason }) => {
                     if generation != 0 && generation == self.pipeline.generation() {
                         self.pipeline.request_idr();
-                        out.push(VrBackendEvent::IdrRequested);
+                        out.push(VrBackendEvent::IdrRequested { reason });
                     }
                 }
                 LanEvent::Message(ClientMessage::SessionEvent { generation, kind }) => {
@@ -161,7 +167,9 @@ impl VrBackend for LanVrBackend {
             }
         }
         if self.pipeline.generation() != 0 && self.pipeline.check_watchdog(now) {
-            out.push(VrBackendEvent::IdrRequested);
+            out.push(VrBackendEvent::IdrRequested {
+                reason: IDR_REASON_WATCHDOG,
+            });
         }
         out
     }

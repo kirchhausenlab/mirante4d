@@ -21,7 +21,8 @@ pub use lan::pipeline::CreditPipeline;
 pub use lan::protocol::{
     BTN_GRIP, BTN_MENU, BTN_PRIMARY, BTN_SECONDARY, BTN_THUMBSTICK, BTN_TRIGGER, CTRL_DISCONNECT,
     CTRL_SWITCH_AR, CTRL_SWITCH_VR, ClientMessage, ControllerSample, EyePoseFrustum,
-    FRAME_FLAG_FOVEATED, FRAME_FLAG_KEYFRAME, FRAME_FLAG_PASSTHROUGH, IndicatorSphere,
+    FRAME_FLAG_FOVEATED, FRAME_FLAG_KEYFRAME, FRAME_FLAG_PASSTHROUGH, IDR_REASON_AWAITING_KEY,
+    IDR_REASON_CODEC_FALLBACK, IDR_REASON_DECODE_ERROR, IDR_REASON_WATCHDOG, IndicatorSphere,
     PoseInputData, SceneOverlayPacket, ServerMessage, StereoFramePacket,
 };
 pub use lan::server::{PairingInfo, WakeupCallback};
@@ -48,6 +49,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub struct VrMenuActions {
     pub prefs: VrPreferences,
+    pub supports_ar: bool,
     pub slice_mode: VrSliceMode,
     pub place_slice: bool,
     pub reset_placement: bool,
@@ -77,6 +79,7 @@ pub(crate) struct ActiveVr {
     pub(crate) fps_window_start: Instant,
     pub(crate) fps_window_frames: u32,
     pub(crate) fps: f32,
+    pub(crate) client_supports_ar: bool,
     pub(crate) passthrough_active: bool,
     pub(crate) pending_passthrough_switch: Option<bool>,
     pub(crate) paired_generation: u32,
@@ -138,10 +141,13 @@ impl VrController {
         self.active.as_ref().is_some_and(|a| a.menu.is_visible())
     }
 
-    pub fn set_preferences(&mut self, prefs: VrPreferences) {
+    pub fn set_preferences(&mut self, mut prefs: VrPreferences) {
         let prev_pass = self.prefs.passthrough;
-        self.prefs = prefs;
         if let Some(ref mut act) = self.active {
+            if act.paired_generation != 0 && !act.client_supports_ar {
+                prefs.passthrough = false;
+            }
+            self.prefs = prefs;
             act.stereo.set_preferences(prefs);
             act.menu.mark_dirty();
             if prefs.passthrough != prev_pass {
@@ -150,10 +156,12 @@ impl VrController {
                 } else {
                     CTRL_SWITCH_VR
                 };
-                if act.backend.send_control(cmd) {
+                if (!prefs.passthrough || act.client_supports_ar) && act.backend.send_control(cmd) {
                     act.pending_passthrough_switch = Some(prefs.passthrough);
                 }
             }
+        } else {
+            self.prefs = prefs;
         }
     }
 
@@ -198,6 +206,7 @@ impl VrController {
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
             fps: 0.0,
+            client_supports_ar: false,
             passthrough_active: false,
             pending_passthrough_switch: None,
             paired_generation: 0,
@@ -231,6 +240,7 @@ impl VrController {
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
             fps: 0.0,
+            client_supports_ar: false,
             passthrough_active: false,
             pending_passthrough_switch: None,
             paired_generation: 0,
@@ -256,6 +266,7 @@ impl VrController {
             state: act.state.clone(),
             pairing: act.backend.pairing_info().cloned(),
             encoder_backend: act.stereo.active_backend(),
+            supports_ar: act.client_supports_ar,
             passthrough_active: act.passthrough_active,
             fps: act.fps,
             eye_size: act.stereo.active_eye_size(),
@@ -297,9 +308,15 @@ impl VrController {
                     act.reset_interaction_state(session, now);
                     act.backend.reset_in_flight();
                     act.paired_generation = generation;
+                    act.client_supports_ar = caps.supports_ar;
                     act.passthrough_active = false;
+                    if !caps.supports_ar && self.prefs.passthrough {
+                        self.prefs.passthrough = false;
+                        act.stereo.set_preferences(self.prefs);
+                    }
                     act.stereo
                         .set_client_caps(caps.supports_h264, caps.supports_hevc);
+                    act.stereo.reset_hw_failures();
                     act.state = VrSessionState::Connecting;
                     act.menu.force_reupload();
                     act.backend.request_idr();
@@ -316,6 +333,7 @@ impl VrController {
                     act.reset_interaction_state(session, now);
                     act.backend.reset_in_flight();
                     act.paired_generation = 0;
+                    act.client_supports_ar = false;
                     act.state = VrSessionState::Pairing;
                     act.passthrough_active = false;
                     status_changed = true;
@@ -330,23 +348,22 @@ impl VrController {
                     ) {
                         continue;
                     }
-                    if !pose.head_pos.iter().all(|v| v.is_finite())
-                        || !pose.head_rot.iter().all(|v| v.is_finite())
-                    {
+                    if !pose.is_valid() {
                         continue;
                     }
                     if act.state != VrSessionState::Active {
                         act.state = VrSessionState::Active;
                         status_changed = true;
                     }
-                    act.passthrough_active = pose.mode_ar;
-                    if act.pending_passthrough_switch == Some(pose.mode_ar) {
+                    let effective_ar = pose.mode_ar && act.client_supports_ar;
+                    act.passthrough_active = effective_ar;
+                    if act.pending_passthrough_switch == Some(effective_ar) {
                         act.pending_passthrough_switch = None;
                     }
                     if act.pending_passthrough_switch.is_none()
-                        && self.prefs.passthrough != pose.mode_ar
+                        && self.prefs.passthrough != effective_ar
                     {
-                        self.prefs.passthrough = pose.mode_ar;
+                        self.prefs.passthrough = effective_ar;
                         act.stereo.set_preferences(self.prefs);
                         act.menu.mark_dirty();
                         status_changed = true;
@@ -357,32 +374,33 @@ impl VrController {
                     if act.paired_generation != 0 && generation != act.paired_generation {
                         continue;
                     }
+                    if matches!(act.state, VrSessionState::Fault(_)) {
+                        continue;
+                    }
                     match kind {
-                        1 => {
-                            act.reset_interaction_state(session, now);
-                            act.state = VrSessionState::Active;
-                            act.passthrough_active = false;
-                            if self.prefs.passthrough {
-                                self.prefs.passthrough = false;
-                                act.stereo.set_preferences(self.prefs);
+                        1 | 2 => {
+                            let allow_ar = kind == 2 && act.client_supports_ar;
+                            if matches!(act.state, VrSessionState::Suspended) {
+                                act.passthrough_active = allow_ar;
+                                if self.prefs.passthrough != allow_ar {
+                                    self.prefs.passthrough = allow_ar;
+                                    act.stereo.set_preferences(self.prefs);
+                                }
+                                act.menu.mark_dirty();
+                                status_changed = true;
+                            } else {
+                                act.reset_interaction_state(session, now);
+                                act.state = VrSessionState::Active;
+                                act.passthrough_active = allow_ar;
+                                if self.prefs.passthrough != allow_ar {
+                                    self.prefs.passthrough = allow_ar;
+                                    act.stereo.set_preferences(self.prefs);
+                                }
+                                act.backend.reset_in_flight();
+                                act.menu.force_reupload();
+                                act.stereo.force_idr();
+                                status_changed = true;
                             }
-                            act.backend.reset_in_flight();
-                            act.menu.force_reupload();
-                            act.stereo.force_idr();
-                            status_changed = true;
-                        }
-                        2 => {
-                            act.reset_interaction_state(session, now);
-                            act.state = VrSessionState::Active;
-                            act.passthrough_active = true;
-                            if !self.prefs.passthrough {
-                                self.prefs.passthrough = true;
-                                act.stereo.set_preferences(self.prefs);
-                            }
-                            act.backend.reset_in_flight();
-                            act.menu.force_reupload();
-                            act.stereo.force_idr();
-                            status_changed = true;
                         }
                         3 => {
                             act.reset_interaction_state(session, now);
@@ -414,7 +432,10 @@ impl VrController {
                         _ => {}
                     }
                 }
-                VrBackendEvent::IdrRequested => {
+                VrBackendEvent::IdrRequested { reason } => {
+                    if reason == IDR_REASON_CODEC_FALLBACK && act.stereo.fallback_active_codec() {
+                        status_changed = true;
+                    }
                     act.stereo.force_idr();
                 }
             }
@@ -497,6 +518,7 @@ impl VrController {
 
         let mut actions = VrMenuActions {
             prefs: self.prefs,
+            supports_ar: act.client_supports_ar,
             slice_mode: act.slice.mode(),
             place_slice: false,
             reset_placement: false,
@@ -575,8 +597,9 @@ impl VrController {
             act.menu.mark_dirty();
         }
         let motion_active = grabbing || slice_moved;
-        if actions.prefs != self.prefs {
-            let new_prefs = actions.prefs;
+        let mut new_prefs = actions.prefs;
+        new_prefs.passthrough &= act.client_supports_ar;
+        if new_prefs != self.prefs {
             let prev_pass = self.prefs.passthrough;
             self.prefs = new_prefs;
             act.stereo.set_preferences(new_prefs);

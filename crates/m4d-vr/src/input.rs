@@ -68,7 +68,10 @@ impl VrInputRouter {
         let mut changed = false;
 
         let stick_x = hand.thumbstick[0];
-        if stick_x.abs() > STICK_STEP_DEADZONE && args.session.state().timepoint_count > 1 {
+        if stick_x.is_finite()
+            && stick_x.abs() > STICK_STEP_DEADZONE
+            && args.session.state().timepoint_count > 1
+        {
             let ready = self
                 .last_scrub_at
                 .is_none_or(|t| args.now.saturating_duration_since(t) >= SCRUB_REPEAT_INTERVAL);
@@ -81,12 +84,14 @@ impl VrInputRouter {
                 self.last_scrub_at = Some(args.now);
                 changed = true;
             }
-        } else if stick_x.abs() < STICK_RELEASE_DEADZONE {
+        } else if !stick_x.is_finite() || stick_x.abs() < STICK_RELEASE_DEADZONE {
             self.last_scrub_at = None;
         }
 
         let stick_y = hand.thumbstick[1];
-        if args.slice.mode() != VrSliceMode::Off {
+        if !stick_y.is_finite() {
+            self.last_label_step_at = None;
+        } else if args.slice.mode() != VrSliceMode::Off {
             self.last_label_step_at = None;
             if stick_y.abs() > STICK_ANALOG_DEADZONE {
                 args.slice

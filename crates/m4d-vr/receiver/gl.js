@@ -29,11 +29,11 @@ void main() {
   float tx = 0.5 * ((uCurTan.y - uCurTan.x) * ndc.x + (uCurTan.y + uCurTan.x));
   float ty = 0.5 * ((uCurTan.w - uCurTan.z) * ndc.y + (uCurTan.w + uCurTan.z));
   vec3 dir = uReproj * normalize(vec3(tx, ty, -1.0));
-  if (dir.z >= -1e-4) { fragColor = vec4(0.0); return; }
+  if (dir.z >= -1e-4) { fragColor = vec4(0.0, 0.0, 0.0, uPassthrough == 0 ? 1.0 : 0.0); return; }
   vec4 ovTan = uSrcTan * uFovOverscan;
   float sndcX = (2.0 * (dir.x / -dir.z) - (ovTan.y + ovTan.x)) / max(ovTan.y - ovTan.x, 1e-5);
   float sndcY = (2.0 * (dir.y / -dir.z) - (ovTan.w + ovTan.z)) / max(ovTan.w - ovTan.z, 1e-5);
-  if (abs(sndcX) > 1.0 || abs(sndcY) > 1.0) { fragColor = vec4(0.0); return; }
+  if (abs(sndcX) > 1.0 || abs(sndcY) > 1.0) { fragColor = vec4(0.0, 0.0, 0.0, uPassthrough == 0 ? 1.0 : 0.0); return; }
   vec2 wNdc = forwardFoveate(vec2(sndcX, sndcY), uFovCenter, uFovStrength);
   vec2 eyeUv = vec2(wNdc.x * 0.5 + 0.5, 0.5 - wNdc.y * 0.5);
   vec2 rawUv = vec2((float(uEye) + clamp(eyeUv.x, 0.001, 0.999)) * 0.5, clamp(eyeUv.y, 0.001, 0.999));

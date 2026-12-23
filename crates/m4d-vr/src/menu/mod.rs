@@ -227,7 +227,7 @@ impl VrMenuSurface {
         laser_hit: Option<LaserHit>,
         right_hand: &ControllerSample,
         mut draw_ui: F,
-    ) -> Option<(egui::FullOutput, Vec<egui::TextureId>)>
+    ) -> Option<(egui::FullOutput, Vec<egui::TextureId>, bool)>
     where
         F: FnMut(&mut egui::Ui),
     {
@@ -308,13 +308,27 @@ impl VrMenuSurface {
         };
 
         let kb = &mut self.keyboard;
+        let was_kb_visible = kb.is_visible();
         let mut full_output = self.ctx.run_ui(raw_input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                draw_ui(ui);
-                kb.show(ui);
-            });
+            if kb.is_visible() {
+                egui::Panel::bottom("vr-virtual-keyboard")
+                    .default_size(232.0)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        kb.show(ui);
+                    });
+            }
+            ui.scope_builder(
+                egui::UiBuilder::new().scope_id(egui::Id::unique("vr-menu-body")),
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        draw_ui(ui);
+                    });
+                },
+            );
         });
         self.keyboard.sync_with_context(&self.ctx);
+        let kb_toggled = self.keyboard.is_visible() != was_kb_visible;
         self.ctx.all_styles_mut(|s| {
             s.animation_time = 0.0;
         });
@@ -326,7 +340,7 @@ impl VrMenuSurface {
             }
         }
         let free_ids: Vec<_> = full_output.textures_delta.free.drain().collect();
-        Some((full_output, free_ids))
+        Some((full_output, free_ids, kb_toggled))
     }
 
     pub fn step_input_only<F>(
@@ -338,7 +352,7 @@ impl VrMenuSurface {
     ) where
         F: FnMut(&mut egui::Ui),
     {
-        if let Some((_, free_ids)) = self.run_ui_step(gpu, laser_hit, right_hand, draw_ui) {
+        if let Some((_, free_ids, _)) = self.run_ui_step(gpu, laser_hit, right_hand, draw_ui) {
             for id in &free_ids {
                 self.renderer.free_texture(id);
             }
@@ -356,7 +370,8 @@ impl VrMenuSurface {
     where
         F: FnMut(&mut egui::Ui),
     {
-        let Some((full_output, free_ids)) = self.run_ui_step(gpu, laser_hit, right_hand, draw_ui)
+        let Some((full_output, free_ids, kb_toggled)) =
+            self.run_ui_step(gpu, laser_hit, right_hand, draw_ui)
         else {
             return Ok(None);
         };
@@ -436,7 +451,7 @@ impl VrMenuSurface {
             rgba[y * row_bytes..(y + 1) * row_bytes]
                 .copy_from_slice(&raw[y * bpr..y * bpr + row_bytes]);
         }
-        self.dirty = false;
+        self.dirty = kb_toggled;
 
         let hash = fnv1a_full(&rgba);
         if hash == self.last_hash {

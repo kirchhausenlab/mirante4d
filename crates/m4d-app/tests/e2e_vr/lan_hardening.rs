@@ -281,3 +281,156 @@ fn lan_vr_duplicate_pair_takeover_generation_isolation_and_ctrl_disconnect_flush
         "pre-poll VrController::stop must still flush CTRL_DISCONNECT to active headset"
     );
 }
+
+#[test]
+fn lan_vr_rejects_oversized_ws_frame_and_overlay_burst_does_not_starve_stereo() {
+    let dir = tempdir().unwrap();
+    let pkg = build_vr_2t_pkg(dir.path());
+    let mut app = E2eApp::new(1280, 800);
+    app.open_package(&pkg);
+    app.click_exact_text("Enter VR");
+    app.settle(3);
+    assert!(app.app.is_vr_active());
+
+    let (port, pin) = parse_port_and_pin(&app);
+    let pin_bytes: [u8; 6] = pin.as_bytes().try_into().unwrap();
+    let tls_cfg = tls_client_config();
+    let connect_ws = || {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let conn = ClientConnection::new(
+            Arc::clone(&tls_cfg),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        tungstenite::client(
+            format!("wss://127.0.0.1:{port}/ws"),
+            StreamOwned::new(conn, tcp),
+        )
+        .expect("ws connect")
+        .0
+    };
+
+    let mut ws = connect_ws();
+    ws.send(Message::Binary(
+        encode_client_message(&ClientMessage::PairRequest {
+            pin: pin_bytes,
+            supports_h264: false,
+            supports_hevc: false,
+            supports_ar: false,
+        })
+        .into(),
+    ))
+    .unwrap();
+    let gen_id = match ws.read().unwrap() {
+        Message::Binary(b) => match decode_server_message(&b).unwrap() {
+            ServerMessage::PairResponse {
+                accepted: true,
+                generation,
+                ..
+            } => generation,
+            other => panic!("unexpected pair resp: {other:?}"),
+        },
+        other => panic!("unexpected ws msg: {other:?}"),
+    };
+
+    let mut bad_ws = connect_ws();
+    let _ = bad_ws
+        .get_mut()
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = bad_ws.send(Message::Binary(vec![0u8; 5000].into()));
+    let rejected = matches!(bad_ws.read(), Err(_) | Ok(Message::Close(_)));
+    assert!(rejected, "WS frame > 4096 bytes must be rejected");
+    drop(bad_ws);
+
+    for _ in 0..64 {
+        ws.send(Message::Binary(
+            encode_client_message(&ClientMessage::SessionEvent {
+                generation: gen_id,
+                kind: 250,
+            })
+            .into(),
+        ))
+        .unwrap();
+    }
+    let mut ws2 = connect_ws();
+    ws2.send(Message::Binary(
+        encode_client_message(&ClientMessage::PairRequest {
+            pin: pin_bytes,
+            supports_h264: false,
+            supports_hevc: false,
+            supports_ar: false,
+        })
+        .into(),
+    ))
+    .unwrap();
+    let gen2 = match ws2.read().unwrap() {
+        Message::Binary(b) => match decode_server_message(&b).unwrap() {
+            ServerMessage::PairResponse {
+                accepted: true,
+                generation,
+                ..
+            } => generation,
+            other => panic!("unexpected takeover resp: {other:?}"),
+        },
+        other => panic!("unexpected ws2 msg: {other:?}"),
+    };
+    ws2.send(Message::Binary(
+        encode_client_message(&ClientMessage::SessionEvent {
+            generation: gen2,
+            kind: 1,
+        })
+        .into(),
+    ))
+    .unwrap();
+    ws2.send(Message::Binary(
+        encode_client_message(&ClientMessage::PoseInput(Box::new(PoseInputData {
+            generation: gen2,
+            pose_seq: 1,
+            timestamp_us: 10_000,
+            mode_ar: false,
+            head_pos: [0.0, 1.6, 0.0],
+            head_rot: [0.0, 0.0, 0.0, 1.0],
+            eyes: [EyePoseFrustum::default(); 2],
+            hands: [ControllerSample::default(); 2],
+            reference_reset_seq: 0,
+        })))
+        .into(),
+    ))
+    .unwrap();
+
+    let _ = ws2
+        .get_mut()
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(30)));
+    let mut got_stereo = false;
+    let mut overlay_count = 0usize;
+    for _ in 0..50 {
+        app.app.tick_vr(app.gpu, Instant::now());
+        loop {
+            match ws2.read() {
+                Ok(Message::Binary(b)) => match decode_server_message(&b) {
+                    Ok(ServerMessage::StereoFrame(_)) => got_stereo = true,
+                    Ok(ServerMessage::SceneOverlay(_)) => overlay_count += 1,
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if got_stereo {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        got_stereo,
+        "burst ticks must still deliver StereoFrame without overlay starvation (overlays={overlay_count})"
+    );
+    assert!(
+        overlay_count < 25,
+        "latest-wins overlay slot must coalesce bursts instead of flooding out_tx (got {overlay_count})"
+    );
+    drop(ws);
+    app.click_exact_text("Return to desktop");
+}

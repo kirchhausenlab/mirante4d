@@ -1,6 +1,6 @@
 import {
   MSG_PAIR_RESP, MSG_STEREO_FRAME, MSG_MENU_TEX, MSG_SCENE_OVERLAY, MSG_CTRL_CMD,
-  H264_CODEC, HEVC_CODEC, encodePairRequest, encodePoseInput, encodeFrameAck,
+  H264_CODEC, HEVC_CODEC, HEVC_CODEC_CANDIDATES, encodePairRequest, encodePoseInput, encodeFrameAck,
   encodeRequestIdr, encodeSessionEvent, decodeServerMessage, FramePipelineDecoder,
 } from "/decode.js";
 import { XrGlRenderer } from "/gl.js";
@@ -16,12 +16,36 @@ const params = new URLSearchParams(location.search);
 if (params.get("pin")) pinInput.value = params.get("pin").slice(0, 6);
 
 let ws = null, connectSeq = 0, generation = 0, xrSession = null, xrRefSpace = null, isArMode = false;
+let xrSessionMode = null, pairedCaps = { h264: false, hevc: false, ar: false, hevcCodec: null };
 let startingXr = false, xrHidden = false;
 let renderer = null, overlay = null, poseSeq = 0, refResetSeq = 0;
 let shownFrameSeq = 0, shownTimepoint = 0, shownPlacementSeq = 0, shownMenuSeq = 0, ackDirty = false;
 
 const sendWs = (buf) => { if (ws && ws.readyState === WebSocket.OPEN && generation) ws.send(buf); };
 const setStatus = (t) => { statusEl.textContent = t; };
+
+function disposeRenderer() {
+  if (renderer) {
+    const old = renderer;
+    renderer = null;
+    old.dispose();
+  }
+}
+
+function teardownXrSession() {
+  isArMode = false;
+  xrSessionMode = null;
+  xrHidden = false;
+  xrRefSpace = null;
+  if (xrSession) {
+    const s = xrSession;
+    xrSession = null;
+    s.onend = null;
+    s.onvisibilitychange = null;
+    s.end().catch(() => {});
+  }
+  disposeRenderer();
+}
 
 function resetSessionTracking() {
   shownFrameSeq = 0;
@@ -52,15 +76,23 @@ const decoder = new FramePipelineDecoder(
 );
 
 async function detectCaps() {
-  let h264 = false, hevc = false, ar = false;
+  let h264 = false, hevc = false, hevcCodec = null, ar = false;
   if (typeof VideoDecoder !== "undefined" && VideoDecoder.isConfigSupported) {
-    try { h264 = (await VideoDecoder.isConfigSupported({ codec: H264_CODEC, optimizeForLatency: true })).supported; } catch (_) {}
-    try { hevc = (await VideoDecoder.isConfigSupported({ codec: HEVC_CODEC, optimizeForLatency: true })).supported; } catch (_) {}
+    try { h264 = (await VideoDecoder.isConfigSupported({ codec: H264_CODEC, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" })).supported; } catch (_) {}
+    for (const candidate of HEVC_CODEC_CANDIDATES) {
+      try {
+        if ((await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" })).supported) {
+          hevc = true;
+          hevcCodec = candidate;
+          break;
+        }
+      } catch (_) {}
+    }
   }
   if (navigator.xr && navigator.xr.isSessionSupported) {
     try { ar = await navigator.xr.isSessionSupported("immersive-ar"); } catch (_) {}
   }
-  return { h264, hevc, ar };
+  return { h264, hevc, hevcCodec, ar };
 }
 
 async function connectWs() {
@@ -80,18 +112,12 @@ async function connectWs() {
   enterVrBtn.disabled = true;
   enterArBtn.disabled = true;
   resetSessionTracking();
-  if (xrSession) {
-    const s = xrSession;
-    xrSession = null;
-    xrRefSpace = null;
-    xrHidden = false;
-    s.onend = null;
-    s.onvisibilitychange = null;
-    s.end().catch(() => {});
-  }
+  teardownXrSession();
 
   const caps = await detectCaps();
   if (attempt !== connectSeq) return;
+  pairedCaps = caps;
+  decoder.setHevcCodec(caps.hevcCodec || HEVC_CODEC);
   setStatus("Connecting...");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
@@ -112,15 +138,7 @@ async function connectWs() {
     enterVrBtn.disabled = true;
     enterArBtn.disabled = true;
     resetSessionTracking();
-    if (xrSession) {
-      const s = xrSession;
-      xrSession = null;
-      xrRefSpace = null;
-      xrHidden = false;
-      s.onend = null;
-      s.onvisibilitychange = null;
-      s.end().catch(() => {});
-    }
+    teardownXrSession();
     setStatus("Disconnected.");
   };
   sock.onmessage = (ev) => {
@@ -146,22 +164,27 @@ async function connectWs() {
     else if (msg.tag === MSG_MENU_TEX) decoder.submitMenu(msg);
     else if (msg.tag === MSG_SCENE_OVERLAY) overlay = msg;
     else if (msg.tag === MSG_CTRL_CMD) {
-      if (msg.kind === 1 && !isArMode) requestModeSwitch("immersive-ar");
-      else if (msg.kind === 2 && isArMode) requestModeSwitch("immersive-vr");
-      else if (msg.kind === 3 && xrSession) xrSession.end().catch(() => {});
+      if (msg.kind === 1) {
+        if (!pairedCaps.ar) return;
+        if (xrSession && xrSessionMode === "immersive-ar") {
+          isArMode = true;
+        } else if (xrSession) {
+          setStatus("Exit VR and tap Enter Passthrough AR to switch mode.");
+          sendWs(encodeSessionEvent(generation, 1));
+        } else {
+          setStatus("Tap Enter Passthrough AR to enter AR mode.");
+        }
+      } else if (msg.kind === 2) {
+        if (xrSession) {
+          isArMode = false;
+        } else {
+          setStatus("Tap Enter VR to enter VR mode.");
+        }
+      } else if (msg.kind === 3 && xrSession) {
+        xrSession.end().catch(() => {});
+      }
     }
   };
-}
-
-async function requestModeSwitch(mode) {
-  if (!navigator.xr) return;
-  const label = mode === "immersive-ar" ? "Passthrough AR" : "VR";
-  if (xrSession) { try { await xrSession.end(); } catch (_) {} }
-  try {
-    await startXrSession(mode);
-  } catch (_) {
-    setStatus(`Tap Enter ${label} to switch mode (pairing preserved).`);
-  }
 }
 
 function extractFrustum(p) {
@@ -206,7 +229,7 @@ function readHand(frame, refSpace, handedness) {
   };
 }
 
-async function startXrSession(mode) {
+async function startXrSession(wantAr) {
   if (!navigator.xr) { setStatus("WebXR unavailable in this browser."); return; }
   if (startingXr) throw new Error("XR session transition already in progress");
   const startWs = ws;
@@ -228,16 +251,32 @@ async function startXrSession(mode) {
   try {
     if (xrSession) { try { await xrSession.end(); } catch (_) {} }
     ensurePaired(null);
-    session = await navigator.xr.requestSession(mode, { optionalFeatures: ["local-floor"] });
+    let actualMode = wantAr ? "immersive-ar" : "immersive-vr";
+    if (!wantAr && pairedCaps.ar) {
+      try {
+        session = await navigator.xr.requestSession("immersive-ar", { optionalFeatures: ["local-floor"] });
+        actualMode = "immersive-ar";
+      } catch (_) {
+        ensurePaired(null);
+        session = await navigator.xr.requestSession("immersive-vr", { optionalFeatures: ["local-floor"] });
+        actualMode = "immersive-vr";
+      }
+    } else {
+      session = await navigator.xr.requestSession(actualMode, { optionalFeatures: ["local-floor"] });
+    }
     ensurePaired(null);
-    isArMode = mode === "immersive-ar";
+    xrSessionMode = actualMode;
+    isArMode = wantAr && actualMode === "immersive-ar";
     xrHidden = false;
     xrSession = session;
     session.onend = () => {
       if (xrSession === session) {
         xrSession = null;
         xrRefSpace = null;
+        xrSessionMode = null;
         xrHidden = false;
+        isArMode = false;
+        disposeRenderer();
         sendWs(encodeSessionEvent(generation, 5));
       }
     };
@@ -245,10 +284,7 @@ async function startXrSession(mode) {
     if (!gl) throw new Error("WebGL2 unavailable");
     await gl.makeXRCompatible();
     ensurePaired(session);
-    if (renderer) {
-      renderer.dispose();
-      renderer = null;
-    }
+    disposeRenderer();
     createdRenderer = new XrGlRenderer(gl);
     renderer = createdRenderer;
     resetSessionTracking();
@@ -288,7 +324,9 @@ async function startXrSession(mode) {
       if (xrSession === session) {
         xrSession = null;
         xrRefSpace = null;
+        xrSessionMode = null;
         xrHidden = false;
+        isArMode = false;
       }
       session.onend = null;
       session.onvisibilitychange = null;
@@ -309,7 +347,7 @@ function flushAckIfDirty() {
 
 function onXrFrame(timeMs, frame) {
   const session = frame.session;
-  if (xrSession !== session) return;
+  if (xrSession !== session || !renderer) return;
   session.requestAnimationFrame(onXrFrame);
   decoder.checkWatchdog();
   if (xrHidden) {
@@ -351,6 +389,6 @@ function onXrFrame(timeMs, frame) {
 }
 
 connectBtn.onclick = () => connectWs();
-enterVrBtn.onclick = () => startXrSession("immersive-vr").catch((e) => setStatus(`VR failed: ${e.message || e}`));
-enterArBtn.onclick = () => startXrSession("immersive-ar").catch((e) => setStatus(`AR failed: ${e.message || e}`));
+enterVrBtn.onclick = () => startXrSession(false).catch((e) => setStatus(`VR failed: ${e.message || e}`));
+enterArBtn.onclick = () => startXrSession(true).catch((e) => setStatus(`AR failed: ${e.message || e}`));
 if (pinInput.value.length === 6) connectWs();

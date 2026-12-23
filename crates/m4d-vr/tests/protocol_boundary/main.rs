@@ -1,4 +1,5 @@
 mod decoder_js;
+mod security_and_tls;
 mod wire;
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {

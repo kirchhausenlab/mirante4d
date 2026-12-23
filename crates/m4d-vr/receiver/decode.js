@@ -5,7 +5,18 @@ export const MSG_PAIR_RESP = 0x81, MSG_STEREO_FRAME = 0x82, MSG_MENU_TEX = 0x83;
 export const MSG_SCENE_OVERLAY = 0x84, MSG_CTRL_CMD = 0x85;
 export const CODEC_ZSTD_RGBA8 = 0, CODEC_H264 = 1, CODEC_HEVC = 2;
 export const H264_CODEC = "avc1.640034";
-export const HEVC_CODEC = "hvc1.1.6.L120.90";
+export const HEVC_CODEC = "hvc1.1.6.L153.90";
+export const HEVC_CODEC_CANDIDATES = [
+  "hvc1.1.6.L156.90",
+  "hvc1.1.6.L153.90",
+  "hvc1.1.6.L150.90",
+  "hvc1.1.6.L123.90",
+  "hvc1.1.6.L120.90",
+];
+export const IDR_REASON_DECODE_ERROR = 1;
+export const IDR_REASON_WATCHDOG = 2;
+export const IDR_REASON_AWAITING_KEY = 3;
+export const IDR_REASON_CODEC_FALLBACK = 4;
 
 export function encodePairRequest(pin, caps) {
   const buf = new ArrayBuffer(9);
@@ -88,17 +99,21 @@ function readIndicator(dv, o) {
 }
 
 export function decodeServerMessage(buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return null;
   const dv = new DataView(buf);
   if (dv.getUint8(0) !== PROTO_VER) return null;
   const tag = dv.getUint8(1);
   if (tag === MSG_PAIR_RESP) {
+    if (buf.byteLength < 11) return null;
     const len = dv.getUint32(7, true);
+    if (len > buf.byteLength - 11) return null;
     return {
       tag, accepted: dv.getUint8(2) !== 0, generation: dv.getUint32(3, true),
       configJson: new TextDecoder().decode(new Uint8Array(buf, 11, len)),
     };
   }
   if (tag === MSG_STEREO_FRAME) {
+    if (buf.byteLength < 144) return null;
     let o = 2;
     const u32 = () => { const v = dv.getUint32(o, true); o += 4; return v; };
     const u16 = () => { const v = dv.getUint16(o, true); o += 2; return v; };
@@ -111,6 +126,7 @@ export function decodeServerMessage(buf) {
     const e0 = readEye(dv, o); o = e0.next;
     const e1 = readEye(dv, o); o = e1.next;
     const videoLen = u32(), alphaLen = u32();
+    if (videoLen > buf.byteLength - o || alphaLen > buf.byteLength - o - videoLen) return null;
     return {
       tag, generation, frameSeq, timepoint, placementSeq, codec, flags,
       eyeWidth, eyeHeight, fovStrength, fovOverscan, fovCenters,
@@ -120,7 +136,9 @@ export function decodeServerMessage(buf) {
     };
   }
   if (tag === MSG_MENU_TEX) {
+    if (buf.byteLength < 18) return null;
     const len = dv.getUint32(14, true);
+    if (len > buf.byteLength - 18) return null;
     return {
       tag, generation: dv.getUint32(2, true), menuSeq: dv.getUint32(6, true),
       width: dv.getUint16(10, true), height: dv.getUint16(12, true),
@@ -128,6 +146,7 @@ export function decodeServerMessage(buf) {
     };
   }
   if (tag === MSG_SCENE_OVERLAY) {
+    if (buf.byteLength < 201) return null;
     let o = 2;
     const generation = dv.getUint32(o, true); o += 4;
     const menuVisible = dv.getUint8(o++) !== 0;
@@ -150,6 +169,7 @@ export function decodeServerMessage(buf) {
     };
   }
   if (tag === MSG_CTRL_CMD) {
+    if (buf.byteLength < 7) return null;
     return { tag, generation: dv.getUint32(2, true), kind: dv.getUint8(6) };
   }
   return null;
@@ -166,6 +186,9 @@ export class FramePipelineDecoder {
     this.pendingVideo = new Map();
     this.decoder = null;
     this.activeCodec = null;
+    this.hevcCodec = HEVC_CODEC;
+    this.consecutiveDecodeErrors = 0;
+    this.errorCodec = null;
     this.awaitingKeyframe = true;
     this.awaitingOutput = false;
     this.lastSubmitMs = 0;
@@ -202,9 +225,27 @@ export class FramePipelineDecoder {
     };
   }
 
+  setHevcCodec(codec) {
+    if (codec) this.hevcCodec = codec;
+  }
+
+  reportDecodeFailure(codec, reason) {
+    if (this.errorCodec !== codec) {
+      this.errorCodec = codec;
+      this.consecutiveDecodeErrors = 0;
+    }
+    this.consecutiveDecodeErrors += 1;
+    if (this.consecutiveDecodeErrors >= 3) {
+      this.consecutiveDecodeErrors = 0;
+      this.requestIdrThrottled(IDR_REASON_CODEC_FALLBACK);
+    } else {
+      this.requestIdrThrottled(reason);
+    }
+  }
+
   requestIdrThrottled(reason) {
     const now = performance.now();
-    if (now - this.lastIdrReqMs >= 250) {
+    if (reason === IDR_REASON_CODEC_FALLBACK || now - this.lastIdrReqMs >= 250) {
       this.lastIdrReqMs = now;
       this.onNeedIdr(reason);
     }
@@ -226,6 +267,10 @@ export class FramePipelineDecoder {
       if (oldSeq < seq) this.dropSeq(oldSeq);
     }
     this.awaitingOutput = this.decoder !== null && this.ring.size > 0;
+    if (videoFrame) {
+      this.consecutiveDecodeErrors = 0;
+      this.errorCodec = null;
+    }
     try {
       this.onStereoReady({ meta, rgba, videoFrame, alpha });
     } finally {
@@ -255,6 +300,7 @@ export class FramePipelineDecoder {
       this.pendingVideo.delete(seq);
       try { vf.close(); } catch (_) {}
     }
+    this.awaitingOutput = this.decoder !== null && this.ring.size > 0;
   }
 
   closeVideoDecoder() {
@@ -300,20 +346,21 @@ export class FramePipelineDecoder {
         },
         error: () => {
           if (this.decoder !== dec) return;
+          const failedCodec = this.activeCodec;
           this.resetDecoder();
-          this.requestIdrThrottled(1);
+          this.reportDecodeFailure(failedCodec, IDR_REASON_DECODE_ERROR);
         },
       });
       this.decoder = dec;
       dec.configure({
-        codec: codec === CODEC_HEVC ? HEVC_CODEC : H264_CODEC,
+        codec: codec === CODEC_HEVC ? this.hevcCodec : H264_CODEC,
         optimizeForLatency: true,
         hardwareAcceleration: "prefer-hardware",
       });
       return true;
     } catch (_) {
       this.resetDecoder();
-      this.requestIdrThrottled(1);
+      this.reportDecodeFailure(codec, IDR_REASON_DECODE_ERROR);
       return false;
     }
   }
@@ -333,6 +380,8 @@ export class FramePipelineDecoder {
     this.lastEmittedSeq = 0;
     this.lastEmittedMenuSeq = 0;
     this.lastIdrReqMs = -Infinity;
+    this.consecutiveDecodeErrors = 0;
+    this.errorCodec = null;
     this.resetDecoder();
   }
 
@@ -342,8 +391,9 @@ export class FramePipelineDecoder {
       this.awaitingOutput &&
       performance.now() - this.lastSubmitMs > 1200
     ) {
+      const failedCodec = this.activeCodec;
       this.resetDecoder();
-      this.requestIdrThrottled(2);
+      this.reportDecodeFailure(failedCodec, IDR_REASON_WATCHDOG);
     }
   }
 
@@ -354,6 +404,8 @@ export class FramePipelineDecoder {
     const isKey = (msg.flags & 1) !== 0;
 
     if (msg.codec === CODEC_ZSTD_RGBA8) {
+      this.consecutiveDecodeErrors = 0;
+      this.errorCodec = null;
       if (this.decoder) {
         this.closeVideoDecoder();
         this.awaitingKeyframe = true;
@@ -362,7 +414,7 @@ export class FramePipelineDecoder {
       if (typeof VideoDecoder === "undefined") return;
       const needsInit = !this.decoder || this.activeCodec !== msg.codec || this.decoder.state !== "configured";
       if ((needsInit || this.awaitingKeyframe) && !isKey) {
-        this.requestIdrThrottled(3);
+        this.requestIdrThrottled(IDR_REASON_AWAITING_KEY);
         return;
       }
       if (needsInit && !this.ensureVideoDecoder(msg.codec)) return;
@@ -387,7 +439,7 @@ export class FramePipelineDecoder {
       } catch (_) {
         this.dropSeq(msg.frameSeq);
         this.resetDecoder();
-        this.requestIdrThrottled(1);
+        this.reportDecodeFailure(msg.codec, IDR_REASON_DECODE_ERROR);
         return;
       }
       this.awaitingKeyframe = false;

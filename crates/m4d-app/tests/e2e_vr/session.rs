@@ -98,6 +98,37 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
         }
     ));
 
+    let backoff_start = Instant::now();
+    let mut throttled_ws = connect_ws(port);
+    throttled_ws
+        .send(Message::Binary(
+            encode_client_message(&ClientMessage::PairRequest {
+                pin: *b"000001",
+                supports_h264: true,
+                supports_hevc: false,
+                supports_ar: true,
+            })
+            .into(),
+        ))
+        .unwrap();
+    let throttled_reply = match throttled_ws.read().unwrap() {
+        Message::Binary(b) => decode_server_message(&b).unwrap(),
+        other => panic!("expected binary throttled response, got {other:?}"),
+    };
+    assert!(matches!(
+        throttled_reply,
+        ServerMessage::PairResponse {
+            accepted: false,
+            ..
+        }
+    ));
+    assert!(
+        backoff_start.elapsed() < Duration::from_millis(350),
+        "per-IP backoff rejection must not sleep worker thread"
+    );
+    drop(throttled_ws);
+    std::thread::sleep(Duration::from_millis(1050));
+
     let mut ws = connect_ws(port);
     let mut pin_bytes = [0u8; 6];
     pin_bytes.copy_from_slice(pin.as_bytes());

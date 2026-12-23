@@ -242,6 +242,73 @@ forceTrap = true;
 await selfObj.onmessage({ data: { kind: "rgba", epoch: 1, seq: 4, width: 4, height: 4, expectedLen: 64, compressed: compBytes.slice().buffer } });
 assert.ok(workerReplies[3].error.includes("wasm trap"));
 assert.equal(liveAllocs, 0);
+
+assert.equal(mod.HEVC_CODEC, "hvc1.1.6.L153.90");
+assert.ok(mod.HEVC_CODEC_CANDIDATES.includes("hvc1.1.6.L156.90"));
+assert.equal(mod.decodeServerMessage(new ArrayBuffer(0)), null);
+assert.equal(mod.decodeServerMessage(new ArrayBuffer(1)), null);
+for (const [tag, minLen] of [[0x81, 11], [0x82, 144], [0x83, 18], [0x84, 201], [0x85, 7]]) {
+  const shortBuf = new ArrayBuffer(minLen - 1);
+  const shortDv = new DataView(shortBuf);
+  shortDv.setUint8(0, mod.PROTO_VER);
+  shortDv.setUint8(1, tag);
+  assert.equal(mod.decodeServerMessage(shortBuf), null);
+}
+const overflowPair = new ArrayBuffer(11);
+const pairDv = new DataView(overflowPair);
+pairDv.setUint8(0, mod.PROTO_VER);
+pairDv.setUint8(1, mod.MSG_PAIR_RESP);
+pairDv.setUint32(7, 0xffffffff, true);
+assert.equal(mod.decodeServerMessage(overflowPair), null);
+const overflowMenu = new ArrayBuffer(18);
+const menuDv = new DataView(overflowMenu);
+menuDv.setUint8(0, mod.PROTO_VER);
+menuDv.setUint8(1, mod.MSG_MENU_TEX);
+menuDv.setUint32(14, 0xffffffff, true);
+assert.equal(mod.decodeServerMessage(overflowMenu), null);
+const overflowSf = new ArrayBuffer(144);
+const sfDv = new DataView(overflowSf);
+sfDv.setUint8(0, mod.PROTO_VER);
+sfDv.setUint8(1, mod.MSG_STEREO_FRAME);
+sfDv.setUint32(136, 0xffffffff, true);
+assert.equal(mod.decodeServerMessage(overflowSf), null);
+const overflowAlpha = new ArrayBuffer(144);
+const alphaDv = new DataView(overflowAlpha);
+alphaDv.setUint8(0, mod.PROTO_VER);
+alphaDv.setUint8(1, mod.MSG_STEREO_FRAME);
+alphaDv.setUint32(140, 0xffffffff, true);
+assert.equal(mod.decodeServerMessage(overflowAlpha), null);
+const combinedOverflow = new ArrayBuffer(148);
+const combDv = new DataView(combinedOverflow);
+combDv.setUint8(0, mod.PROTO_VER);
+combDv.setUint8(1, mod.MSG_STEREO_FRAME);
+combDv.setUint32(136, 3, true);
+combDv.setUint32(140, 3, true);
+assert.equal(mod.decodeServerMessage(combinedOverflow), null);
+
+const alphaErrReasons = [];
+const alphaDec = new mod.FramePipelineDecoder(() => {}, () => {}, (r) => alphaErrReasons.push(r));
+const alphaWorker = FakeWorker.instances[FakeWorker.instances.length - 1];
+alphaDec.submitStereo(makeMsg(1, mod.CODEC_H264, 1, true));
+assert.equal(alphaDec.awaitingOutput, true);
+const ae = alphaWorker.posted[0].epoch;
+alphaWorker.emit({ kind: "alpha", epoch: ae, seq: 1, error: "bad alpha" });
+assert.equal(alphaDec.awaitingOutput, false);
+const healthyVd = alphaDec.decoder;
+fakeNow += 2000;
+alphaDec.checkWatchdog();
+assert.equal(alphaDec.decoder, healthyVd);
+assert.equal(alphaErrReasons.length, 0);
+
+const fbReasons = [];
+const fbDec = new mod.FramePipelineDecoder(() => {}, () => {}, (r) => fbReasons.push(r));
+fbDec.submitStereo(makeMsg(1, mod.CODEC_HEVC, 1, false));
+fbDec.decoder.init.error(new Error("e1"));
+fbDec.submitStereo(makeMsg(2, mod.CODEC_HEVC, 1, false));
+fbDec.decoder.init.error(new Error("e2"));
+fbDec.submitStereo(makeMsg(3, mod.CODEC_HEVC, 1, false));
+fbDec.decoder.init.error(new Error("e3"));
+assert.deepEqual(fbReasons, [mod.IDR_REASON_DECODE_ERROR, mod.IDR_REASON_CODEC_FALLBACK]);
 "#;
 
     let output = Command::new("node")

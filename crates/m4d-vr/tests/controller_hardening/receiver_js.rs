@@ -13,7 +13,7 @@ fn js_receiver_app_visibilitychange_and_pose_gating() {
     let gl_stub = dir.path().join("gl.js");
     std::fs::write(
         &gl_stub,
-        "export class XrGlRenderer { constructor(gl) { this.gl = gl; } uploadStereo() {} uploadMenu() {} renderEye() {} dispose() {} }\n",
+        "export const glState = { disposed: 0 }; export class XrGlRenderer { constructor(gl) { this.gl = gl; } uploadStereo() {} uploadMenu() {} renderEye() {} dispose() { glState.disposed += 1; } }\n",
     )
     .unwrap();
     let patched_app = dir.path().join("app_patched.mjs");
@@ -79,13 +79,16 @@ globalThis.WebSocket = FakeWS;
 
 let nextVis = "visible";
 let lastXrSession = null;
+const requestedModes = [];
 Object.defineProperty(globalThis, "navigator", {
   configurable: true,
   value: {
     xr: {
       isSessionSupported: async () => true,
-      requestSession: async () => {
+      requestSession: async (mode) => {
+        requestedModes.push(mode);
         const s = {
+          mode,
           visibilityState: nextVis,
           onend: null,
           onvisibilitychange: null,
@@ -105,10 +108,27 @@ Object.defineProperty(globalThis, "navigator", {
   },
 });
 
+const probedCodecs = [];
+globalThis.VideoDecoder = {
+  isConfigSupported: async ({ codec }) => {
+    probedCodecs.push(codec);
+    return { supported: codec === "avc1.640034" || codec === "hvc1.1.6.L153.90" };
+  },
+};
+const { glState } = await import(glUrl);
+const makeCtrlCmd = (gen, kind) => {
+  const b = new ArrayBuffer(7);
+  const dv = new DataView(b);
+  dv.setUint8(0, 1); dv.setUint8(1, 0x85); dv.setUint32(2, gen, true); dv.setUint8(6, kind);
+  return b;
+};
+
 await import(appUrl);
 await new Promise((r) => setTimeout(r, 10));
 activeSock.onopen();
 activeSock.onmessage({ data: pairBytes.buffer });
+assert.ok(probedCodecs.includes("hvc1.1.6.L156.90"));
+assert.ok(probedCodecs.includes("hvc1.1.6.L153.90"));
 
 const makeFrame = (session) => ({
   session,
@@ -170,9 +190,37 @@ lastXrSession.rafCb(64, makeFrame(lastXrSession));
 assert.equal(sent.some((m) => m[1] === 0x02), false);
 
 const closingSession = lastXrSession;
+const disposedBeforeClose = glState.disposed;
+activeSock.onmessage({ data: makeCtrlCmd(1, 1) });
+assert.equal(closingSession.ended, false);
+activeSock.onmessage({ data: makeCtrlCmd(1, 2) });
+assert.equal(closingSession.ended, false);
+
+const onEndTarget = lastXrSession;
+await onEndTarget.end();
+assert.ok(glState.disposed > disposedBeforeClose);
+
+nextVis = "visible";
+elements.enterArBtn.onclick();
+await new Promise((r) => setTimeout(r, 15));
+const arSession = lastXrSession;
+assert.equal(arSession.mode, "immersive-ar");
+sent = [];
+arSession.rafCb(72, makeFrame(arSession));
+const poseBeforeVrToggle = sent.find((m) => m[1] === 0x02);
+assert.equal(poseBeforeVrToggle[18], 1);
+activeSock.onmessage({ data: makeCtrlCmd(1, 2) });
+assert.equal(arSession.ended, false);
+sent = [];
+arSession.rafCb(80, makeFrame(arSession));
+const poseAfterVrToggle = sent.find((m) => m[1] === 0x02);
+assert.equal(poseAfterVrToggle[18], 0);
+
+const disposedBeforeWsClose = glState.disposed;
 activeSock.onclose();
-assert.equal(closingSession.onvisibilitychange, null);
-assert.equal(closingSession.onend, null);
+assert.equal(arSession.onvisibilitychange, null);
+assert.equal(arSession.onend, null);
+assert.ok(glState.disposed > disposedBeforeWsClose);
 "#,
     )
     .unwrap();
@@ -191,5 +239,19 @@ assert.equal(closingSession.onend, null);
         "node receiver test failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    let gl_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("receiver/gl.js"),
+    )
+    .unwrap();
+    assert!(
+        !gl_src.contains("fragColor = vec4(0.0);"),
+        "REPROJ_FS must preserve opaque alpha=1.0 for VR borders inside immersive-ar"
+    );
+    assert_eq!(
+        gl_src
+            .matches("vec4(0.0, 0.0, 0.0, uPassthrough == 0 ? 1.0 : 0.0)")
+            .count(),
+        2
     );
 }
