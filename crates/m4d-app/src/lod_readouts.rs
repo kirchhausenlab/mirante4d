@@ -6,6 +6,7 @@ use m4d_viewer::{FrameReport, PanelKind, ViewerCommand, ViewerSession};
 
 struct LodMetricSpec<'a> {
     label: &'a str,
+    label_w: f32,
     value: String,
     slot_w: f32,
     val_color: Color32,
@@ -15,6 +16,7 @@ struct LodMetricSpec<'a> {
 impl<'a> LodMetricSpec<'a> {
     fn new(
         label: &'a str,
+        label_w: f32,
         value: String,
         slot_w: f32,
         val_color: Color32,
@@ -22,6 +24,7 @@ impl<'a> LodMetricSpec<'a> {
     ) -> Self {
         Self {
             label,
+            label_w,
             value,
             slot_w,
             val_color,
@@ -34,12 +37,20 @@ pub(crate) struct LodSummary<'a> {
     show_slices: bool,
     show_3d: bool,
     show_seg: bool,
+    slices_head_w: f32,
     vol_head: &'static str,
+    vol_head_w: f32,
+    seg_head_w: f32,
+    seg_updating_w: f32,
     slice_metrics: Vec<LodMetricSpec<'a>>,
     vol_metrics: Vec<LodMetricSpec<'a>>,
     seg_metrics: Vec<LodMetricSpec<'a>>,
-    failed_text: Option<String>,
-    loading_text: Option<String>,
+    cpu_fallback_w: f32,
+    failed_badge: Option<(String, f32, f32)>,
+    loading_badge: Option<(String, f32)>,
+    exit_focus_w: f32,
+    pub(crate) transient_w: f32,
+    pub(crate) stable_right_w: f32,
 }
 
 pub(crate) fn build_lod_summary<'a>(
@@ -47,6 +58,7 @@ pub(crate) fn build_lod_summary<'a>(
     session: &ViewerSession,
     report: &FrameReport,
     any_visible: bool,
+    is_cpu_fallback: bool,
     fonts: &ReadoutFonts,
     pal: &UiPalette,
 ) -> LodSummary<'a> {
@@ -82,42 +94,87 @@ pub(crate) fn build_lod_summary<'a>(
     };
     let lod_slot_w = measure_text_width(painter, lod_reserve, &fonts.val)
         .max(measure_text_width(painter, "Mx", &fonts.val))
-        .max(17.0);
-    let seg_slot_w = measure_text_width(painter, "L9/L9", &fonts.val).max(measure_text_width(
-        painter,
-        &seg_shown_text,
-        &fonts.val,
-    ));
+        .max(17.0)
+        .ceil()
+        + 1.0;
+    let seg_slot_w = measure_text_width(painter, "L9/L9", &fonts.val)
+        .max(measure_text_width(painter, &seg_shown_text, &fonts.val))
+        .ceil()
+        + 1.0;
+
+    let first_label_w = measure_text_width(painter, "Ideal", &fonts.label)
+        .max(measure_text_width(painter, "Play", &fonts.label))
+        .ceil()
+        + 1.0;
+    let resident_label_w = measure_text_width(painter, "Resident", &fonts.label).ceil() + 1.0;
+    let shown_label_w = measure_text_width(painter, "Shown", &fonts.label).ceil() + 1.0;
+    let lod_label_w = measure_text_width(painter, "LOD", &fonts.label).ceil() + 1.0;
+
+    let cpu_fallback_w = if is_cpu_fallback {
+        measure_text_width(painter, "CPU fallback", &fonts.val).ceil() + 1.0
+    } else {
+        0.0
+    };
     let failed_n = report.residency.failed_bricks;
-    let failed_text = (failed_n > 0).then(|| {
-        if failed_n == 1 {
+    let failed_badge = (failed_n > 0).then(|| {
+        let text = if failed_n == 1 {
             "1 failed brick".to_string()
         } else {
             format!("{failed_n} failed bricks")
-        }
+        };
+        let text_w = measure_text_width(painter, &text, &fonts.val).ceil() + 1.0;
+        let retry_w = (measure_text_width(painter, "Retry", &fonts.label) + 16.0)
+            .ceil()
+            .max(44.0);
+        (text, text_w, retry_w)
     });
-    let loading_text = (report.active_brick_count > 0
+    let loading_badge = (report.active_brick_count > 0
         && report.ready_brick_count < report.active_brick_count)
         .then(|| {
-            format!(
+            let text = format!(
                 "Loading {}/{}",
                 report.ready_brick_count, report.active_brick_count
-            )
+            );
+            let text_w = measure_text_width(painter, &text, &fonts.val).ceil() + 1.0;
+            (text, text_w)
         });
+    let exit_focus_w = (measure_text_width(painter, "Exit Focus", &fonts.label) + 16.0)
+        .ceil()
+        .max(64.0);
 
     let slice_metrics = if show_slices {
-        build_slice_metrics(report, any_visible, &slice_shown, lod_slot_w, pal)
+        build_slice_metrics(
+            report,
+            any_visible,
+            &slice_shown,
+            first_label_w,
+            shown_label_w,
+            lod_label_w,
+            lod_slot_w,
+            pal,
+        )
     } else {
         Vec::new()
     };
     let vol_metrics = if show_3d {
-        build_volume_metrics(report, any_visible, vol_shown, lod_slot_w, pal)
+        build_volume_metrics(
+            report,
+            any_visible,
+            vol_shown,
+            first_label_w,
+            resident_label_w,
+            shown_label_w,
+            lod_label_w,
+            lod_slot_w,
+            pal,
+        )
     } else {
         Vec::new()
     };
     let seg_metrics = if show_seg {
         vec![LodMetricSpec::new(
             "Shown",
+            shown_label_w,
             seg_shown_text,
             seg_slot_w,
             pal.text_primary,
@@ -127,83 +184,82 @@ pub(crate) fn build_lod_summary<'a>(
         Vec::new()
     };
 
+    let slices_head_w = measure_text_width(painter, "Slices", &fonts.bold).ceil() + 1.0;
+    let vol_head = if report.focus_active {
+        "Focus 3D"
+    } else {
+        "3D"
+    };
+    let vol_head_w = measure_text_width(painter, vol_head, &fonts.bold).ceil() + 1.0;
+    let seg_head_w = measure_text_width(painter, "Seg", &fonts.bold).ceil() + 1.0;
+    let seg_updating_w = measure_text_width(painter, "Updating", &fonts.label).ceil() + 1.0;
+
+    let mut transient_w = 0.0f32;
+    let mut add_transient = |w: f32| {
+        if transient_w > 0.0 {
+            transient_w += 8.0;
+        }
+        transient_w += w;
+    };
+    if cpu_fallback_w > 0.0 {
+        add_transient(cpu_fallback_w);
+    }
+    if let Some((_, text_w, retry_w)) = &failed_badge {
+        add_transient(*text_w + 4.0 + *retry_w);
+    }
+    if let Some((_, text_w)) = &loading_badge {
+        add_transient(*text_w);
+    }
+
+    let mut stable_right_w = 0.0f32;
+    let mut add_stable = |w: f32| {
+        if stable_right_w > 0.0 {
+            stable_right_w += 8.0;
+        }
+        stable_right_w += w;
+    };
+    if report.focus_active {
+        add_stable(exit_focus_w);
+    }
+    if show_slices {
+        add_stable(measure_lod_group(slices_head_w, &slice_metrics));
+    }
+    if show_3d {
+        add_stable(measure_lod_group(vol_head_w, &vol_metrics));
+    }
+    if show_seg {
+        let mut gw = measure_lod_group(seg_head_w, &seg_metrics);
+        if report.seg_updating {
+            gw += 4.0 + seg_updating_w;
+        }
+        add_stable(gw);
+    }
+
     LodSummary {
         show_slices,
         show_3d,
         show_seg,
-        vol_head: if report.focus_active {
-            "Focus 3D"
-        } else {
-            "3D"
-        },
+        slices_head_w,
+        vol_head,
+        vol_head_w,
+        seg_head_w,
+        seg_updating_w,
         slice_metrics,
         vol_metrics,
         seg_metrics,
-        failed_text,
-        loading_text,
+        cpu_fallback_w,
+        failed_badge,
+        loading_badge,
+        exit_focus_w,
+        transient_w,
+        stable_right_w,
     }
 }
 
-pub(crate) fn measure_lod_readouts(
-    painter: &egui::Painter,
-    lods: &LodSummary<'_>,
-    report: &FrameReport,
-    is_cpu_fallback: bool,
-    fonts: &ReadoutFonts,
-) -> f32 {
-    let mut right_w = 0.0f32;
-    let mut add = |w: f32| {
-        if right_w > 0.0 {
-            right_w += 8.0;
-        }
-        right_w += w;
-    };
-    if is_cpu_fallback {
-        add(measure_text_width(painter, "CPU fallback", &fonts.val));
-    }
-    if let Some(ref ft) = lods.failed_text {
-        let retry_w = (measure_text_width(painter, "Retry", &fonts.label) + 16.0).max(44.0);
-        add(measure_text_width(painter, ft, &fonts.val) + 4.0 + retry_w);
-    }
-    if let Some(ref lt) = lods.loading_text {
-        add(measure_text_width(painter, lt, &fonts.val));
-    }
-    if report.focus_active {
-        add(64.0);
-    }
-    if lods.show_slices {
-        add(measure_lod_group(
-            painter,
-            "Slices",
-            &lods.slice_metrics,
-            fonts,
-        ));
-    }
-    if lods.show_3d {
-        add(measure_lod_group(
-            painter,
-            lods.vol_head,
-            &lods.vol_metrics,
-            fonts,
-        ));
-    }
-    if lods.show_seg {
-        let mut gw = measure_lod_group(painter, "Seg", &lods.seg_metrics, fonts);
-        if report.seg_updating {
-            gw += 4.0 + measure_text_width(painter, "Updating", &fonts.label);
-        }
-        add(gw);
-    }
-    right_w
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_lod_readouts(
+pub(crate) fn draw_transient_readouts(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     lods: &LodSummary<'_>,
-    report: &FrameReport,
-    is_cpu_fallback: bool,
     pal: &UiPalette,
     fonts: &ReadoutFonts,
     row_h: f32,
@@ -216,25 +272,37 @@ pub(crate) fn draw_lod_readouts(
         *first = false;
     };
 
-    if is_cpu_fallback {
+    if lods.cpu_fallback_w > 0.0 {
         sep(ui, &mut first);
-        ui.label(
-            RichText::new("CPU fallback")
-                .font(fonts.val.clone())
-                .color(pal.warn),
-        )
-        .on_hover_text("Rendering on software adapter");
+        paint_fixed_slot(
+            ui,
+            lods.cpu_fallback_w,
+            row_h,
+            "CPU fallback",
+            &fonts.val,
+            pal.warn,
+            Align2::LEFT_CENTER,
+            "Rendering on software adapter",
+        );
     }
-    if let Some(ref ft) = lods.failed_text {
+    if let Some((ref ft, text_w, retry_w)) = lods.failed_badge {
         sep(ui, &mut first);
         let err_tip = session.last_decode_error().unwrap_or("Brick decode failed");
-        ui.label(RichText::new(ft).font(fonts.val.clone()).color(pal.error))
-            .on_hover_text(err_tip);
+        paint_fixed_slot(
+            ui,
+            text_w,
+            row_h,
+            ft,
+            &fonts.val,
+            pal.error,
+            Align2::LEFT_CENTER,
+            err_tip,
+        );
         ui.add_space(4.0);
         if ui
             .add(
                 egui::Button::new(RichText::new("Retry").size(11.5))
-                    .min_size(Vec2::new(44.0, 22.0)),
+                    .min_size(Vec2::new(retry_w, 22.0)),
             )
             .on_hover_text("Retry failed brick reads")
             .clicked()
@@ -242,17 +310,44 @@ pub(crate) fn draw_lod_readouts(
             session.retry_failed_bricks();
         }
     }
-    if let Some(ref lt) = lods.loading_text {
+    if let Some((ref lt, text_w)) = lods.loading_badge {
         sep(ui, &mut first);
-        ui.label(RichText::new(lt).font(fonts.val.clone()).color(pal.warn))
-            .on_hover_text("Bricks loaded into GPU atlas");
+        paint_fixed_slot(
+            ui,
+            text_w,
+            row_h,
+            lt,
+            &fonts.val,
+            pal.warn,
+            Align2::LEFT_CENTER,
+            "Bricks loaded into GPU atlas",
+        );
     }
+}
+
+pub(crate) fn draw_stable_lod_readouts(
+    ui: &mut egui::Ui,
+    session: &mut ViewerSession,
+    lods: &LodSummary<'_>,
+    report: &FrameReport,
+    pal: &UiPalette,
+    fonts: &ReadoutFonts,
+    row_h: f32,
+) {
+    let mut first = true;
+    let sep = |ui: &mut egui::Ui, first: &mut bool| {
+        if !*first {
+            ui.add_space(8.0);
+        }
+        *first = false;
+    };
+
     if report.focus_active {
         sep(ui, &mut first);
         if ui
             .add(
                 egui::Button::new(RichText::new("Exit Focus").size(11.5))
-                    .min_size(Vec2::new(64.0, 22.0)),
+                    .min_size(Vec2::new(lods.exit_focus_w, 22.0)),
             )
             .on_hover_text("Exit Focus View and restore full volume")
             .clicked()
@@ -266,6 +361,7 @@ pub(crate) fn draw_lod_readouts(
             ui,
             row_h,
             "Slices",
+            lods.slices_head_w,
             pal.text_secondary,
             "2D slice detail level",
             &lods.slice_metrics,
@@ -284,6 +380,7 @@ pub(crate) fn draw_lod_readouts(
             ui,
             row_h,
             lods.vol_head,
+            lods.vol_head_w,
             col,
             "3D volume detail level",
             &lods.vol_metrics,
@@ -297,6 +394,7 @@ pub(crate) fn draw_lod_readouts(
             ui,
             row_h,
             "Seg",
+            lods.seg_head_w,
             pal.text_secondary,
             "Segmentation label detail level",
             &lods.seg_metrics,
@@ -305,25 +403,35 @@ pub(crate) fn draw_lod_readouts(
         );
         if report.seg_updating {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new("Updating")
-                    .font(fonts.label.clone())
-                    .color(pal.warn),
+            paint_fixed_slot(
+                ui,
+                lods.seg_updating_w,
+                row_h,
+                "Updating",
+                &fonts.label,
+                pal.warn,
+                Align2::LEFT_CENTER,
+                "Updating segmentation labels",
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_slice_metrics<'a>(
     report: &FrameReport,
     any_visible: bool,
     slice_shown: &str,
+    first_label_w: f32,
+    shown_label_w: f32,
+    lod_label_w: f32,
     slot_w: f32,
     pal: &UiPalette,
 ) -> Vec<LodMetricSpec<'a>> {
     if !any_visible {
         return vec![LodMetricSpec::new(
             "LOD",
+            lod_label_w,
             "—".to_string(),
             slot_w,
             pal.text_muted,
@@ -333,7 +441,8 @@ fn build_slice_metrics<'a>(
     if report.is_playing {
         vec![
             LodMetricSpec::new(
-                "Playback",
+                "Play",
+                first_label_w,
                 fmt_opt_lod(report.planned_slice_lod),
                 slot_w,
                 pal.text_primary,
@@ -341,6 +450,7 @@ fn build_slice_metrics<'a>(
             ),
             LodMetricSpec::new(
                 "Shown",
+                shown_label_w,
                 slice_shown.to_string(),
                 slot_w,
                 pal.text_primary,
@@ -351,6 +461,7 @@ fn build_slice_metrics<'a>(
         vec![
             LodMetricSpec::new(
                 "Ideal",
+                first_label_w,
                 fmt_opt_lod(report.ideal_slice_lod),
                 slot_w,
                 pal.text_secondary,
@@ -358,6 +469,7 @@ fn build_slice_metrics<'a>(
             ),
             LodMetricSpec::new(
                 "Shown",
+                shown_label_w,
                 slice_shown.to_string(),
                 slot_w,
                 pal.text_primary,
@@ -367,10 +479,15 @@ fn build_slice_metrics<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_volume_metrics<'a>(
     report: &FrameReport,
     any_visible: bool,
     vol_shown: Option<u32>,
+    first_label_w: f32,
+    resident_label_w: f32,
+    shown_label_w: f32,
+    lod_label_w: f32,
     slot_w: f32,
     pal: &UiPalette,
 ) -> Vec<LodMetricSpec<'a>> {
@@ -382,6 +499,7 @@ fn build_volume_metrics<'a>(
     if !any_visible {
         return vec![LodMetricSpec::new(
             "LOD",
+            lod_label_w,
             "—".to_string(),
             slot_w,
             pal.text_muted,
@@ -391,14 +509,24 @@ fn build_volume_metrics<'a>(
     if report.is_playing {
         vec![
             LodMetricSpec::new(
-                "Playback",
+                "Play",
+                first_label_w,
                 fmt_opt_lod(report.planned_volume_lod),
                 slot_w,
                 val_col,
                 "Detail used during playback",
             ),
             LodMetricSpec::new(
+                "Resident",
+                resident_label_w,
+                "—".to_string(),
+                slot_w,
+                pal.text_muted,
+                "Background tail warming pauses during playback",
+            ),
+            LodMetricSpec::new(
                 "Shown",
+                shown_label_w,
                 fmt_opt_lod(vol_shown),
                 slot_w,
                 val_col,
@@ -409,6 +537,7 @@ fn build_volume_metrics<'a>(
         vec![
             LodMetricSpec::new(
                 "Ideal",
+                first_label_w,
                 fmt_opt_lod(report.ideal_volume_lod),
                 slot_w,
                 pal.text_secondary,
@@ -416,6 +545,7 @@ fn build_volume_metrics<'a>(
             ),
             LodMetricSpec::new(
                 "Resident",
+                resident_label_w,
                 fmt_opt_lod(report.resident_volume_lod),
                 slot_w,
                 pal.text_secondary,
@@ -423,6 +553,7 @@ fn build_volume_metrics<'a>(
             ),
             LodMetricSpec::new(
                 "Shown",
+                shown_label_w,
                 fmt_opt_lod(vol_shown),
                 slot_w,
                 val_col,
@@ -432,18 +563,13 @@ fn build_volume_metrics<'a>(
     }
 }
 
-fn measure_lod_group(
-    painter: &egui::Painter,
-    heading: &str,
-    metrics: &[LodMetricSpec<'_>],
-    fonts: &ReadoutFonts,
-) -> f32 {
-    let mut w = measure_text_width(painter, heading, &fonts.bold) + 5.0;
+fn measure_lod_group(heading_w: f32, metrics: &[LodMetricSpec<'_>]) -> f32 {
+    let mut w = heading_w + 5.0;
     for (i, m) in metrics.iter().enumerate() {
         if i > 0 {
             w += 4.0;
         }
-        w += measure_text_width(painter, m.label, &fonts.label) + 2.5 + m.slot_w;
+        w += m.label_w + 2.5 + m.slot_w;
     }
     w
 }
@@ -453,29 +579,38 @@ fn draw_lod_group(
     ui: &mut egui::Ui,
     row_h: f32,
     heading: &str,
+    heading_w: f32,
     heading_color: Color32,
     heading_tip: &str,
     metrics: &[LodMetricSpec<'_>],
     fonts: &ReadoutFonts,
     label_color: Color32,
 ) {
-    ui.label(
-        RichText::new(heading)
-            .font(fonts.bold.clone())
-            .color(heading_color),
-    )
-    .on_hover_text(heading_tip);
+    paint_fixed_slot(
+        ui,
+        heading_w,
+        row_h,
+        heading,
+        &fonts.bold,
+        heading_color,
+        Align2::LEFT_CENTER,
+        heading_tip,
+    );
     ui.add_space(5.0);
     for (i, m) in metrics.iter().enumerate() {
         if i > 0 {
             ui.add_space(4.0);
         }
-        ui.label(
-            RichText::new(m.label)
-                .font(fonts.label.clone())
-                .color(label_color),
-        )
-        .on_hover_text(m.tooltip);
+        paint_fixed_slot(
+            ui,
+            m.label_w,
+            row_h,
+            m.label,
+            &fonts.label,
+            label_color,
+            Align2::RIGHT_CENTER,
+            m.tooltip,
+        );
         ui.add_space(2.5);
         paint_fixed_slot(
             ui,

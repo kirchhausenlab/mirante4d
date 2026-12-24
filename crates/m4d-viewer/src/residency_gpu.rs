@@ -462,4 +462,24 @@ impl ResidencyManager {
         }
         count
     }
+
+    pub(crate) fn has_uploadable_horizon_work(
+        &self,
+        renderer: &VolumeRenderer,
+        current: &FrameBrickPlan,
+        horizon: &[FrameBrickPlan],
+    ) -> bool {
+        if horizon.is_empty() {
+            return false;
+        }
+        let current_targets = current.target_bricks_dedup();
+        let gpu_count = self.compute_gpu_horizon_count(
+            renderer.atlas().layout().capacity(),
+            &current_targets,
+            horizon,
+        );
+        horizon[..gpu_count]
+            .iter()
+            .any(|hp| self.has_uploadable_plan_bricks(renderer, hp))
+    }
 }

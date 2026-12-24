@@ -1,26 +1,31 @@
 use crate::compile::collect_slice_bricks;
 use crate::focus::level_brick_range_for_bounds;
-use m4d_format::{BrickKey, BrickRecord, Manifest, PackageReader, dataset_physical_extent};
+use m4d_format::{
+    BrickKey, BrickRecord, IntensityType, Manifest, PackageReader, dataset_physical_extent,
+};
 use m4d_render::{CameraView, ClipBounds, Projection, SlicePlane};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy)]
-pub struct SliceLodOptions {
-    pub timepoint: u32,
-    pub atlas_slot_capacity: usize,
-    pub show_3d: bool,
-    pub is_playing: bool,
-    pub horizon_frames: usize,
+pub(crate) fn cadence_brick_cap(intensity_type: IntensityType) -> usize {
+    match intensity_type {
+        IntensityType::U8 => 240,
+        IntensityType::U16 => 160,
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct VolumeLodOptions {
-    pub atlas_slot_capacity: usize,
-    pub timepoint: u32,
-    pub is_playing: bool,
-    pub quality_preference: bool,
-    pub horizon_frames: usize,
-    pub previous_lod: Option<u32>,
+pub(crate) fn frame_slot_budget(
+    intensity_type: IntensityType,
+    atlas_slot_capacity: usize,
+    is_playing: bool,
+    quality_preference: bool,
+    horizon_frames: usize,
+) -> usize {
+    if is_playing && !quality_preference {
+        let vram_per_frame = ((atlas_slot_capacity * 9) / 10) / horizon_frames.max(2);
+        vram_per_frame.min(cadence_brick_cap(intensity_type)).max(1)
+    } else {
+        atlas_slot_capacity.max(1)
+    }
 }
 
 pub(crate) struct SharedSliceSelection {
@@ -112,11 +117,13 @@ pub(crate) fn choose_shared_slice_lod(
         };
     }
 
-    let total_budget = if opts.is_playing && !opts.quality_preference {
-        (((opts.atlas_slot_capacity * 9) / 10) / opts.horizon_frames.max(2)).max(1)
-    } else {
-        opts.atlas_slot_capacity.max(1)
-    };
+    let total_budget = frame_slot_budget(
+        manifest.intensity_type,
+        opts.atlas_slot_capacity,
+        opts.is_playing,
+        opts.quality_preference,
+        opts.horizon_frames,
+    );
     let coarsest_3d_base = if opts.show_3d {
         opts.non_const_per_lod
             .get(max_lod as usize)
@@ -138,6 +145,7 @@ pub(crate) fn choose_shared_slice_lod(
     for lod in ideal..=max_lod {
         let mut per_plane_bricks = Vec::with_capacity(planes.len());
         let mut unique_non_const_keys = HashSet::new();
+        let mut exceeded = false;
         for plane in planes {
             let mut bricks = Vec::new();
             collect_slice_bricks(
@@ -154,9 +162,22 @@ pub(crate) fn choose_shared_slice_lod(
                     .is_ok_and(BrickRecord::needs_atlas_slot)
                 {
                     unique_non_const_keys.insert(k);
+                    if lod < max_lod
+                        && unique_non_const_keys.len().saturating_add(coarsest_3d_base)
+                            > total_budget
+                    {
+                        exceeded = true;
+                        break;
+                    }
                 }
             }
+            if exceeded {
+                break;
+            }
             per_plane_bricks.push(bricks);
+        }
+        if exceeded {
+            continue;
         }
 
         let min_3d_extra = if opts.show_3d {
@@ -202,41 +223,6 @@ pub(crate) fn choose_shared_slice_lod(
     }
 }
 
-pub fn choose_slice_lod(
-    reader: &PackageReader,
-    plane: &SlicePlane,
-    visible_channels: &[u32],
-    opts: SliceLodOptions,
-) -> u32 {
-    let manifest = reader.manifest();
-    let max_lod = manifest.levels.len().saturating_sub(1);
-    let mut counts = vec![0usize; manifest.levels.len()];
-    if opts.show_3d && !visible_channels.is_empty() && !counts.is_empty() {
-        counts[max_lod] =
-            reader.count_non_constant_bricks(opts.timepoint, max_lod as u32, visible_channels);
-    }
-    let sel = choose_shared_slice_lod(
-        reader,
-        &[*plane],
-        visible_channels,
-        &SharedSliceOptions {
-            timepoint: opts.timepoint,
-            atlas_slot_capacity: opts.atlas_slot_capacity,
-            show_3d: opts.show_3d,
-            is_playing: opts.is_playing,
-            quality_preference: !opts.is_playing,
-            horizon_frames: opts.horizon_frames,
-            non_const_per_lod: &counts,
-            focus_bounds: None,
-        },
-    );
-    sel.lod
-}
-
-pub fn choose_coarse_base_lod(manifest: &Manifest, visible_channels: usize) -> u32 {
-    choose_coarse_base_lod_for_budget(manifest, visible_channels, usize::MAX)
-}
-
 pub(crate) fn choose_coarse_base_lod_for_budget(
     manifest: &Manifest,
     visible_channels: usize,
@@ -280,25 +266,6 @@ pub fn choose_resident_tail_floor_with_counts(
     floor
 }
 
-pub fn choose_volume_lod(
-    reader: &PackageReader,
-    view: &CameraView,
-    visible_channels: &[u32],
-    opts: VolumeLodOptions,
-) -> u32 {
-    let manifest = reader.manifest();
-    let counts: Vec<usize> = (0..manifest.levels.len())
-        .map(|lod| {
-            if visible_channels.is_empty() {
-                0
-            } else {
-                reader.count_non_constant_bricks(opts.timepoint, lod as u32, visible_channels)
-            }
-        })
-        .collect();
-    choose_volume_lod_for_views(manifest, &counts, &[view], opts, None)
-}
-
 pub(crate) fn compute_extra_3d_per_lod(
     manifest: &Manifest,
     base_non_const_per_lod: &[usize],
@@ -330,6 +297,7 @@ pub(crate) fn compute_extra_3d_per_lod(
 }
 
 pub(crate) fn leftover_3d_slot_budget(
+    intensity_type: IntensityType,
     atlas_slot_capacity: usize,
     slice_slots: usize,
     min_3d_extra: usize,
@@ -338,8 +306,17 @@ pub(crate) fn leftover_3d_slot_budget(
     horizon_frames: usize,
 ) -> usize {
     if is_playing && !quality_preference {
-        let frame_total = ((atlas_slot_capacity * 9) / 10) / horizon_frames.max(2);
-        return frame_total.saturating_sub(slice_slots).min(160);
+        let frame_total = frame_slot_budget(
+            intensity_type,
+            atlas_slot_capacity,
+            true,
+            false,
+            horizon_frames,
+        );
+        return frame_total.saturating_sub(slice_slots);
+    }
+    if is_playing {
+        return atlas_slot_capacity.saturating_sub(slice_slots);
     }
     let soft_total = ((atlas_slot_capacity * 9) / 10).max(1);
     let total_budget = if slice_slots.saturating_add(min_3d_extra) > soft_total {
@@ -408,28 +385,6 @@ fn view_world_per_px(
             w_per_px.min(h_per_px)
         }
     }
-}
-
-pub(crate) fn choose_volume_lod_for_views(
-    manifest: &Manifest,
-    non_const_per_lod: &[usize],
-    views: &[&CameraView],
-    opts: VolumeLodOptions,
-    focus_bounds: Option<ClipBounds>,
-) -> u32 {
-    let usable_slots = if opts.is_playing && !opts.quality_preference {
-        (((opts.atlas_slot_capacity * 3) / 4) / opts.horizon_frames.max(2)).clamp(1, 160)
-    } else {
-        ((opts.atlas_slot_capacity * 9) / 10).max(1)
-    };
-    choose_volume_lod_for_views_with_budget(
-        manifest,
-        non_const_per_lod,
-        views,
-        usable_slots,
-        opts.previous_lod,
-        focus_bounds,
-    )
 }
 
 fn target_volume_vox_per_px(

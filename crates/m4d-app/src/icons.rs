@@ -84,34 +84,43 @@ pub fn icon_button(
     resp.on_hover_text(tooltip)
 }
 
-pub fn toolbar_icon_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    size: f32,
-    selected: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let sense = if enabled {
+pub struct IconButtonSpec<'a> {
+    pub icon: Icon,
+    pub size: f32,
+    pub selected: bool,
+    pub enabled: bool,
+    pub accessible_label: &'a str,
+    pub tooltip: &'a str,
+    pub accent: Option<Color32>,
+}
+
+pub fn toolbar_icon_button_styled(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>) -> egui::Response {
+    let sense = if spec.enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(spec.size), sense);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.accessible_label)
+    });
 
     if ui.is_rect_visible(rect) {
         let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if selected {
+        let bg = if spec.selected {
             pal.highlight
-        } else if enabled && resp.hovered() {
+        } else if spec.enabled && resp.hovered() {
             pal.control_hover
         } else {
             pal.control
         };
-        let border_col = if selected {
+        let border_col = if spec.enabled
+            && let Some(col) = spec.accent
+        {
+            col
+        } else if spec.selected {
             pal.indicator
-        } else if enabled && resp.hovered() {
+        } else if spec.enabled && resp.hovered() {
             pal.border_strong
         } else {
             pal.border
@@ -124,18 +133,42 @@ pub fn toolbar_icon_button(
             StrokeKind::Inside,
         );
 
-        let fg = if !enabled {
+        let fg = if !spec.enabled {
             pal.text_muted.gamma_multiply(0.5)
-        } else if selected || resp.hovered() {
+        } else if let Some(col) = spec.accent {
+            col
+        } else if spec.selected || resp.hovered() {
             pal.text_primary
         } else {
             pal.text_secondary
         };
-        let icon_rect = rect.shrink((size * 0.24).max(4.0));
-        paint_icon(ui.painter(), icon_rect, icon, fg);
+        let icon_rect = rect.shrink((spec.size * 0.24).max(4.0));
+        paint_icon(ui.painter(), icon_rect, spec.icon, fg);
     }
 
-    resp.on_hover_text(tooltip)
+    resp.on_hover_text(spec.tooltip)
+}
+
+pub fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    toolbar_icon_button_styled(
+        ui,
+        &IconButtonSpec {
+            icon,
+            size,
+            selected,
+            enabled,
+            accessible_label: tooltip,
+            tooltip,
+            accent: None,
+        },
+    )
 }
 
 pub fn overlay_icon_button(

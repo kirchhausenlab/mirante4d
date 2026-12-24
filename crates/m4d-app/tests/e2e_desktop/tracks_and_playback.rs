@@ -277,3 +277,132 @@ fn playback_forward_reverse_wrap_layout_switch_hidden_stop_keyboard_and_lod_refi
         .count();
     assert!(lit > 500);
 }
+
+#[test]
+fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = m4d_testkit::packages::build_4d_2lod_multibrick_pkg(dir.path());
+
+    for (win_w, win_h) in [(1280u32, 800u32), (1600u32, 900u32)] {
+        let mut app = E2eApp::new(win_w, win_h);
+        app.open_package(&pkg);
+        app.settle(30);
+
+        let mouse_idle = app.find_exact_text("Mouse").expect("Mouse heading");
+        let fwd_idle = app.find_accessible("Forward").expect("Forward button");
+        let slices_idle = app.find_exact_text("Slices").expect("Slices heading");
+        let vol3d_idle = app.find_exact_text("3D").expect("3D heading");
+
+        let assert_stable = |app: &E2eApp, ctx: &str| {
+            let joined = app.all_text_joined();
+            assert!(
+                !joined.contains("Preparing") && !joined.contains("Delayed"),
+                "{ctx} ({win_w}x{win_h}): Preparing/Delayed text must never appear in readouts bar"
+            );
+            let m = app.find_exact_text("Mouse").expect("Mouse");
+            let d = app
+                .find_accessible("Forward")
+                .or_else(|| app.find_accessible("Reverse"))
+                .expect("direction button");
+            let s = app.find_exact_text("Slices").expect("Slices");
+            let v = app.find_exact_text("3D").expect("3D");
+            assert!(
+                (m.left() - mouse_idle.left()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): Mouse shifted {} -> {}",
+                mouse_idle.left(),
+                m.left()
+            );
+            assert!(
+                (d.left() - fwd_idle.left()).abs() < 0.5
+                    && (d.width() - fwd_idle.width()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): direction button shifted {:?} -> {:?}",
+                fwd_idle,
+                d
+            );
+            assert!(
+                (s.left() - slices_idle.left()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): Slices shifted {} -> {}",
+                slices_idle.left(),
+                s.left()
+            );
+            assert!(
+                (v.left() - vol3d_idle.left()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): 3D shifted {} -> {}",
+                vol3d_idle.left(),
+                v.left()
+            );
+        };
+
+        app.click_exact_text("Forward");
+        app.step();
+        assert_stable(&app, "after toggling Reverse");
+        app.click_exact_text("Reverse");
+        app.step();
+        assert_stable(&app, "after toggling Forward");
+
+        app.step_events(
+            vec![egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(
+            app.find_accessible("Stop").is_some() && app.find_accessible("Play").is_none(),
+            "Spacebar play must update Play->Stop on the exact same frame with zero lag"
+        );
+        assert_stable(&app, "immediate Spacebar Preparing");
+
+        let mut saw_loading = false;
+        let mut saw_advancing = false;
+        for _ in 0..80 {
+            app.step();
+            if app.find_text_containing("Loading ").is_some() {
+                saw_loading = true;
+                assert_stable(&app, "during Loading X/Y");
+            }
+            if app.app.session().unwrap().playback().phase() == PlaybackPhase::Advancing {
+                saw_advancing = true;
+                assert_stable(&app, "while Advancing");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_advancing);
+
+        app.step_events(
+            vec![egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(
+            app.find_accessible("Play").is_some() && app.find_accessible("Stop").is_none(),
+            "Spacebar stop must update Stop->Play on the exact same frame with zero lag"
+        );
+        assert_stable(&app, "immediate Spacebar Stopped");
+
+        app.app.close_package();
+        app.step();
+        app.app.open_package(app.gpu, &pkg).unwrap();
+        for _ in 0..30 {
+            app.step();
+            if app.find_text_containing("Loading ").is_some() {
+                saw_loading = true;
+                assert_stable(&app, "fresh open Loading X/Y");
+                break;
+            }
+        }
+        assert!(
+            saw_loading,
+            "test must observe Loading X/Y badge at {win_w}x{win_h}"
+        );
+    }
+}

@@ -46,7 +46,11 @@ impl ViewerSession {
         let prefetch_t = self
             .playback
             .prefetch_timepoints(self.state.timepoint, self.state.timepoint_count);
-        let horizon_frames = 1 + prefetch_t.len();
+        let budget_horizon_frames = if is_playing {
+            (1 + self.playback.cache_ahead() as usize).min(self.state.timepoint_count as usize)
+        } else {
+            1
+        };
 
         let current_plan = compile_frame_plan_cached(
             &self.reader,
@@ -56,7 +60,7 @@ impl ViewerSession {
                 atlas_slot_capacity: atlas_capacity,
                 is_playing,
                 quality_preference: quality_pref,
-                horizon_frames,
+                horizon_frames: budget_horizon_frames,
                 timepoint: self.state.timepoint,
                 previous_volume_lod: self.last_target_volume_lod,
             },
@@ -77,7 +81,7 @@ impl ViewerSession {
                         atlas_slot_capacity: atlas_capacity,
                         is_playing,
                         quality_preference: quality_pref,
-                        horizon_frames,
+                        horizon_frames: budget_horizon_frames,
                         timepoint: pt,
                         previous_volume_lod: self.last_target_volume_lod,
                     },
@@ -98,6 +102,7 @@ impl ViewerSession {
         );
 
         let mut timepoint_advanced = false;
+        let mut post_advance_gpu_horizon_work = false;
         if is_playing
             && !self.annotations.has_active_seg_stroke()
             && let Some(next_t) = self.playback.advance_ready(
@@ -111,7 +116,8 @@ impl ViewerSession {
         {
             timepoint_advanced = true;
             self.state.timepoint = next_t;
-            if let Some(next_plan) = horizon_plans.first().filter(|p| p.timepoint == next_t) {
+            let next_plan_ref = horizon_plans.first().filter(|p| p.timepoint == next_t);
+            if let Some(next_plan) = next_plan_ref {
                 pub_report = self.residency.try_publish_staged_plan(
                     gpu,
                     renderer,
@@ -123,6 +129,7 @@ impl ViewerSession {
             let next_prefetch = self
                 .playback
                 .prefetch_timepoints(self.state.timepoint, self.state.timepoint_count);
+            let mut tail_plan_opt = None;
             if let Some(&tail_t) = next_prefetch.last() {
                 let tail_plan = compile_frame_plan(
                     &self.reader,
@@ -132,12 +139,30 @@ impl ViewerSession {
                         atlas_slot_capacity: atlas_capacity,
                         is_playing: true,
                         quality_preference: quality_pref,
-                        horizon_frames: 1 + next_prefetch.len(),
+                        horizon_frames: budget_horizon_frames,
                         timepoint: tail_t,
                         previous_volume_lod: self.last_target_volume_lod,
                     },
                 );
                 self.residency.submit_plans(&tail_plan, &[]);
+                tail_plan_opt = Some(tail_plan);
+            }
+            if let Some(next_plan) = next_plan_ref
+                && pub_report.displayed_timepoint == self.state.timepoint
+                && pub_report.has_published
+                && !pub_report.target_stalled
+            {
+                let mut post_horizon: Vec<FrameBrickPlan> = horizon_plans[1..].to_vec();
+                if let Some(tail_plan) = tail_plan_opt
+                    && !post_horizon
+                        .iter()
+                        .any(|p| p.timepoint == tail_plan.timepoint)
+                {
+                    post_horizon.push(tail_plan);
+                }
+                post_advance_gpu_horizon_work =
+                    self.residency
+                        .has_uploadable_horizon_work(renderer, next_plan, &post_horizon);
             }
             self.state.mark_all_dirty();
         }
@@ -336,6 +361,7 @@ impl ViewerSession {
             || (pub_report.tail_warming && !self.state.is_interacting);
 
         let immediate_repaint = pub_report.more_gpu_work_ready
+            || post_advance_gpu_horizon_work
             || (timepoint_advanced && pub_report.displayed_timepoint != self.state.timepoint)
             || any_visible_dirty
             || (show_3d && !panel_held[vol_idx] && self.state.hover_dirty_3d)

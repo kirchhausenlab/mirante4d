@@ -358,47 +358,6 @@ impl ViewerSession {
                 | ViewerCommand::PairPanelWith3D(_)
                 | ViewerCommand::FlipFourPanel
         );
-        let demand_changing = layout_cmd
-            || matches!(
-                cmd,
-                ViewerCommand::SetChannelVisible { .. }
-                    | ViewerCommand::SetFocusRoiActive(_)
-                    | ViewerCommand::ClearFocusRoi
-                    | ViewerCommand::PanSlice { .. }
-                    | ViewerCommand::RotateSliceOblique { .. }
-                    | ViewerCommand::ZoomSlice { .. }
-                    | ViewerCommand::ScrollSliceDepth { .. }
-                    | ViewerCommand::MoveSliceLocal { .. }
-                    | ViewerCommand::CenterSlicesOn(_)
-                    | ViewerCommand::SetSliceCursor(_)
-                    | ViewerCommand::ResetSlices
-                    | ViewerCommand::Orbit3D { .. }
-                    | ViewerCommand::Roll3D(_)
-                    | ViewerCommand::Pan3D { .. }
-                    | ViewerCommand::Zoom3D { .. }
-                    | ViewerCommand::MoveCameraLocal { .. }
-                    | ViewerCommand::Center3DOn(_)
-                    | ViewerCommand::Snap3DAxis(_)
-                    | ViewerCommand::ResetCamera
-                    | ViewerCommand::ResetViewAll
-                    | ViewerCommand::SetProjectionOrtho(_)
-                    | ViewerCommand::SetClipBounds(_)
-                    | ViewerCommand::ResetClipBounds
-                    | ViewerCommand::SetShowSlicePlanes3D(_)
-                    | ViewerCommand::SetResolutionScale(_)
-            )
-            || (self.state.focus_roi.active
-                && (matches!(
-                    cmd,
-                    ViewerCommand::SetFocusRoiBounds(_)
-                        | ViewerCommand::PlaceFocusRoiAt { .. }
-                        | ViewerCommand::CopyClipToFocusRoi
-                ) || (matches!(
-                    cmd,
-                    ViewerCommand::CommitFocusRoiBounds
-                        | ViewerCommand::SetFocusRoiEditing(false)
-                        | ViewerCommand::ToggleMeasurement
-                ) && self.state.focus_roi.draft_bounds.is_some())));
         if let ViewerCommand::SetChannelWindow { ch, .. } = cmd
             && let Some(slot) = self.auto_contrast_stage.get_mut(ch)
         {
@@ -428,7 +387,7 @@ impl ViewerSession {
         if effects.timepoint_changed {
             self.residency.cancel_stale_requests();
             self.playback.reprepare();
-        } else if demand_changing || effects.vram_budget_changed || effects.ram_budget_changed {
+        } else if effects.vram_budget_changed || effects.ram_budget_changed {
             self.playback.reprepare();
         }
         if effects.ram_budget_changed {

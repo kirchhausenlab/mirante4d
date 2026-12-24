@@ -361,6 +361,7 @@ pub fn compile_frame_plan_cached(
         );
         let min_3d_extra = extra_3d.last().copied().unwrap_or(0);
         let usable_for_3d = leftover_3d_slot_budget(
+            manifest.intensity_type,
             atlas_slot_capacity,
             slice_non_const_slots,
             min_3d_extra,

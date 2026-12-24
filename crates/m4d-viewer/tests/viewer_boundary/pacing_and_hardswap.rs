@@ -505,6 +505,164 @@ fn single_timepoint_retry_failed_bricks_recovers_after_shard_restored() {
 }
 
 #[test]
+fn ram_cached_horizon_uploads_immediately_after_advance_and_hardswap_renders_before_skipping() {
+    let dir = tempdir().unwrap();
+    let gpu = shared_gpu();
+    let brick_bytes = IntensityType::U8.payload_bytes() as u64;
+    let tiny_vram = brick_bytes * 16;
+    let probe = VolumeRenderer::new(gpu, IntensityType::U8, tiny_vram).unwrap();
+    let cap = probe.atlas().layout().capacity();
+    drop(probe);
+    assert!(cap >= 8, "unexpected atlas capacity {cap}");
+
+    let bricks_part_a = ((cap * 2) / 5).max(1) as u32;
+    assert!((bricks_part_a as usize) * 2 <= (cap * 9) / 10);
+    assert!((bricks_part_a as usize) * 3 > (cap * 9) / 10);
+    let pkg_a = build_single_level_multibrick_pkg(dir.path(), "ram_horizon_a", 4, bricks_part_a);
+    let budgets = MemoryBudgets {
+        ram_bytes: 256 * 1024 * 1024,
+        vram_bytes: tiny_vram,
+    };
+    let mut sess_a = ViewerSession::open(&pkg_a, budgets).unwrap();
+    sess_a.dispatch(ViewerCommand::SetLayout(LayoutMode::Volume3D));
+    let mut ren_a = VolumeRenderer::new(gpu, IntensityType::U8, tiny_vram).unwrap();
+    let t_xy = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 128, 128, true).unwrap();
+    let trefs = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let vps = PanelViewports {
+        xy: [64, 64],
+        xz: [64, 64],
+        yz: [64, 64],
+        vol3d: [128, 128],
+    };
+
+    let mut now = Instant::now();
+    sess_a.playback_mut().set_cache_ahead(2);
+    sess_a.playback_mut().set_fps(10.0, 0, now);
+    sess_a.playback_mut().play(0, now);
+    let mut warm_a = false;
+    for _ in 0..120 {
+        let rep =
+            sess_a.update_and_render(gpu, &mut ren_a, trefs, vps, now, Duration::from_millis(50));
+        if rep.playback_phase == PlaybackPhase::Advancing
+            && rep.residency.in_flight == 0
+            && !rep.immediate_repaint
+            && !rep.residency_pending
+        {
+            warm_a = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(warm_a, "part A must settle into Advancing with t=2 in RAM");
+
+    now += Duration::from_millis(120);
+    let adv_rep =
+        sess_a.update_and_render(gpu, &mut ren_a, trefs, vps, now, Duration::from_millis(50));
+    assert_eq!(sess_a.state().timepoint, 1);
+    assert_eq!(adv_rep.displayed_timepoint, 1);
+    assert!(
+        adv_rep.immediate_repaint,
+        "advancing when RAM-cached t=2 fits GPU horizon must schedule immediate upload tick instead of sleeping"
+    );
+
+    let mut settled_after = false;
+    for _ in 0..40 {
+        let rep =
+            sess_a.update_and_render(gpu, &mut ren_a, trefs, vps, now, Duration::from_millis(50));
+        if !rep.immediate_repaint && !rep.residency_pending {
+            settled_after = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        settled_after,
+        "after staging RAM-cached horizon frame t=2, playback must sleep with zero Mailbox spin"
+    );
+    sess_a.close_clean();
+
+    let pkg_b = build_single_level_multibrick_pkg(dir.path(), "hardswap_noskip_b", 3, cap as u32);
+    let mut sess_b = ViewerSession::open(&pkg_b, budgets).unwrap();
+    sess_b.dispatch(ViewerCommand::SetLayout(LayoutMode::Volume3D));
+    let mut ren_b = VolumeRenderer::new(gpu, IntensityType::U8, tiny_vram).unwrap();
+    let mut now_b = Instant::now();
+    sess_b.playback_mut().set_cache_ahead(1);
+    sess_b.playback_mut().set_fps(10.0, 0, now_b);
+    sess_b.playback_mut().play(0, now_b);
+    let mut warm_b = false;
+    for _ in 0..120 {
+        let rep = sess_b.update_and_render(
+            gpu,
+            &mut ren_b,
+            trefs,
+            vps,
+            now_b,
+            Duration::from_millis(50),
+        );
+        if rep.playback_phase == PlaybackPhase::Advancing && rep.residency.in_flight == 0 {
+            warm_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(warm_b);
+
+    now_b += Duration::from_millis(120);
+    let rep_start_t1 =
+        sess_b.update_and_render(gpu, &mut ren_b, trefs, vps, now_b, Duration::from_nanos(1));
+    assert_eq!(sess_b.state().timepoint, 1);
+    assert_eq!(rep_start_t1.displayed_timepoint, 0);
+
+    let mut committed_t1_rendered = false;
+    for _ in 0..200 {
+        now_b += Duration::from_millis(25);
+        let rep =
+            sess_b.update_and_render(gpu, &mut ren_b, trefs, vps, now_b, Duration::from_nanos(1));
+        if rep.has_published && rep.displayed_timepoint == 1 {
+            assert_eq!(
+                sess_b.state().timepoint,
+                1,
+                "t=1 must not be skipped on the exact tick it first publishes"
+            );
+            assert!(
+                rep.rendered_panels[PanelKind::Volume3D.index()],
+                "t=1 must render to the 3D panel before playback advances to t=2"
+            );
+            committed_t1_rendered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(committed_t1_rendered);
+
+    let mut advanced_to_t2 = false;
+    for _ in 0..60 {
+        now_b += Duration::from_millis(120);
+        let rep = sess_b.update_and_render(
+            gpu,
+            &mut ren_b,
+            trefs,
+            vps,
+            now_b,
+            Duration::from_millis(50),
+        );
+        if sess_b.state().timepoint == 2 && rep.displayed_timepoint == 2 && rep.has_published {
+            advanced_to_t2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        advanced_to_t2,
+        "last_settled must not deadlock playback after committing t=1"
+    );
+    sess_b.close_clean();
+}
+
+#[test]
 fn undo_tracks_reconciles_selection_blocks_during_drag_and_seg_commit_error_resyncs() {
     let dir = tempdir().unwrap();
     let pkg = build_4d_series_pkg(dir.path(), 2);

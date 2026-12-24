@@ -1,6 +1,6 @@
-use crate::icons::{Icon, toolbar_icon_button};
+use crate::icons::{Icon, IconButtonSpec, toolbar_icon_button, toolbar_icon_button_styled};
 use crate::intensity_window::{format_compact_number, integer_reserve, physical_coord_reserve};
-use crate::lod_readouts::{build_lod_summary, draw_lod_readouts, measure_lod_readouts};
+use crate::lod_readouts::{build_lod_summary, draw_stable_lod_readouts, draw_transient_readouts};
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_bar::measure_text_width;
 use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
@@ -47,28 +47,48 @@ pub fn show_readouts_bar(
     } else {
         0.0
     };
-    let playback_phase = match report.playback_phase {
-        PlaybackPhase::Preparing => Some("Preparing"),
-        PlaybackPhase::Delayed => Some("Delayed"),
-        PlaybackPhase::Stopped | PlaybackPhase::Advancing => None,
+    let dir_btn_w = if t_count > 1 {
+        (measure_text_width(painter, "Forward", &fonts.label).max(measure_text_width(
+            painter,
+            "Reverse",
+            &fonts.label,
+        )) + 16.0)
+            .ceil()
+            .max(58.0)
+    } else {
+        0.0
     };
 
     let (axis_readouts, has_hover_inside, hovered_label) =
         build_mouse_readouts(painter, session, &fonts.val);
-    let lods = build_lod_summary(painter, session, report, any_visible, &fonts, &pal);
+    let lods = build_lod_summary(
+        painter,
+        session,
+        report,
+        any_visible,
+        is_cpu_fallback,
+        &fonts,
+        &pal,
+    );
+
+    const DIV_W: f32 = 10.0;
+    const EDGE_PAD: f32 = 6.0;
+    const GROUP_GAP: f32 = 8.0;
 
     let left_w = measure_left_width(
         painter,
         t_count,
         counter_w,
-        playback_phase,
+        dir_btn_w,
         &axis_readouts,
         hovered_label.as_deref(),
         &fonts,
     );
-    let right_w = measure_lod_readouts(painter, &lods, report, is_cpu_fallback, &fonts);
-    let spacer_w = (avail_w - left_w - right_w - 6.0).max(0.0);
-    let overflows = avail_w < left_w + right_w + 10.0;
+    let base_overflows = avail_w < left_w + DIV_W + lods.stable_right_w + EDGE_PAD;
+    let base_spacer = (avail_w - left_w - lods.stable_right_w - EDGE_PAD).max(0.0);
+    let transient_in_gap = !base_overflows
+        && lods.transient_w > 0.0
+        && base_spacer >= lods.transient_w + GROUP_GAP + DIV_W;
 
     let prev_floating = ui.spacing().scroll.floating;
     ui.spacing_mut().scroll.floating = true;
@@ -90,8 +110,8 @@ pub fn show_readouts_bar(
                         cur_t,
                         t_count,
                         counter_w,
+                        dir_btn_w,
                         any_visible,
-                        playback_phase,
                         now,
                     );
                     draw_bar_divider(ui, row_h, pal.border);
@@ -107,22 +127,22 @@ pub fn show_readouts_bar(
                     hovered_label.as_deref(),
                 );
 
-                if overflows {
+                if base_overflows {
                     draw_bar_divider(ui, row_h, pal.border);
-                } else if spacer_w > 0.0 {
-                    ui.add_space(spacer_w);
+                } else if transient_in_gap {
+                    ui.add_space(base_spacer - lods.transient_w - GROUP_GAP);
+                    draw_transient_readouts(ui, session, &lods, &pal, &fonts, row_h);
+                    ui.add_space(GROUP_GAP);
+                } else if base_spacer > 0.0 {
+                    ui.add_space(base_spacer);
                 }
 
-                draw_lod_readouts(
-                    ui,
-                    session,
-                    &lods,
-                    report,
-                    is_cpu_fallback,
-                    &pal,
-                    &fonts,
-                    row_h,
-                );
+                draw_stable_lod_readouts(ui, session, &lods, report, &pal, &fonts, row_h);
+
+                if lods.transient_w > 0.0 && !transient_in_gap {
+                    ui.add_space(GROUP_GAP);
+                    draw_transient_readouts(ui, session, &lods, &pal, &fonts, row_h);
+                }
             });
         });
     ui.spacing_mut().scroll.floating = prev_floating;
@@ -132,18 +152,14 @@ fn measure_left_width(
     painter: &egui::Painter,
     t_count: u32,
     counter_w: f32,
-    playback_phase: Option<&str>,
+    dir_btn_w: f32,
     axis_readouts: &[AxisReadout],
     hovered_label: Option<&str>,
     fonts: &ReadoutFonts,
 ) -> f32 {
     let mut w = 0.0f32;
     if t_count > 1 {
-        w += 24.0 + 3.0 + 24.0 + 3.0 + 24.0 + 4.0 + 88.0 + 4.0 + counter_w + 4.0 + 58.0;
-        if let Some(s) = playback_phase {
-            w += 5.0 + measure_text_width(painter, s, &fonts.label);
-        }
-        w += 10.0;
+        w += 24.0 + 3.0 + 24.0 + 3.0 + 24.0 + 4.0 + 88.0 + 4.0 + counter_w + 4.0 + dir_btn_w + 10.0;
     }
     w += measure_text_width(painter, "Mouse", &fonts.bold) + 5.0;
     for (i, ax) in axis_readouts.iter().enumerate() {
@@ -263,26 +279,40 @@ fn draw_playback_controls(
     cur_t: u32,
     t_count: u32,
     counter_w: f32,
+    dir_btn_w: f32,
     any_visible: bool,
-    playback_phase: Option<&str>,
     now: Instant,
 ) {
-    let playing = session.playback().is_playing();
+    let live_phase = session.playback().phase();
+    let playing = live_phase != PlaybackPhase::Stopped;
     if toolbar_icon_button(ui, Icon::SkipBack, 24.0, false, !playing, "Previous frame").clicked() {
         session.dispatch(ViewerCommand::StepTimepoint(-1));
         let next_t = session.state().timepoint;
         session.playback_mut().on_manual_seek(next_t, now);
     }
     ui.add_space(3.0);
-    let play_icon = if playing { Icon::Stop } else { Icon::Play };
-    let play_tip = if playing { "Stop" } else { "Play" };
-    if toolbar_icon_button(
+    let (play_icon, play_label, play_tip, play_accent) = match live_phase {
+        PlaybackPhase::Stopped => (Icon::Play, "Play", "Play", None),
+        PlaybackPhase::Preparing => (Icon::Stop, "Stop", "Stop (preparing)", Some(pal.warn)),
+        PlaybackPhase::Advancing => (Icon::Stop, "Stop", "Stop", None),
+        PlaybackPhase::Delayed => (
+            Icon::Stop,
+            "Stop",
+            "Stop (waiting for frames)",
+            Some(pal.warn),
+        ),
+    };
+    if toolbar_icon_button_styled(
         ui,
-        play_icon,
-        24.0,
-        playing,
-        any_visible || playing,
-        play_tip,
+        &IconButtonSpec {
+            icon: play_icon,
+            size: 24.0,
+            selected: playing,
+            enabled: any_visible || playing,
+            accessible_label: play_label,
+            tooltip: play_tip,
+            accent: play_accent,
+        },
     )
     .clicked()
     {
@@ -341,18 +371,13 @@ fn draw_playback_controls(
         1.0,
         if is_rev { pal.indicator } else { pal.border },
     ))
-    .min_size(Vec2::new(58.0, 24.0));
+    .min_size(Vec2::new(dir_btn_w, 24.0));
     if ui
         .add(dir_btn)
         .on_hover_text("Toggle playback direction")
         .clicked()
     {
         session.playback_mut().toggle_direction(cur_t, now);
-    }
-
-    if let Some(s) = playback_phase {
-        ui.add_space(5.0);
-        ui.label(RichText::new(s).size(11.5).color(pal.warn));
     }
 }
 

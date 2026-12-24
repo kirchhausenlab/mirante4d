@@ -550,3 +550,207 @@ fn xy_only_allocates_zero_3d_resources_and_2d_first_leftover_3d_never_deadlocks(
     assert!(plan_4p_tight.slice_non_const_slots < 12);
     session.close_clean();
 }
+
+#[test]
+fn cadence_shares_brick_cap_2d_first_with_coarsest_3d_reserved_and_stable_nonlooping_horizon() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("cadence_cap_u16.m4d");
+    let dims = [1024, 1024, 128];
+    let levels = m4d_format::compute_anisotropy_aware_levels(dims, Some([1.0, 1.0, 1.0]));
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        package_identifier: Uuid::new_v4(),
+        dataset_name: "CadenceCapU16".to_string(),
+        dataset_description: String::new(),
+        dimensions_xyz: dims,
+        timepoint_count: 4,
+        voxel_spacing_micrometers: Some([1.0, 1.0, 1.0]),
+        preferred_physical_unit: Some(PhysicalUnit::Micrometer),
+        time_step_seconds: None,
+        intensity_type: IntensityType::U16,
+        brick_core_dim: BRICK_CORE_DIM,
+        brick_halo: BRICK_HALO,
+        levels: levels.clone(),
+        channels: vec![ChannelInfo {
+            label: "Ch0".to_string(),
+            source_type: "u16".to_string(),
+            package_range: [0, 65535],
+            source_range: [0.0, 65535.0],
+            valid_observed_range: [100.0, 5000.0],
+        }],
+        packaged_segmentations: vec![],
+        shard_count: 0,
+    };
+    let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+    let mut payload = vec![500u16; BRICK_PAYLOAD_VOXELS];
+    payload[0] = 1500;
+    for t in 0..4u32 {
+        payload[1] = 1000 + t as u16 * 200;
+        for (lod, lvl) in levels.iter().enumerate() {
+            let g = lvl.brick_grid_xyz();
+            for bz in 0..g[2] {
+                for by in 0..g[1] {
+                    for bx in 0..g[0] {
+                        writer
+                            .write_brick_u16(
+                                BrickKey {
+                                    t,
+                                    c: 0,
+                                    lod: lod as u32,
+                                    bx,
+                                    by,
+                                    bz,
+                                },
+                                &payload,
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let hist = vec![1u64; IntensityType::U16.histogram_bins()];
+    let pkg = writer.finish(&[hist], true).unwrap();
+    let reader = PackageReader::open(&pkg).unwrap();
+
+    let mut session = ViewerSession::open(&pkg, MemoryBudgets::auto_detect()).unwrap();
+    session.dispatch(ViewerCommand::SetLayout(LayoutMode::FourPanelRight));
+    let vps = PanelViewports {
+        xy: [1024, 1024],
+        xz: [1024, 256],
+        yz: [1024, 256],
+        vol3d: [1024, 1024],
+    };
+
+    let cadence_plan = compile_frame_plan(
+        &reader,
+        session.state(),
+        FramePlanOptions {
+            viewports: vps,
+            atlas_slot_capacity: 8000,
+            is_playing: true,
+            quality_preference: false,
+            horizon_frames: 4,
+            timepoint: 0,
+            previous_volume_lod: None,
+        },
+    );
+    assert_eq!(cadence_plan.ideal_slice_lod, Some(0));
+    assert!(
+        cadence_plan.slice_lods[0] >= 1,
+        "Cadence must coarsen 2D slices from L0 when L0 exceeds 160-brick cap even on huge VRAM"
+    );
+    assert!(
+        cadence_plan.target_bricks_dedup().len() <= 160,
+        "combined 2D+3D Cadence plan must stay <= 160 U16 bricks, got {}",
+        cadence_plan.target_bricks_dedup().len()
+    );
+
+    let quality_plan = compile_frame_plan(
+        &reader,
+        session.state(),
+        FramePlanOptions {
+            viewports: vps,
+            atlas_slot_capacity: 8000,
+            is_playing: true,
+            quality_preference: true,
+            horizon_frames: 4,
+            timepoint: 0,
+            previous_volume_lod: None,
+        },
+    );
+    assert_eq!(quality_plan.slice_lods[0], 0);
+    assert!(quality_plan.target_bricks_dedup().len() > 160);
+
+    session.dispatch(ViewerCommand::SetLayout(LayoutMode::Xy3D));
+    session.dispatch(ViewerCommand::ZoomSlice {
+        kind: PanelKind::Xy,
+        factor: 0.25,
+        anchor_px: None,
+        viewport: [1024, 1024],
+    });
+    let zoomed_cadence = compile_frame_plan(
+        &reader,
+        session.state(),
+        FramePlanOptions {
+            viewports: vps,
+            atlas_slot_capacity: 8000,
+            is_playing: true,
+            quality_preference: false,
+            horizon_frames: 4,
+            timepoint: 0,
+            previous_volume_lod: None,
+        },
+    );
+    assert_eq!(
+        zoomed_cadence.slice_lods[0], 0,
+        "zoomed-in 2D slice fitting under Cadence cap must stay L0"
+    );
+    assert!(
+        zoomed_cadence.target_bricks_dedup().len() <= 160,
+        "zoomed-in 2D+3D combined Cadence bricks must stay <= 160, got {}",
+        zoomed_cadence.target_bricks_dedup().len()
+    );
+    assert!(
+        zoomed_cadence.volume_lod < (levels.len() - 1) as u32,
+        "3D must use leftover Cadence budget above coarsest LOD"
+    );
+
+    let gpu = shared_gpu();
+    let tight_vram = (IntensityType::U16.payload_bytes() as u64) * 160;
+    let mut renderer = VolumeRenderer::new(gpu, IntensityType::U16, tight_vram).unwrap();
+    let t_xy = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
+    let t_xz = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
+    let t_yz = OffscreenTarget::new(gpu, 128, 128, false).unwrap();
+    let t_3d = OffscreenTarget::new(gpu, 128, 128, true).unwrap();
+    let trefs = [&t_xy, &t_xz, &t_yz, &t_3d];
+    let small_vps = PanelViewports {
+        xy: [128, 128],
+        xz: [128, 128],
+        yz: [128, 128],
+        vol3d: [128, 128],
+    };
+    session.dispatch(ViewerCommand::ResetSlices);
+    session.dispatch(ViewerCommand::SetLayout(LayoutMode::FourPanelRight));
+    let mut now = Instant::now();
+    session.playback_mut().set_looping(false);
+    session.playback_mut().set_cache_ahead(3);
+    session.playback_mut().set_fps(10.0, 0, now);
+    session.playback_mut().play(0, now);
+    let mut seen_lods: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
+    for _ in 0..200 {
+        if session.playback().phase() == m4d_viewer::PlaybackPhase::Advancing {
+            now += Duration::from_millis(110);
+        }
+        let rep = session.update_and_render(
+            gpu,
+            &mut renderer,
+            trefs,
+            small_vps,
+            now,
+            Duration::from_millis(20),
+        );
+        if rep.is_playing
+            && rep.has_published
+            && seen_lods
+                .last()
+                .is_none_or(|&(t, _, _)| t != rep.displayed_timepoint)
+        {
+            seen_lods.push((
+                rep.displayed_timepoint,
+                rep.planned_slice_lod,
+                rep.planned_volume_lod,
+            ));
+        }
+        if !rep.is_playing && seen_lods.len() >= 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(seen_lods.len(), 4);
+    for &(_, sl, vl) in &seen_lods[1..] {
+        assert_eq!(sl, seen_lods[0].1, "non-looping tail must not shift 2D LOD");
+        assert_eq!(vl, seen_lods[0].2, "non-looping tail must not shift 3D LOD");
+    }
+    session.close_clean();
+}

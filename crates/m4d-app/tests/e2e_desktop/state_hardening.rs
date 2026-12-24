@@ -323,38 +323,33 @@ fn playback_guards_demand_reprepare_and_slice_camera_sync() {
         });
     assert_eq!(
         app.app.session().unwrap().playback().phase(),
-        PlaybackPhase::Preparing
+        PlaybackPhase::Advancing
     );
-
-    let mut advanced_again = false;
-    for _ in 0..40 {
-        app.clock += Duration::from_millis(20);
-        app.step();
-        if app.app.session().unwrap().playback().phase() == PlaybackPhase::Advancing {
-            advanced_again = true;
-            break;
-        }
-    }
-    assert!(advanced_again);
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::Orbit3D {
+            dx_px: 12.0,
+            dy_px: 6.0,
+            viewport: [256, 256],
+        });
+    assert_eq!(
+        app.app.session().unwrap().playback().phase(),
+        PlaybackPhase::Advancing
+    );
     app.app
         .session_mut()
         .unwrap()
         .dispatch(ViewerCommand::SetResolutionScale(0.75));
     assert_eq!(
         app.app.session().unwrap().playback().phase(),
-        PlaybackPhase::Preparing
+        PlaybackPhase::Advancing
     );
-
-    let mut advanced_third = false;
-    for _ in 0..40 {
-        app.clock += Duration::from_millis(20);
-        app.step();
-        if app.app.session().unwrap().playback().phase() == PlaybackPhase::Advancing {
-            advanced_third = true;
-            break;
-        }
-    }
-    assert!(advanced_third);
+    app.step();
+    assert_eq!(
+        app.app.session().unwrap().playback().phase(),
+        PlaybackPhase::Advancing
+    );
     let cur_budgets = app.app.session().unwrap().state().budgets;
     app.app
         .session_mut()
@@ -370,6 +365,16 @@ fn playback_guards_demand_reprepare_and_slice_camera_sync() {
         app.app.session().unwrap().playback().phase(),
         PlaybackPhase::Preparing
     );
+    let mut recovered_budget = false;
+    for _ in 0..40 {
+        app.clock += Duration::from_millis(20);
+        app.step();
+        if app.app.session().unwrap().playback().phase() == PlaybackPhase::Advancing {
+            recovered_budget = true;
+            break;
+        }
+    }
+    assert!(recovered_budget);
     app.key_tap(Key::Space, Modifiers::NONE);
     assert!(!app.app.session().unwrap().playback().is_playing());
 

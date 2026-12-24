@@ -75,6 +75,26 @@ impl ResidencyManager {
         !plan.show_3d || plan.volume_bricks.iter().all(|&k| self.cache.contains(k))
     }
 
+    pub(crate) fn has_uploadable_plan_bricks(
+        &self,
+        renderer: &VolumeRenderer,
+        plan: &FrameBrickPlan,
+    ) -> bool {
+        let is_uploadable = |&key: &BrickKey| {
+            renderer.atlas().get(key).is_none()
+                && self
+                    .cache
+                    .get(&key)
+                    .is_some_and(|c| matches!(c.payload, CachedPayload::RawBytes { .. }))
+        };
+        for (vis, bricks) in plan.slice_visible.iter().zip(plan.slice_bricks.iter()) {
+            if *vis && bricks.iter().any(is_uploadable) {
+                return true;
+            }
+        }
+        plan.show_3d && plan.volume_bricks.iter().any(is_uploadable)
+    }
+
     pub(crate) fn resolve_presentation(
         &self,
         renderer: &VolumeRenderer,

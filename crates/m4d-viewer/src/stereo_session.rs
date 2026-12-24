@@ -118,6 +118,7 @@ pub fn compile_stereo_frame_plan_cached(
     );
     let min_3d_extra = extra_3d.last().copied().unwrap_or(0);
     let usable_for_3d = leftover_3d_slot_budget(
+        manifest.intensity_type,
         opts.atlas_slot_capacity,
         slice_non_const_slots,
         min_3d_extra,
@@ -247,7 +248,11 @@ impl ViewerSession {
         let prefetch_t = self
             .playback
             .prefetch_timepoints(self.state.timepoint, self.state.timepoint_count);
-        let horizon_frames = 1 + prefetch_t.len();
+        let budget_horizon_frames = if is_playing {
+            (1 + self.playback.cache_ahead() as usize).min(self.state.timepoint_count as usize)
+        } else {
+            1
+        };
 
         let current_plan = compile_stereo_frame_plan_cached(
             &self.reader,
@@ -258,7 +263,7 @@ impl ViewerSession {
                 atlas_slot_capacity: atlas_capacity,
                 is_playing,
                 quality_preference: quality_pref,
-                horizon_frames,
+                horizon_frames: budget_horizon_frames,
                 timepoint: self.state.timepoint,
                 previous_volume_lod: self.last_target_volume_lod,
             },
@@ -278,7 +283,7 @@ impl ViewerSession {
                         atlas_slot_capacity: atlas_capacity,
                         is_playing,
                         quality_preference: quality_pref,
-                        horizon_frames,
+                        horizon_frames: budget_horizon_frames,
                         timepoint: pt,
                         previous_volume_lod: self.last_target_volume_lod,
                     },
@@ -334,7 +339,7 @@ impl ViewerSession {
                         atlas_slot_capacity: atlas_capacity,
                         is_playing: true,
                         quality_preference: quality_pref,
-                        horizon_frames: 1 + next_prefetch.len(),
+                        horizon_frames: budget_horizon_frames,
                         timepoint: tail_t,
                         previous_volume_lod: self.last_target_volume_lod,
                     },

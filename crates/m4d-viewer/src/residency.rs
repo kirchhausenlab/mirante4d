@@ -11,6 +11,8 @@ struct ReportContext<'a> {
     current: &'a FrameBrickPlan,
     current_targets: &'a [BrickKey],
     current_gpu_ready: bool,
+    already_at_target: bool,
+    current_published_at_target: bool,
     resident_volume_lod: Option<u32>,
     horizon: &'a [FrameBrickPlan],
     gpu_horizon_count: usize,
@@ -459,12 +461,25 @@ impl ResidencyManager {
             renderer.atlas().resident_count() == 0,
         );
 
+        let at_target_lods = self.published.as_ref().is_some_and(|p| {
+            p.timepoint == current.timepoint
+                && p.focus_sig == current.focus_sig
+                && p.show_3d == current.show_3d
+                && p.volume_lod == current.volume_lod
+                && p.slice_lods == current.slice_lods
+                && p.slice_visible == current.slice_visible
+                && current_targets.iter().all(|k| p.keys.contains(k))
+        });
+        let current_published_at_target = target_gpu_ready && at_target_lods;
+
         let report = self.build_report(
             renderer,
             &ReportContext {
                 current,
                 current_targets: &current_targets,
                 current_gpu_ready: target_gpu_ready,
+                already_at_target,
+                current_published_at_target,
                 resident_volume_lod: cur_res_tail_lod,
                 horizon,
                 gpu_horizon_count,
@@ -477,18 +492,11 @@ impl ResidencyManager {
             stats,
         );
 
-        let at_target_lods = self.published.as_ref().is_some_and(|p| {
-            p.timepoint == current.timepoint
-                && p.focus_sig == current.focus_sig
-                && p.show_3d == current.show_3d
-                && p.volume_lod == current.volume_lod
-                && p.slice_lods == current.slice_lods
-                && p.slice_visible == current.slice_visible
-                && current_targets.iter().all(|k| p.keys.contains(k))
-        });
         if report.stats.missing_active == 0
             && !report.tail_warming
-            && (!is_playing || report.horizon_ready)
+            && !report.stats.page_table_rebuilt
+            && !report.more_gpu_work_ready
+            && (!is_playing || (report.horizon_ready && already_at_target))
             && report.has_published
             && at_target_lods
         {
@@ -546,6 +554,8 @@ impl ResidencyManager {
             current,
             current_targets,
             current_gpu_ready,
+            already_at_target,
+            current_published_at_target,
             resident_volume_lod,
             horizon,
             gpu_horizon_count,
@@ -576,15 +586,15 @@ impl ResidencyManager {
             && resident_volume_lod.is_none_or(|r| r > target_tail_floor.unwrap());
 
         let horizon_ready = if !is_playing {
-            current_gpu_ready
+            current_published_at_target
         } else if gpu_horizon_count > 0 {
-            current_gpu_ready && staged_horizon_frames >= gpu_horizon_count
+            current_published_at_target && staged_horizon_frames >= gpu_horizon_count
         } else if let Some(first) = horizon.first() {
-            current_gpu_ready && self.is_plan_target_ram_ready(first)
+            current_published_at_target && self.is_plan_target_ram_ready(first)
         } else {
-            current_gpu_ready
+            current_published_at_target
         };
-        let next_ready = if !is_playing {
+        let next_ready = if !is_playing || !already_at_target || !current_published_at_target {
             false
         } else if let Some(first) = horizon.first() {
             if gpu_horizon_count > 0 {
@@ -626,7 +636,17 @@ impl ResidencyManager {
                 )
             };
 
+        let horizon_gpu_work_ready = is_playing
+            && !target_stalled
+            && stats.page_table_rebuilt
+            && gpu_horizon_count > 0
+            && staged_horizon_frames < gpu_horizon_count
+            && horizon[..gpu_horizon_count]
+                .iter()
+                .any(|hp| self.has_uploadable_plan_bricks(renderer, hp));
+
         let more_gpu_work_ready = upload_budget_reached
+            || horizon_gpu_work_ready
             || (stats.page_table_rebuilt
                 && !target_stalled
                 && (stats.missing_active > 0 || (tail_warming && !defer_tail_upload)));
