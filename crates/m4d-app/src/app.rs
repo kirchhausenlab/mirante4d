@@ -1,14 +1,16 @@
 use crate::app_shell::PanelTargetSlot;
 use crate::app_viewer::ViewerFrameParams;
+use crate::close_modal::show_unsaved_work_modal;
 use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
 use crate::modals::ModalState;
 use crate::resource_ui::ResourceViewData;
 use crate::tabs::{
-    DuplicateNotice, TabBarAction, TabConfirmModal, TabContent, TabEntry, show_duplicate_notice,
-    show_tab_bar, show_tab_confirm_modal,
+    DuplicateNotice, TabBarAction, TabConfirmModal, TabConfirmReason, TabContent, TabEntry,
+    show_duplicate_notice, show_tab_bar, show_tab_confirm_modal,
 };
+use crate::temp_save::{RunningDatasetSave, SaveDatasetModal};
 use crate::theme::{UiPalette, apply_theme, install_fonts};
 use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
 use egui::Rect;
@@ -33,12 +35,15 @@ pub struct AppUi {
     pub config: AppConfig,
     pub(crate) dialogs: Arc<dyn DialogProvider>,
     pub(crate) dialog_ch: DialogChannel,
+    pub(crate) running_dataset_save: Option<RunningDatasetSave>,
     pub(crate) session: Option<ViewerSession>,
     pub(crate) renderer: Option<VolumeRenderer>,
     pub(crate) tabs: Vec<TabEntry>,
     pub(crate) active_tab: usize,
     pub(crate) next_tab_id: u64,
     pub(crate) tab_confirm: Option<TabConfirmModal>,
+    pub(crate) save_dataset_modal: Option<SaveDatasetModal>,
+    pub(crate) next_save_modal_id: u64,
     pub(crate) duplicate_notice: Option<DuplicateNotice>,
     pub(crate) panels: [PanelTargetSlot; 4],
     pub(crate) vol3d_interactive: PanelTargetSlot,
@@ -86,12 +91,15 @@ impl AppUi {
             config,
             dialogs,
             dialog_ch: DialogChannel::default(),
+            running_dataset_save: None,
             session: None,
             renderer: None,
             tabs: vec![TabEntry::new_start(1)],
             active_tab: 0,
             next_tab_id: 2,
             tab_confirm: None,
+            save_dataset_modal: None,
+            next_save_modal_id: 1,
             duplicate_notice: None,
             panels,
             vol3d_interactive,
@@ -186,12 +194,19 @@ impl AppUi {
         self.telemetry.is_active()
     }
 
+    pub(crate) fn has_blocking_overlay_excluding_recovery(&self) -> bool {
+        self.tab_confirm.is_some()
+            || self.save_dataset_modal.is_some()
+            || self.running_dataset_save.is_some()
+            || self.modals.has_blocking_modal()
+    }
+
     pub(crate) fn has_blocking_overlay(&self) -> bool {
         let has_recovery = self
             .session
             .as_ref()
             .is_some_and(|s| !s.annotations().recoverable_sessions().is_empty());
-        self.tab_confirm.is_some() || self.modals.has_blocking_modal() || has_recovery
+        self.has_blocking_overlay_excluding_recovery() || has_recovery
     }
 
     pub fn enter_vr(&mut self, gpu: &GpuContext) -> Result<(), String> {
@@ -297,6 +312,10 @@ impl AppUi {
         let import_wait = self
             .active_tab_is_preprocessing()
             .then_some(Duration::from_millis(33));
+        let save_wait = self
+            .running_dataset_save
+            .is_some()
+            .then_some(Duration::from_millis(33));
         let telemetry_wait = if self.telemetry_visible {
             if self.telemetry.snapshot().system_ram_total_bytes == 0 {
                 Some(Duration::from_millis(50))
@@ -313,6 +332,7 @@ impl AppUi {
             residency_wait,
             seg_job_wait,
             import_wait,
+            save_wait,
             telemetry_wait,
         ]
         .into_iter()
@@ -392,6 +412,9 @@ impl AppUi {
         if !self.vr.is_active() {
             self.poll_dialogs(gpu);
         }
+        if self.poll_running_dataset_save(gpu) {
+            self.needs_repaint = true;
+        }
         let import_finished = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
             Some(TabContent::Start { import_wizard, .. }) => import_wizard.poll(),
             _ => false,
@@ -413,19 +436,68 @@ impl AppUi {
         if job_finished {
             self.needs_repaint = true;
         }
-        self.prune_stale_tab_confirm();
+        self.prune_stale_tab_confirm(gpu);
 
-        let (confirmed_modal, tab_modal_dismissed_esc) =
-            show_tab_confirm_modal(&ctx, &mut self.tab_confirm);
-        if let Some(conf) = confirmed_modal {
-            self.execute_pending_tab_op(gpu, conf);
+        if !self.has_blocking_overlay() {
+            let auto_finished = match self.tabs.get_mut(self.active_tab).map(|t| &mut t.content) {
+                Some(TabContent::Start { import_wizard, .. })
+                    if import_wizard.open
+                        && import_wizard.finished.as_ref().is_some_and(|f| f.auto_open) =>
+                {
+                    import_wizard.finished.take()
+                }
+                _ => None,
+            };
+            if let Some(fin) = auto_finished {
+                if let Err(err) = self.open_package_with_origin(
+                    gpu,
+                    &fin.path,
+                    false,
+                    fin.temp_guard,
+                    fin.suggested_save_dir,
+                ) && let Some(TabContent::Start { import_wizard, .. }) =
+                    self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                {
+                    import_wizard.error = Some(err);
+                }
+                self.needs_repaint = true;
+            }
         }
-        let viewer_modal_dismissed_esc = if !tab_modal_dismissed_esc && !self.vr.is_active() {
-            self.modals.dismiss_on_escape(&ctx)
-        } else {
-            false
-        };
-        let modal_dismissed_esc = tab_modal_dismissed_esc || viewer_modal_dismissed_esc;
+
+        let pal = UiPalette::for_mode(self.config.theme);
+        let save_overlay_active = self.show_dataset_save_overlays(&ctx, gpu, &pal);
+        let mut tab_modal_dismissed_esc = false;
+        if !save_overlay_active {
+            if let Some(conf) = self.tab_confirm.clone()
+                && conf.reason == TabConfirmReason::UnsavedWork
+            {
+                let summaries = self.unsaved_summaries_for_op(&conf.op);
+                if summaries.is_empty() {
+                    self.prune_stale_tab_confirm(gpu);
+                } else if let Some(act) = show_unsaved_work_modal(&ctx, &conf.op, &summaries, &pal)
+                {
+                    if matches!(act, crate::close_modal::UnsavedModalAction::Cancel) {
+                        tab_modal_dismissed_esc = true;
+                    }
+                    self.handle_unsaved_modal_action(gpu, conf.op, act);
+                }
+            } else {
+                let (confirmed_modal, dismissed) =
+                    show_tab_confirm_modal(&ctx, &mut self.tab_confirm);
+                tab_modal_dismissed_esc = dismissed;
+                if let Some(conf) = confirmed_modal {
+                    self.execute_pending_tab_op(gpu, conf);
+                }
+            }
+        }
+        let viewer_modal_dismissed_esc =
+            if !save_overlay_active && !tab_modal_dismissed_esc && !self.vr.is_active() {
+                self.modals.dismiss_on_escape(&ctx)
+            } else {
+                false
+            };
+        let modal_dismissed_esc =
+            save_overlay_active || tab_modal_dismissed_esc || viewer_modal_dismissed_esc;
         if modal_dismissed_esc {
             self.needs_repaint = true;
         }
@@ -454,7 +526,6 @@ impl AppUi {
             }
         }
 
-        let pal = UiPalette::for_mode(self.config.theme);
         if !self.vr.is_active() && (self.tabs.len() > 1 || self.session.is_some()) {
             let mut tab_action = None;
             let tab_frame = egui::Frame::new()
@@ -520,7 +591,7 @@ impl AppUi {
             let status = self.vr.status();
             let prefs = self.vr.preferences();
             let mut vr_action = VrDesktopAction::None;
-            ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+            ui.add_enabled_ui(!blocking_overlay, |ui| {
                 vr_action = draw_vr_desktop_screen(ui, &status, prefs, &pal);
             });
             match vr_action {

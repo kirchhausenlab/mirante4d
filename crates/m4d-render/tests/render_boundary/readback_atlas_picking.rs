@@ -506,7 +506,7 @@ fn volume_picking_matches_gpu_for_inverted_iso_front_section_planes_and_16ch_cap
             scale_xyz: [1, 1, 1],
         }],
     );
-    let mut apps_18: Vec<ChannelAppearance> = (0..18)
+    let apps_18: Vec<ChannelAppearance> = (0..18)
         .map(|i| ChannelAppearance {
             visible: i >= 16,
             mode: if i == 16 {
@@ -534,7 +534,9 @@ fn volume_picking_matches_gpu_for_inverted_iso_front_section_planes_and_16ch_cap
         |_t, ch, _l, _xyz| if ch >= 16 { Some(50000.0) } else { None },
         |_| 0,
     );
-    assert!(!pick_hi_only.hit);
+    assert!(pick_hi_only.hit);
+    assert_eq!(pick_hi_only.winning_channel, 16);
+    assert_eq!(pick_hi_only.channel_values.len(), 18);
 
     let mut r18 = VolumeRenderer::new(gpu, IntensityType::U16, 32 * 1024 * 1024).unwrap();
     r18.update_page_table(
@@ -580,10 +582,98 @@ fn volume_picking_matches_gpu_for_inverted_iso_front_section_planes_and_16ch_cap
         &target,
     );
     let px18 = target.read_rgba8(gpu).unwrap();
-    assert_eq!(&px18[c..c + 3], &[0, 0, 0]);
+    assert!(
+        px18[c] > 20 || px18[c + 1] > 20 || px18[c + 2] > 20,
+        "channels 16..18 visible alone must render in 3D via visible packing, got {:?}",
+        &px18[c..c + 3]
+    );
 
-    apps_18[0].visible = true;
-    let pick_with_ch0 = pick_volume_ray_cached(
+    let mut only_ch17 = apps_18.clone();
+    only_ch17[16].visible = false;
+    only_ch17[17].color = [0.0, 1.0, 0.0];
+    r18.update_channels(gpu, &only_ch17, IntensityType::U16);
+    r18.render_volume(
+        gpu,
+        &VolumeRenderArgs {
+            manifest: &manifest_18,
+            view: &view,
+            lod: 0,
+            channel_count: 18,
+            params: &params,
+            extra_lines: &[],
+            opaque_triangles: &[],
+            track_spheres: &[],
+            slice_planes_3d: &[],
+            hover: None,
+        },
+        &target,
+    );
+    let px17 = target.read_rgba8(gpu).unwrap();
+    assert!(
+        px17[c + 1] > 120 && px17[c] < 10 && px17[c + 2] < 10,
+        "single visible channel 17 must render in 3D via VolumeChTier::One, got {:?}",
+        &px17[c..c + 3]
+    );
+
+    let mut all_18_visible: Vec<ChannelAppearance> = (0..18)
+        .map(|i| ChannelAppearance {
+            visible: true,
+            mode: RenderMode::Mip,
+            color: if i == 17 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            },
+            ..ChannelAppearance::default_for_channel(i, 0.0, 65535.0)
+        })
+        .collect();
+    r18.update_channels(gpu, &all_18_visible, IntensityType::U16);
+    r18.render_volume(
+        gpu,
+        &VolumeRenderArgs {
+            manifest: &manifest_18,
+            view: &view,
+            lod: 0,
+            channel_count: 18,
+            params: &params,
+            extra_lines: &[],
+            opaque_triangles: &[],
+            track_spheres: &[],
+            slice_planes_3d: &[],
+            hover: None,
+        },
+        &target,
+    );
+    let px_all18_3d = target.read_rgba8(gpu).unwrap();
+    assert_eq!(
+        &px_all18_3d[c..c + 3],
+        &[0, 0, 0],
+        "when 18 channels are simultaneously visible, 3D clamps to first 16 visible slots"
+    );
+
+    let slice_target = OffscreenTarget::new(gpu, 64, 64, false).unwrap();
+    let plane = m4d_render::SlicePlane::orthogonal_xy(DVec3::new(32.0, 32.0, 32.5), 32.0, [64, 64]);
+    r18.render_slice(
+        gpu,
+        &m4d_render::SliceRenderArgs {
+            manifest: &manifest_18,
+            plane: &plane,
+            lod: 0,
+            channel_count: 18,
+            filtering: Filtering::Nearest,
+            bg_srgb: [0.0, 0.0, 0.0],
+        },
+        &slice_target,
+    );
+    let px_all18_2d = slice_target.read_rgba8(gpu).unwrap();
+    assert!(
+        px_all18_2d[c + 2] > 120,
+        "2D slice must render all 18 simultaneously visible channels including ch17, got {:?}",
+        &px_all18_2d[c..c + 3]
+    );
+
+    all_18_visible[0].visible = true;
+    let pick_all18 = pick_volume_ray_cached(
         &manifest_18,
         &VolumePickQuery {
             view: &view,
@@ -593,7 +683,7 @@ fn volume_picking_matches_gpu_for_inverted_iso_front_section_planes_and_16ch_cap
             filtering: Filtering::Nearest,
             clip: &ClipBounds::default(),
             clip_plane: None,
-            appearances: &apps_18,
+            appearances: &all_18_visible,
             pick_labels: false,
             section_planes: &[],
         },
@@ -608,7 +698,7 @@ fn volume_picking_matches_gpu_for_inverted_iso_front_section_planes_and_16ch_cap
         },
         |_| 0,
     );
-    assert!(pick_with_ch0.hit);
-    assert_eq!(pick_with_ch0.winning_channel, 0);
-    assert_eq!(pick_with_ch0.channel_values.len(), 18);
+    assert!(pick_all18.hit);
+    assert_eq!(pick_all18.winning_channel, 0);
+    assert_eq!(pick_all18.channel_values.len(), 18);
 }

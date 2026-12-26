@@ -71,9 +71,10 @@ impl AppUi {
         let mut resource_ui_visible = self.sidebar_tab == SidebarTab::Settings;
 
         let layout_before = self.session.as_ref().map(|s| s.state().layout);
-        let tab_confirm_open = self.tab_confirm.is_some();
+        let non_recovery_blocking = self.has_blocking_overlay_excluding_recovery();
+        let active_is_temp = self.active_tab_is_temporary();
         if let Some(session) = self.session.as_mut() {
-            draw_recovery_modal(ctx, session, &mut self.status_error, !tab_confirm_open);
+            draw_recovery_modal(ctx, session, &mut self.status_error, !non_recovery_blocking);
 
             let top_frame = egui::Frame::new()
                 .fill(pal.surface)
@@ -83,7 +84,8 @@ impl AppUi {
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!blocking_overlay, |ui| {
-                        let (act, res_open) = show_menu_bar(ui, session, theme_mode, &resources);
+                        let (act, res_open) =
+                            show_menu_bar(ui, session, theme_mode, &resources, active_is_temp);
                         top_action = act;
                         resource_ui_visible |= res_open;
                     });

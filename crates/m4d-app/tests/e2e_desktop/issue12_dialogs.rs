@@ -10,10 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+enum PendingDialogKind {
+    Single(DialogMapFn),
+    ImportFiles(u64),
+}
+
 struct PendingDialog {
     kind: &'static str,
     tx: Sender<DialogResult>,
-    map: DialogMapFn,
+    handler: PendingDialogKind,
 }
 
 #[derive(Clone, Default)]
@@ -34,7 +39,26 @@ impl DeferredDialogProvider {
             .pop_front()
             .expect("expected pending dialog");
         assert_eq!(item.kind, expected_kind);
-        let _ = item.tx.send((item.map)(path));
+        let PendingDialogKind::Single(map) = item.handler else {
+            panic!("expected single-path dialog for {expected_kind}");
+        };
+        let _ = item.tx.send(map(path));
+    }
+
+    fn resolve_next_files(&self, expected_kind: &str, paths: Option<Vec<PathBuf>>) {
+        let item = self
+            .pending
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("expected pending dialog");
+        assert_eq!(item.kind, expected_kind);
+        let PendingDialogKind::ImportFiles(row_id) = item.handler else {
+            panic!("expected multi-file dialog for {expected_kind}");
+        };
+        let _ = item
+            .tx
+            .send(DialogResult::PickImportFiles { row_id, paths });
     }
 
     fn pending_len(&self) -> usize {
@@ -47,7 +71,7 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "open_package",
             tx,
-            map: Box::new(DialogResult::OpenPackage),
+            handler: PendingDialogKind::Single(Box::new(DialogResult::OpenPackage)),
         });
     }
 
@@ -60,7 +84,7 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "save_screenshot",
             tx,
-            map: Box::new(DialogResult::SaveScreenshot),
+            handler: PendingDialogKind::Single(Box::new(DialogResult::SaveScreenshot)),
         });
     }
 
@@ -68,15 +92,17 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "pick_import_source",
             tx,
-            map: Box::new(move |path| DialogResult::PickImportSource { row_id, path }),
+            handler: PendingDialogKind::Single(Box::new(move |path| {
+                DialogResult::PickImportSource { row_id, path }
+            })),
         });
     }
 
-    fn pick_import_file(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
+    fn pick_import_files(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         self.pending.lock().unwrap().push_back(PendingDialog {
-            kind: "pick_import_file",
+            kind: "pick_import_files",
             tx,
-            map: Box::new(move |path| DialogResult::PickImportFile { row_id, path }),
+            handler: PendingDialogKind::ImportFiles(row_id),
         });
     }
 
@@ -90,7 +116,7 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "pick_folder",
             tx,
-            map,
+            handler: PendingDialogKind::Single(map),
         });
     }
 
@@ -106,7 +132,7 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "save_file",
             tx,
-            map,
+            handler: PendingDialogKind::Single(map),
         });
     }
 
@@ -121,7 +147,7 @@ impl DialogProvider for DeferredDialogProvider {
         self.pending.lock().unwrap().push_back(PendingDialog {
             kind: "open_file",
             tx,
-            map,
+            handler: PendingDialogKind::Single(map),
         });
     }
 }
@@ -145,7 +171,7 @@ fn async_dialogs_bind_channels_survive_row_delete_and_stale_fill_confirm_prunes(
     let mut file_btns: Vec<_> = app
         .last_texts
         .iter()
-        .filter(|(t, _)| t == "File...")
+        .filter(|(t, _)| t == "Files...")
         .map(|(_, r)| r.center())
         .collect();
     file_btns.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -165,11 +191,11 @@ fn async_dialogs_bind_channels_survive_row_delete_and_stale_fill_confirm_prunes(
     app.click_pos(remove_btns[0]);
     app.step();
 
-    deferred.resolve_next("pick_import_file", Some(tiff_path));
+    deferred.resolve_next_files("pick_import_files", Some(vec![tiff_path]));
     app.step();
     assert!(
         app.find_text_containing("row2.ome.tif").is_some(),
-        "PickImportFile must resolve by stable row_id after earlier row deletion, got: {}",
+        "PickImportFiles must resolve by stable row_id after earlier row deletion, got: {}",
         app.all_text_joined()
     );
 

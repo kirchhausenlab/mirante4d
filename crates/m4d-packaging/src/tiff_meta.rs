@@ -103,7 +103,8 @@ pub(crate) fn build_single_file_layout(
         }
     }
 
-    let channel_labels = if hints.labels.len() == size_c as usize {
+    let has_explicit_labels = hints.labels.len() == size_c as usize;
+    let channel_labels = if has_explicit_labels {
         hints.labels
     } else {
         (0..size_c).map(|i| format!("Channel {}", i + 1)).collect()
@@ -115,6 +116,7 @@ pub(crate) fn build_single_file_layout(
             timepoint_count: size_t,
             channel_count: size_c,
             channel_labels,
+            has_explicit_labels,
             sample_type: spec.sample_type,
             voxel_spacing_micrometers: hints.spacing,
             preferred_unit: hints.unit,

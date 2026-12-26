@@ -34,10 +34,11 @@ impl VolumeModeFamily {
         let mut has_mip = false;
         let mut has_dvr = false;
         let mut has_iso = false;
-        for a in appearances.iter().take(MAX_VOLUME_CHANNELS) {
-            if !a.visible {
-                continue;
-            }
+        for a in appearances
+            .iter()
+            .filter(|a| a.visible)
+            .take(MAX_VOLUME_CHANNELS)
+        {
             match a.mode {
                 RenderMode::Mip => has_mip = true,
                 RenderMode::Dvr => has_dvr = true,
@@ -178,7 +179,7 @@ fn write_u4(v: vec4<u32>, i: u32, val: u32) -> vec4<u32> {
 
 fn iso_helpers_wgsl() -> &'static str {
     r#"
-fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_count: u32, mask: u32, trilinear: u32, max_val_inv: f32) -> vec2<f32> {
+fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, dir_slot: u32, target_lod: u32, level_count: u32, mask: u32, trilinear: u32, max_val_inv: f32) -> vec2<f32> {
     let v_rel = u.eye_level_voxel_frac.xyz + p_rel * u.inv_level_spacing.xyz;
     let vf = vec3<i32>(floor(v_rel));
     let vi = u.eye_level_voxel_int.xyz + vf;
@@ -189,7 +190,7 @@ fn sample_channel_at_rel(p_rel: vec3<f32>, ch_idx: u32, target_lod: u32, level_c
     let vu = vec3<u32>(vi);
     let frac = v_rel - vec3<f32>(vf);
     if u.scalar_dir_dims.x != 0u {
-        let de = lookup_scalar_direct(vu.x / 64u, vu.y / 64u, vu.z / 64u, ch_idx);
+        let de = lookup_scalar_direct(vu.x / 64u, vu.y / 64u, vu.z / 64u, dir_slot);
         let fl = de.flags_page_slot >> 30u;
         if fl == 2u {
             if (de.flags_page_slot & 1u) != 0u {
@@ -390,8 +391,8 @@ fn hash_jitter(p: vec2<f32>, seed: u32) -> f32 {{
     return fract(n);
 }}
 
-fn lookup_scalar_direct(bx: u32, by: u32, bz: u32, ch_idx: u32) -> DirectDirEntry {{
-    if bx < u.scalar_dir_origin.x || by < u.scalar_dir_origin.y || bz < u.scalar_dir_origin.z {{
+fn lookup_scalar_direct(bx: u32, by: u32, bz: u32, dir_slot: u32) -> DirectDirEntry {{
+    if dir_slot >= u.scalar_dir_origin.w || bx < u.scalar_dir_origin.x || by < u.scalar_dir_origin.y || bz < u.scalar_dir_origin.z {{
         return DirectDirEntry(0u, 0u);
     }}
     let rx = bx - u.scalar_dir_origin.x;
@@ -400,7 +401,7 @@ fn lookup_scalar_direct(bx: u32, by: u32, bz: u32, ch_idx: u32) -> DirectDirEntr
     if rx >= u.scalar_dir_dims.x || ry >= u.scalar_dir_dims.y || rz >= u.scalar_dir_dims.z {{
         return DirectDirEntry(0u, 0u);
     }}
-    let idx = ch_idx * u.scalar_dir_dims.w + (rz * u.scalar_dir_dims.y + ry) * u.scalar_dir_dims.x + rx;
+    let idx = dir_slot * u.scalar_dir_dims.w + (rz * u.scalar_dir_dims.y + ry) * u.scalar_dir_dims.x + rx;
     return scalar_direct_dir[idx];
 }}
 

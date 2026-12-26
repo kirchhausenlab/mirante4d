@@ -2,9 +2,19 @@ use crate::context::GpuContext;
 use crate::page_table::{
     ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID, GpuPageTable,
 };
+use crate::params::MAX_VOLUME_CHANNELS;
 use bytemuck::{Pod, Zeroable};
 
 pub const MAX_DIRECT_DIR_ENTRIES: usize = 262_144;
+
+type DirectDirKey = (
+    u64,
+    u32,
+    [u32; 3],
+    [u32; 3],
+    usize,
+    [u32; MAX_VOLUME_CHANNELS],
+);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, Default)]
@@ -17,10 +27,11 @@ pub struct DirectBrickDir {
     buffer: wgpu::Buffer,
     capacity: usize,
     generation: u64,
-    cached_key: (u64, u32, u32, [u32; 3], [u32; 3]),
+    cached_key: DirectDirKey,
     pub origin_xyz: [u32; 3],
     pub grid_xyz: [u32; 3],
     pub channel_stride: u32,
+    pub channel_count: u32,
     pub valid: bool,
 }
 
@@ -37,10 +48,11 @@ impl DirectBrickDir {
             buffer,
             capacity: cap,
             generation: 1,
-            cached_key: (0, u32::MAX, 0, [0; 3], [0; 3]),
+            cached_key: (0, u32::MAX, [0; 3], [0; 3], 0, [0; MAX_VOLUME_CHANNELS]),
             origin_xyz: [0; 3],
             grid_xyz: [0; 3],
             channel_stride: 0,
+            channel_count: 0,
             valid: false,
         }
     }
@@ -60,14 +72,19 @@ impl DirectBrickDir {
         lod: u32,
         origin_xyz: [u32; 3],
         grid_xyz: [u32; 3],
-        channel_count: u32,
+        visible_channels: &[u32],
     ) {
+        let clamped_len = visible_channels.len().min(MAX_VOLUME_CHANNELS);
+        let vis = &visible_channels[..clamped_len];
+        let mut vis_arr = [0u32; MAX_VOLUME_CHANNELS];
+        vis_arr[..clamped_len].copy_from_slice(vis);
         let key = (
             page_table.content_version(),
             lod,
-            channel_count,
             origin_xyz,
             grid_xyz,
+            clamped_len,
+            vis_arr,
         );
         if self.cached_key == key {
             return;
@@ -77,12 +94,13 @@ impl DirectBrickDir {
         let gy = grid_xyz[1] as usize;
         let gz = grid_xyz[2] as usize;
         let stride = gx.saturating_mul(gy).saturating_mul(gz);
-        let total = stride.saturating_mul(channel_count as usize);
+        let total = stride.saturating_mul(clamped_len);
         if total == 0 || total > MAX_DIRECT_DIR_ENTRIES {
             self.valid = false;
             self.origin_xyz = [0; 3];
             self.grid_xyz = [0; 3];
             self.channel_stride = 0;
+            self.channel_count = 0;
             return;
         }
         if total > self.capacity {
@@ -104,22 +122,17 @@ impl DirectBrickDir {
             if e.flags == ENTRY_EMPTY || e.lod() != lod {
                 continue;
             }
-            let c = e.channel() as usize;
+            let Some(slot) = vis.iter().position(|&ch| ch == e.channel()) else {
+                continue;
+            };
             let bx = e.bx as usize;
             let by = e.by as usize;
             let bz = e.bz as usize;
-            if c < channel_count as usize
-                && bx >= ox
-                && by >= oy
-                && bz >= oz
-                && bx - ox < gx
-                && by - oy < gy
-                && bz - oz < gz
-            {
+            if bx >= ox && by >= oy && bz >= oz && bx - ox < gx && by - oy < gy && bz - oz < gz {
                 let rx = bx - ox;
                 let ry = by - oy;
                 let rz = bz - oz;
-                let idx = c * stride + (rz * gy + ry) * gx + rx;
+                let idx = slot * stride + (rz * gy + ry) * gx + rx;
                 let packed_flags = match e.flags {
                     ENTRY_RESIDENT => (1u32 << 30) | (e.page_slot & 0x3FFF_FFFF),
                     ENTRY_CONSTANT => 2u32 << 30,
@@ -138,6 +151,7 @@ impl DirectBrickDir {
         self.origin_xyz = origin_xyz;
         self.grid_xyz = grid_xyz;
         self.channel_stride = stride as u32;
+        self.channel_count = clamped_len as u32;
         self.valid = true;
     }
 }

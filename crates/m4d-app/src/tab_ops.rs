@@ -1,4 +1,5 @@
 use crate::app::AppUi;
+use crate::close_modal::{UnsavedModalAction, UnsavedTabSummary};
 use crate::tabs::{
     DuplicateNotice, PendingTabOp, TabConfirmModal, TabConfirmReason, TabContent, TabEntry,
     canonical_or_raw,
@@ -37,6 +38,16 @@ impl AppUi {
             .is_some_and(TabEntry::has_pending_warnings)
     }
 
+    pub fn active_tab_is_temporary(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .is_some_and(TabEntry::is_temporary)
+    }
+
+    pub fn has_dataset_save_modal(&self) -> bool {
+        self.save_dataset_modal.is_some() || self.running_dataset_save.is_some()
+    }
+
     pub(crate) fn next_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
@@ -62,10 +73,73 @@ impl AppUi {
         self.find_open_dataset_tab(&canonical, None).is_some()
     }
 
-    pub(crate) fn prune_stale_tab_confirm(&mut self) {
-        let Some(ref conf) = self.tab_confirm else {
+    pub(crate) fn unsaved_summaries_for_op(&self, op: &PendingTabOp) -> Vec<UnsavedTabSummary> {
+        let mut out = Vec::new();
+        match op {
+            PendingTabOp::CloseTab(id) => {
+                if let Some(idx) = self.find_tab_index_by_id(*id) {
+                    let is_active = idx == self.active_tab;
+                    let flags = self.tabs[idx].unsaved_flags(if is_active {
+                        self.session.as_ref()
+                    } else {
+                        None
+                    });
+                    if flags.any() {
+                        out.push(UnsavedTabSummary {
+                            tab_id: *id,
+                            title: self.tabs[idx].title(),
+                            is_active,
+                            flags,
+                        });
+                    }
+                }
+            }
+            PendingTabOp::QuitApp => {
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let is_active = i == self.active_tab;
+                    let flags = tab.unsaved_flags(if is_active {
+                        self.session.as_ref()
+                    } else {
+                        None
+                    });
+                    if flags.any() {
+                        out.push(UnsavedTabSummary {
+                            tab_id: tab.id,
+                            title: tab.title(),
+                            is_active,
+                            flags,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub(crate) fn prune_stale_tab_confirm(&mut self, gpu: &GpuContext) {
+        let Some(conf) = self.tab_confirm.clone() else {
             return;
         };
+        if conf.reason == TabConfirmReason::UnsavedWork {
+            if !self.unsaved_summaries_for_op(&conf.op).is_empty() {
+                return;
+            }
+            self.tab_confirm = None;
+            self.needs_repaint = true;
+            match conf.op {
+                PendingTabOp::CloseTab(id) => {
+                    if let Some(idx) = self.find_tab_index_by_id(id) {
+                        self.request_close_tab(gpu, idx);
+                    }
+                }
+                PendingTabOp::QuitApp => {
+                    self.request_quit();
+                }
+                _ => {}
+            }
+            return;
+        }
         let still_valid = match conf.reason {
             TabConfirmReason::CancelPreprocessing => match &conf.op {
                 PendingTabOp::QuitApp => self.tabs.iter().any(TabEntry::is_preprocessing),
@@ -101,7 +175,8 @@ impl AppUi {
                     .and_then(|s| s.annotations().pending_seg_job_status()),
                 Some(m4d_viewer::SegJobStatus::Morph { .. })
             ),
-            TabConfirmReason::ClearUndoRedo | TabConfirmReason::DiscardUnsaved => true,
+            TabConfirmReason::ClearUndoRedo => true,
+            TabConfirmReason::UnsavedWork => false,
         };
         if !still_valid {
             self.tab_confirm = None;
@@ -151,12 +226,13 @@ impl AppUi {
                 m4d_viewer::SegJobStatus::Morph { .. } => TabConfirmReason::CancelMorph,
             });
         }
-        if tab.has_unsaved_changes(if idx == self.active_tab {
+        let flags = tab.unsaved_flags(if idx == self.active_tab {
             self.session.as_ref()
         } else {
             None
-        }) {
-            return Some(TabConfirmReason::DiscardUnsaved);
+        });
+        if flags.any() {
+            return Some(TabConfirmReason::UnsavedWork);
         }
         None
     }
@@ -182,20 +258,25 @@ impl AppUi {
             let active_s = (i == self.active_tab)
                 .then_some(self.session.as_ref())
                 .flatten();
-            if tab.has_unsaved_changes(active_s) {
-                return Some(TabConfirmReason::DiscardUnsaved);
+            if tab.unsaved_flags(active_s).any() {
+                return Some(TabConfirmReason::UnsavedWork);
             }
         }
         None
     }
 
     fn open_tab_confirm(&mut self, op: PendingTabOp, reason: TabConfirmReason) {
+        self.save_dataset_modal = None;
         self.tab_confirm = Some(TabConfirmModal { op, reason });
         self.needs_repaint = true;
     }
 
     pub fn request_switch_tab(&mut self, gpu: &GpuContext, target_idx: usize) {
-        if target_idx >= self.tabs.len() || target_idx == self.active_tab || self.vr.is_active() {
+        if target_idx >= self.tabs.len()
+            || target_idx == self.active_tab
+            || self.vr.is_active()
+            || self.has_dataset_save_modal()
+        {
             return;
         }
         let target_id = self.tabs[target_idx].id;
@@ -207,7 +288,7 @@ impl AppUi {
     }
 
     pub fn request_new_tab(&mut self, gpu: &GpuContext) {
-        if self.vr.is_active() {
+        if self.vr.is_active() || self.has_dataset_save_modal() {
             return;
         }
         if let Some(reason) = self.active_tab_switch_guard() {
@@ -218,7 +299,7 @@ impl AppUi {
     }
 
     pub fn request_open_in_new_tab(&mut self, gpu: &GpuContext, path: &Path) {
-        if self.vr.is_active() {
+        if self.vr.is_active() || self.has_dataset_save_modal() {
             return;
         }
         if self.check_and_flag_duplicate(path) {
@@ -234,7 +315,7 @@ impl AppUi {
     }
 
     pub fn request_close_tab(&mut self, gpu: &GpuContext, idx: usize) {
-        if idx >= self.tabs.len() || self.vr.is_active() {
+        if idx >= self.tabs.len() || self.vr.is_active() || self.has_dataset_save_modal() {
             return;
         }
         let tab_id = self.tabs[idx].id;
@@ -246,11 +327,69 @@ impl AppUi {
     }
 
     pub fn request_quit(&mut self) {
+        if self.running_dataset_save.is_some() {
+            self.needs_repaint = true;
+            return;
+        }
+        self.save_dataset_modal = None;
         if let Some(reason) = self.quit_guard() {
             self.open_tab_confirm(PendingTabOp::QuitApp, reason);
             return;
         }
         self.quit_requested = true;
+    }
+
+    pub(crate) fn handle_unsaved_modal_action(
+        &mut self,
+        gpu: &GpuContext,
+        op: PendingTabOp,
+        action: UnsavedModalAction,
+    ) {
+        match action {
+            UnsavedModalAction::SaveTempDataset(tab_id) => {
+                self.open_save_dataset_modal(tab_id, Some(op));
+            }
+            UnsavedModalAction::SaveActiveSeg => {
+                if self.vr.is_active() {
+                    self.exit_vr();
+                }
+                if let Some(session) = self.session.as_mut() {
+                    let _ = session.annotations_mut().finish_seg_stroke(false);
+                }
+                self.trigger_save_seg_sqlite();
+                self.prune_stale_tab_confirm(gpu);
+            }
+            UnsavedModalAction::SaveActiveTracks => {
+                if self.vr.is_active() {
+                    self.exit_vr();
+                }
+                self.trigger_save_tracks_sqlite();
+                self.prune_stale_tab_confirm(gpu);
+            }
+            UnsavedModalAction::SwitchToTab(tab_id) => {
+                self.tab_confirm = None;
+                if self.vr.is_active() {
+                    self.exit_vr();
+                }
+                if let Some(idx) = self.find_tab_index_by_id(tab_id) {
+                    self.request_switch_tab(gpu, idx);
+                }
+            }
+            UnsavedModalAction::DiscardAndProceed => {
+                self.tab_confirm = None;
+                self.execute_pending_tab_op(
+                    gpu,
+                    TabConfirmModal {
+                        op,
+                        reason: TabConfirmReason::UnsavedWork,
+                    },
+                );
+            }
+            UnsavedModalAction::Cancel => {
+                self.tab_confirm = None;
+                self.needs_repaint = true;
+            }
+        }
     }
 
     pub(crate) fn execute_pending_tab_op(&mut self, gpu: &GpuContext, conf: TabConfirmModal) {

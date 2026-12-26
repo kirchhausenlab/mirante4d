@@ -45,7 +45,7 @@ fn packaging_rejects_mismatched_timepoints_in_both_row_orders_and_preserves_iden
     let cancel = Arc::new(AtomicBool::new(false));
 
     let make_row = |path: std::path::PathBuf, label: &str| ChannelSourceConfig {
-        source_path: path,
+        source_paths: vec![path],
         label: label.into(),
         kind: ChannelSourceKind::Intensity,
         repeat_across_time: false,
@@ -78,7 +78,7 @@ fn packaging_rejects_mismatched_timepoints_in_both_row_orders_and_preserves_iden
     let mut cfg_seg_repeat = PackagingConfig::default_for(t1_path.clone(), repeat_dest.clone());
     cfg_seg_repeat.channels = vec![
         ChannelSourceConfig {
-            source_path: t1_path,
+            source_paths: vec![t1_path],
             label: "Seg".into(),
             kind: ChannelSourceKind::Segmentation,
             repeat_across_time: true,

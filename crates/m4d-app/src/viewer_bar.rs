@@ -31,6 +31,7 @@ pub enum TopBarAction {
     OpenCopySegModal(u32),
     SelectDynamicTab,
     EnterVr,
+    SaveTempDataset,
 }
 
 pub(crate) fn truncate_to_width(
@@ -90,6 +91,7 @@ pub fn show_menu_bar(
     session: &mut ViewerSession,
     theme: ThemeMode,
     resources: &ResourceViewData,
+    is_temporary: bool,
 ) -> (Option<TopBarAction>, bool) {
     let mut action = None;
     let mut resource_open = false;
@@ -221,6 +223,18 @@ pub fn show_menu_bar(
                     }
                 });
                 ui.separator();
+                if is_temporary
+                    && ui
+                        .add_enabled(
+                            !seg_busy && !stroke_active,
+                            egui::Button::new("Save dataset as..."),
+                        )
+                        .on_hover_text("Save temporary dataset to a folder")
+                        .clicked()
+                {
+                    action = Some(TopBarAction::SaveTempDataset);
+                    ui.close();
+                }
                 if ui
                     .button("Save screenshot...")
                     .on_hover_text("Save active panel as PNG")
@@ -343,13 +357,25 @@ pub fn show_menu_bar(
     let center_left = left_resp.response.rect.right() + 12.0;
     let center_right = right_resp.response.rect.left() - 12.0;
     let center_avail = (center_right - center_left).max(0.0);
-    if center_avail >= 48.0 {
-        draw_centered_dataset_summary(ui, session, &pal, row_rect, center_left, center_right);
+    if center_avail >= 48.0
+        && let Some(summary_act) = draw_centered_dataset_summary(
+            ui,
+            session,
+            &pal,
+            row_rect,
+            center_left,
+            center_right,
+            is_temporary,
+            !seg_busy && !stroke_active,
+        )
+    {
+        action = Some(summary_act);
     }
 
     (action, resource_open)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_centered_dataset_summary(
     ui: &mut egui::Ui,
     session: &ViewerSession,
@@ -357,7 +383,9 @@ fn draw_centered_dataset_summary(
     row_rect: Rect,
     center_left: f32,
     center_right: f32,
-) {
+    is_temporary: bool,
+    can_save_dataset: bool,
+) -> Option<TopBarAction> {
     let m = session.manifest();
     let unit = session.state().effective_physical_unit(m);
     let eff_unit = unit.unwrap_or(PhysicalUnit::Micrometer);
@@ -417,8 +445,14 @@ fn draw_centered_dataset_summary(
     let compact_facts_w = measure_text_width(painter, &compact_facts_str, &fact_font);
 
     let btn_chrome_w = 18.0;
-    let natural_name_w = measure_text_width(painter, &m.dataset_name, &name_font);
-    let natural_btn_w = (natural_name_w + btn_chrome_w).min(240.0);
+    let suffix = if is_temporary { " (Temp)" } else { "" };
+    let suffix_w = if is_temporary {
+        measure_text_width(painter, suffix, &name_font)
+    } else {
+        0.0
+    };
+    let natural_name_w = measure_text_width(painter, &m.dataset_name, &name_font) + suffix_w;
+    let natural_btn_w = (natural_name_w + btn_chrome_w).min(260.0);
 
     #[derive(Clone, Copy)]
     enum FactsDisplay {
@@ -428,16 +462,26 @@ fn draw_centered_dataset_summary(
     }
 
     let (facts_mode, btn_max_text_w) = if natural_btn_w + 10.0 + full_facts_w <= avail {
-        (FactsDisplay::Full, natural_btn_w - btn_chrome_w)
+        (
+            FactsDisplay::Full,
+            (natural_btn_w - btn_chrome_w - suffix_w).max(16.0),
+        )
     } else if natural_btn_w + 10.0 + compact_facts_w <= avail {
-        (FactsDisplay::Compact, natural_btn_w - btn_chrome_w)
+        (
+            FactsDisplay::Compact,
+            (natural_btn_w - btn_chrome_w - suffix_w).max(16.0),
+        )
     } else {
         let clamped_btn_w = natural_btn_w.min(avail);
-        (FactsDisplay::None, (clamped_btn_w - btn_chrome_w).max(16.0))
+        (
+            FactsDisplay::None,
+            (clamped_btn_w - btn_chrome_w - suffix_w).max(16.0),
+        )
     };
 
     let (display_name, _) = truncate_to_width(painter, &m.dataset_name, &name_font, btn_max_text_w);
-    let actual_btn_w = measure_text_width(painter, &display_name, &name_font) + btn_chrome_w;
+    let btn_text = format!("{display_name}{suffix}");
+    let actual_btn_w = measure_text_width(painter, &btn_text, &name_font) + btn_chrome_w;
     let actual_total_w = match facts_mode {
         FactsDisplay::Full => actual_btn_w + 10.0 + full_facts_w,
         FactsDisplay::Compact => actual_btn_w + 10.0 + compact_facts_w,
@@ -457,6 +501,7 @@ fn draw_centered_dataset_summary(
         ),
     );
 
+    let mut action = None;
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(summary_rect)
@@ -466,7 +511,7 @@ fn draw_centered_dataset_summary(
             ui.spacing_mut().interact_size.y = 26.0;
 
             let menu_resp = ui.menu_button(
-                semibold_text(&display_name, 12.5).color(pal.text_primary),
+                semibold_text(&btn_text, 12.5).color(pal.text_primary),
                 |ui| {
                     ui.set_min_width(280.0);
                     ui.set_max_width(420.0);
@@ -490,6 +535,12 @@ fn draw_centered_dataset_summary(
                         .num_columns(2)
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
+                            if is_temporary {
+                                ui.label(RichText::new("Storage").color(pal.text_secondary));
+                                ui.colored_label(pal.warn, "Temporary");
+                                ui.end_row();
+                            }
+
                             ui.label(RichText::new("Voxels").color(pal.text_secondary));
                             ui.label(format!(
                                 "{} × {} × {}",
@@ -525,6 +576,16 @@ fn draw_centered_dataset_summary(
                             ui.label(m.levels.len().to_string());
                             ui.end_row();
                         });
+                    if is_temporary {
+                        ui.separator();
+                        if ui
+                            .add_enabled(can_save_dataset, egui::Button::new("Save dataset..."))
+                            .clicked()
+                        {
+                            action = Some(TopBarAction::SaveTempDataset);
+                            ui.close();
+                        }
+                    }
                 },
             );
             menu_resp
@@ -588,4 +649,5 @@ fn draw_centered_dataset_summary(
             }
         },
     );
+    action
 }

@@ -101,12 +101,21 @@ pub struct ChannelGpu {
     pub lut_index: u32,
     pub flags: u32,
     pub channel_index: u32,
-    pub _pad0: u32,
+    pub dir_slot: u32,
     pub _pad1: u32,
 }
 
 impl ChannelGpu {
     pub fn from_appearance(channel_index: u32, app: &ChannelAppearance, max_value: f32) -> Self {
+        Self::from_appearance_with_slot(channel_index, channel_index, app, max_value)
+    }
+
+    pub fn from_appearance_with_slot(
+        channel_index: u32,
+        dir_slot: u32,
+        app: &ChannelAppearance,
+        max_value: f32,
+    ) -> Self {
         let mut flags = 0u32;
         if app.visible {
             flags |= 1;
@@ -139,7 +148,7 @@ impl ChannelGpu {
             lut_index: app.colormap.index(),
             flags,
             channel_index,
-            _pad0: 0,
+            dir_slot,
             _pad1: 0,
         }
     }

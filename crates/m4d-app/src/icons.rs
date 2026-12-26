@@ -33,6 +33,7 @@ pub enum Icon {
     Activity,
     Plus,
     Close,
+    Temp,
 }
 
 pub fn icon_button(
@@ -550,6 +551,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Close => {
             painter.line_segment([p(0.22, 0.22), p(0.78, 0.78)], stroke);
             painter.line_segment([p(0.78, 0.22), p(0.22, 0.78)], stroke);
+        }
+        Icon::Temp => {
+            painter.line_segment([p(0.22, 0.16), p(0.78, 0.16)], stroke);
+            painter.line_segment([p(0.22, 0.84), p(0.78, 0.84)], stroke);
+            painter.line_segment([p(0.28, 0.16), p(0.72, 0.84)], stroke);
+            painter.line_segment([p(0.72, 0.16), p(0.28, 0.84)], stroke);
         }
     }
 }

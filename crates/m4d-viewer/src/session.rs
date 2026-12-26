@@ -57,6 +57,7 @@ pub struct ViewerSession {
     pub(crate) last_track_pulse: Instant,
     pub(crate) motion_3d_until: Option<Instant>,
     pub(crate) published_panel_targets: [Option<u64>; 4],
+    pub(crate) wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ViewerSession {
@@ -87,6 +88,7 @@ impl ViewerSession {
             last_track_pulse: Instant::now(),
             motion_3d_until: None,
             published_panel_targets: [None; 4],
+            wakeup: None,
         })
     }
 
@@ -140,6 +142,7 @@ impl ViewerSession {
     }
 
     pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wakeup = wakeup.clone();
         self.residency.set_wakeup(wakeup.clone());
         self.annotations.set_wakeup(wakeup);
     }

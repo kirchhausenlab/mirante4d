@@ -34,7 +34,9 @@ pub use morphology::{
     apply_morphology, apply_morphology_result, compute_morphology, expand_or_shrink_label,
 };
 pub use seg_to_tracks::{SegToTracksResult, convert_segmentation_to_tracks};
-pub use session::{AnnotationSessionDir, RecoverableSession, SessionMetadata};
+pub use session::{
+    AnnotationSessionDir, RecoverableSession, SessionMetadata, remove_orphan_sessions_for_package,
+};
 pub use tracks::{TrackChannel, TrackPoint, TrackRecord, TracksStore};
 pub use tracks_csv::{export_tracks_csv, import_tracks_csv};
 pub use undo::{

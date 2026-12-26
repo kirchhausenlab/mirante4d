@@ -3,9 +3,57 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 use m4d_app::{AppConfig, AppUi};
 use m4d_render::{GpuContext, OffscreenTarget};
 use m4d_viewer::PanelKind;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+const MAX_CONCURRENT_E2E_THREADS: usize = 8;
+
+struct E2eConcurrencyGate {
+    active: Mutex<HashMap<ThreadId, usize>>,
+    cvar: Condvar,
+}
+
+struct E2eConcurrencyPermit {
+    owner: ThreadId,
+}
+
+fn e2e_gate() -> &'static E2eConcurrencyGate {
+    static GATE: OnceLock<E2eConcurrencyGate> = OnceLock::new();
+    GATE.get_or_init(|| E2eConcurrencyGate {
+        active: Mutex::new(HashMap::new()),
+        cvar: Condvar::new(),
+    })
+}
+
+impl E2eConcurrencyPermit {
+    fn acquire() -> Self {
+        let owner = std::thread::current().id();
+        let gate = e2e_gate();
+        let mut active = gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        while !active.contains_key(&owner) && active.len() >= MAX_CONCURRENT_E2E_THREADS {
+            active = gate.cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active.entry(owner).or_insert(0) += 1;
+        Self { owner }
+    }
+}
+
+impl Drop for E2eConcurrencyPermit {
+    fn drop(&mut self) {
+        let gate = e2e_gate();
+        let mut active = gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = active.get_mut(&self.owner) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.owner);
+                gate.cvar.notify_one();
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct DroppedPath(PathBuf);
@@ -24,9 +72,11 @@ pub struct E2eApp {
     pub gpu: &'static GpuContext,
     pub app: AppUi,
     pub dialogs: ScriptedDialogProvider,
+    _config_dir: tempfile::TempDir,
     ctx: egui::Context,
     egui_renderer: egui_wgpu::Renderer,
     target: OffscreenTarget,
+    _permit: E2eConcurrencyPermit,
     pub width: u32,
     pub height: u32,
     pub pixels_per_point: f32,
@@ -65,10 +115,15 @@ impl E2eApp {
     fn with_dialog_provider(
         width: u32,
         height: u32,
-        config: AppConfig,
+        mut config: AppConfig,
         provider: Arc<dyn m4d_app::DialogProvider>,
         dialogs: ScriptedDialogProvider,
     ) -> Self {
+        let permit = E2eConcurrencyPermit::acquire();
+        let config_dir = tempfile::tempdir().expect("tempdir for test config");
+        if config.config_file_path().is_none() {
+            config = config.with_config_path(config_dir.path().join("settings.json"));
+        }
         let gpu = shared_gpu();
         let app = AppUi::new(gpu, config, provider).expect("AppUi::new");
         let target = OffscreenTarget::new(gpu, width, height, false).expect("target");
@@ -83,9 +138,11 @@ impl E2eApp {
             gpu,
             app,
             dialogs,
+            _config_dir: config_dir,
             ctx,
             egui_renderer,
             target,
+            _permit: permit,
             width,
             height,
             pixels_per_point: 1.0,
@@ -555,14 +612,21 @@ impl E2eApp {
     }
 
     pub fn drop_file_at(&mut self, pos: Pos2, path: PathBuf) {
+        self.drop_files_at(pos, vec![path]);
+    }
+
+    pub fn drop_files_at(&mut self, pos: Pos2, paths: Vec<PathBuf>) {
         self.last_pointer = Some(pos);
-        let df: Arc<dyn egui::DroppedFile + Send + Sync> = Arc::new(DroppedPath(path));
+        let dropped: Vec<Arc<dyn egui::DroppedFile + Send + Sync>> = paths
+            .into_iter()
+            .map(|p| Arc::new(DroppedPath(p)) as Arc<dyn egui::DroppedFile + Send + Sync>)
+            .collect();
         let next = self.clock + Duration::from_millis(16);
         self.step_at(
             next,
             vec![Event::PointerMoved(pos)],
             Modifiers::NONE,
-            vec![df],
+            dropped,
         );
         self.step();
     }

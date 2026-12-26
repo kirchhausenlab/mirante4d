@@ -223,7 +223,7 @@ struct ChannelGpu {{
     lut_index: u32,
     flags: u32,
     channel_index: u32,
-    _pad0: u32,
+    dir_slot: u32,
     _pad1: u32,
 }}
 

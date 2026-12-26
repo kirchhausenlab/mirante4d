@@ -409,6 +409,9 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
 }
 
 fn main() {
+    for pkg_id in m4d_format::sweep_stale_temp_packages(None) {
+        m4d_annotations::remove_orphan_sessions_for_package(None, pkg_id);
+    }
     let pending_open_paths = m4d_app::initial_package_path_from_args(std::env::args_os())
         .into_iter()
         .collect();

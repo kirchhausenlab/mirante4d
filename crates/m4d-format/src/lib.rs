@@ -7,6 +7,7 @@ pub mod os;
 mod package;
 mod package_writer;
 pub mod telemetry;
+mod temp_package;
 
 pub use codec::{
     EncodedBrickKind, EncodedBrickPayload, decode_boundary_brick_bytes, decode_brick_bytes,
@@ -26,3 +27,8 @@ pub use manifest::{
 };
 pub use package::{BrickData, DecodedBrickRaw, PackageReader};
 pub use package_writer::PackageWriter;
+pub use temp_package::{
+    CopyOutcome, CopyProgress, RenameOutcome, TempPackageGuard, copy_package_dir_atomic,
+    sanitize_package_file_name, sweep_stale_temp_packages, try_rename_package_dir,
+    validate_package_file_name,
+};

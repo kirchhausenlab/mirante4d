@@ -37,6 +37,7 @@ pub enum StartAction {
     ClearSelectedPackage,
     PreviewPath(PathBuf),
     LoadPreviewed(PathBuf),
+    RemoveRecent(PathBuf),
     CancelPreview,
     OpenImport,
     ToggleTheme,
@@ -256,6 +257,21 @@ pub fn show_start_screen(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
+                                                        if icon_button(
+                                                            ui,
+                                                            Icon::Close,
+                                                            20.0,
+                                                            false,
+                                                            true,
+                                                            "Remove from recent",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action =
+                                                                Some(StartAction::RemoveRecent(
+                                                                    path.clone(),
+                                                                ));
+                                                        }
                                                         if ui.small_button("Load").clicked() {
                                                             action =
                                                                 Some(StartAction::LoadPreviewed(

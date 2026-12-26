@@ -1,4 +1,7 @@
-use m4d_annotations::{AnnotationError, AnnotationSessionDir, SegmentationStore, TracksStore};
+use m4d_annotations::{
+    AnnotationError, AnnotationSessionDir, SegmentationStore, TracksStore,
+    remove_orphan_sessions_for_package,
+};
 use m4d_format::LevelInfo;
 use std::fs;
 use tempfile::tempdir;
@@ -154,4 +157,30 @@ fn session_lock_prevents_concurrent_discard_zombie_resurrection_and_corrupt_dele
     drop(wal_live);
 
     drop(live);
+}
+
+#[test]
+fn remove_orphan_sessions_cleans_dead_and_preserves_live_locked() {
+    let scratch = tempdir().unwrap();
+    let pkg_id = Uuid::new_v4();
+
+    let live = AnnotationSessionDir::create_new(Some(scratch.path()), pkg_id, "Live").unwrap();
+    let dead_dir = {
+        let s = AnnotationSessionDir::create_new(Some(scratch.path()), pkg_id, "Dead").unwrap();
+        let mut tracks = TracksStore::open(&s.tracks_db_path()).unwrap();
+        tracks.create_channel("Orphan").unwrap();
+        s.dir().to_path_buf()
+    };
+    assert!(dead_dir.exists());
+
+    remove_orphan_sessions_for_package(Some(scratch.path()), pkg_id);
+    assert!(!dead_dir.exists());
+    assert!(live.dir().exists());
+
+    let live_dir = live.dir().to_path_buf();
+    let pkg_parent = live_dir.parent().unwrap().to_path_buf();
+    drop(live);
+    remove_orphan_sessions_for_package(Some(scratch.path()), pkg_id);
+    assert!(!live_dir.exists());
+    assert!(!pkg_parent.exists());
 }

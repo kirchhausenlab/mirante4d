@@ -381,7 +381,7 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
     }
 
     let fx = shared_fixtures();
-    let mut app = E2eApp::new(1280, 800);
+    let mut app = E2eApp::with_config(1280, 800, AppConfig::load());
     app.open_package(&fx.multi_2lod);
     app.click_exact_text("Render");
     app.step();

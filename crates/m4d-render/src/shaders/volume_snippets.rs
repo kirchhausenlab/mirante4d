@@ -169,7 +169,7 @@ pub(crate) fn iso_surface_shade_wgsl(t_var: &str, prev_code_var: &str) -> String
                         var t_hi = {t_var};
                         for (var iter: u32 = 0u; iter < 4u; iter = iter + 1u) {{
                             let tm = 0.5 * (t_lo + t_hi);
-                            let vm_res = sample_channel_at_rel(ro + rd * tm, ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let vm_res = sample_channel_at_rel(ro + rd * tm, ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
                             if vm_res.y > 0.5 {{
                                 let sm = iso_side(vm_res.x, ch);
                                 if sm == 0 || ({prev_code_var} != 0u && prev_side * sm < 0) {{
@@ -188,14 +188,14 @@ pub(crate) fn iso_surface_shade_wgsl(t_var: &str, prev_code_var: &str) -> String
                             n = select(cn, -cn, dot(cn, -rd) < 0.0);
                         }} else {{
                             let h_step = vec3<f32>(0.5) / u.inv_level_spacing.xyz;
-                            let vc_res = sample_channel_at_rel(p_hit, ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let vc_res = sample_channel_at_rel(p_hit, ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
                             let vc = vc_res.x;
-                            let gxp = sample_channel_at_rel(p_hit + vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gxm = sample_channel_at_rel(p_hit - vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gyp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gym = sample_channel_at_rel(p_hit - vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gzp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
-                            let gzm = sample_channel_at_rel(p_hit - vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gxp = sample_channel_at_rel(p_hit + vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gxm = sample_channel_at_rel(p_hit - vec3<f32>(h_step.x, 0.0, 0.0), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gyp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gym = sample_channel_at_rel(p_hit - vec3<f32>(0.0, h_step.y, 0.0), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gzp = sample_channel_at_rel(p_hit + vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
+                            let gzm = sample_channel_at_rel(p_hit - vec3<f32>(0.0, 0.0, h_step.z), ch.channel_index, ch.dir_slot, target_lod, level_count, page_mask, trilinear, max_val_inv);
                             let gx = select(vc, gxp.x, gxp.y > 0.5) - select(vc, gxm.x, gxm.y > 0.5);
                             let gy = select(vc, gyp.x, gyp.y > 0.5) - select(vc, gym.x, gym.y > 0.5);
                             let gz = select(vc, gzp.x, gzp.y > 0.5) - select(vc, gzm.x, gzm.y > 0.5);
@@ -253,7 +253,7 @@ pub(crate) fn scalar_brick_lookup_wgsl(ch_var: &str) -> String {
                     entry.flags = 0u;
                     var found_lod = target_lod;
                     if u.scalar_dir_dims.x != 0u {{
-                        let de = lookup_scalar_direct(bx, by, bz, {ch_var}.channel_index);
+                        let de = lookup_scalar_direct(bx, by, bz, {ch_var}.dir_slot);
                         let dfl = de.flags_page_slot >> 30u;
                         if dfl != 0u {{
                             if dfl == 2u && (de.flags_page_slot & 1u) != 0u {{

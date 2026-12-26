@@ -11,7 +11,7 @@ pub enum ChannelSourceKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelSourceConfig {
-    pub source_path: PathBuf,
+    pub source_paths: Vec<PathBuf>,
     pub label: String,
     pub kind: ChannelSourceKind,
     pub repeat_across_time: bool,

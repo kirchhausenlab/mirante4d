@@ -107,14 +107,16 @@ fn import_wizard_blocks_open_tab_overwrite_and_resets_confirm_on_dest_change() {
     app.step();
     app.click_exact_text("Set up a new dataset");
     app.step();
+    app.click_exact_text("Save to folder");
+    app.step();
 
     app.dialogs
         .queue
         .lock()
         .unwrap()
-        .import_file
-        .push_back(Some(tiff_path));
-    app.click_exact_text("File...");
+        .import_files
+        .push_back(Some(vec![tiff_path]));
+    app.click_exact_text("Files...");
     app.step();
 
     app.dialogs
@@ -198,6 +200,8 @@ fn import_wizard_pending_warnings_guards_and_decline_preserves_overwrite() {
     app.step();
     app.click_exact_text("Set up a new dataset");
     app.step();
+    app.click_exact_text("Save to folder");
+    app.step();
 
     app.click_exact_text("8-bit");
     app.step();
@@ -206,9 +210,9 @@ fn import_wizard_pending_warnings_guards_and_decline_preserves_overwrite() {
         .queue
         .lock()
         .unwrap()
-        .import_file
-        .push_back(Some(tiff_path));
-    app.click_exact_text("File...");
+        .import_files
+        .push_back(Some(vec![tiff_path]));
+    app.click_exact_text("Files...");
     app.step();
 
     app.dialogs

@@ -64,15 +64,21 @@ impl AppUi {
                 DialogResult::PickImportSource {
                     row_id,
                     path: Some(path),
-                }
-                | DialogResult::PickImportFile {
-                    row_id,
-                    path: Some(path),
                 } => {
                     if let Some(TabContent::Start { import_wizard, .. }) =
                         self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
-                        import_wizard.set_channel_source_by_id(row_id, path);
+                        import_wizard.set_channel_sources_by_id(row_id, vec![path]);
+                    }
+                }
+                DialogResult::PickImportFiles {
+                    row_id,
+                    paths: Some(paths),
+                } if !paths.is_empty() => {
+                    if let Some(TabContent::Start { import_wizard, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    {
+                        import_wizard.set_channel_sources_by_id(row_id, paths);
                     }
                 }
                 DialogResult::PickPackageOutputDir(Some(dir)) => {
@@ -80,6 +86,18 @@ impl AppUi {
                         self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
                         import_wizard.set_destination_dir(dir);
+                    }
+                }
+                DialogResult::PickSaveDatasetDir {
+                    modal_id,
+                    path: Some(dir),
+                } => {
+                    if let Some(modal) = self.save_dataset_modal.as_mut()
+                        && modal.modal_id == modal_id
+                    {
+                        modal.destination_dir = Some(dir);
+                        modal.confirmed_overwrite_path = None;
+                        modal.error = None;
                     }
                 }
                 DialogResult::ExportSegTiff {
@@ -135,10 +153,11 @@ impl AppUi {
                     }
                 }
                 DialogResult::SaveSegSqlite(Some(path)) => {
-                    if let Some(session) = self.session.as_mut()
-                        && let Err(err) = session.annotations_mut().save_seg_sqlite(&path)
-                    {
-                        self.status_error = Some(err.to_string());
+                    if let Some(session) = self.session.as_mut() {
+                        match session.annotations_mut().save_seg_sqlite(&path) {
+                            Ok(()) => self.prune_stale_tab_confirm(gpu),
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
                     }
                 }
                 DialogResult::LoadTracksSqlite(Some(path)) => {
@@ -200,10 +219,11 @@ impl AppUi {
                     }
                 }
                 DialogResult::SaveTracksSqlite(Some(path)) => {
-                    if let Some(session) = self.session.as_mut()
-                        && let Err(err) = session.annotations_mut().save_tracks_sqlite(&path)
-                    {
-                        self.status_error = Some(err.to_string());
+                    if let Some(session) = self.session.as_mut() {
+                        match session.annotations_mut().save_tracks_sqlite(&path) {
+                            Ok(()) => self.prune_stale_tab_confirm(gpu),
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
                     }
                 }
                 _ => {}

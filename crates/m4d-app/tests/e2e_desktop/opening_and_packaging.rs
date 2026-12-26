@@ -113,14 +113,16 @@ fn tiff_setup_preflight_package_open_and_survives_source_removal() {
     app.step();
     app.click_exact_text("Set up a new dataset");
     app.step();
+    app.click_exact_text("Save to folder");
+    app.step();
 
     app.dialogs
         .queue
         .lock()
         .unwrap()
-        .import_file
-        .push_back(Some(tif_path.clone()));
-    app.click_exact_text("File...");
+        .import_files
+        .push_back(Some(vec![tif_path.clone()]));
+    app.click_exact_text("Files...");
     app.step();
 
     app.dialogs
@@ -154,7 +156,7 @@ fn tiff_setup_preflight_package_open_and_survives_source_removal() {
         "packaging wizard did not complete: {}",
         app.all_text_joined()
     );
-    app.settle(30);
+    app.settle(200);
     let pkg_path = app.app.session().unwrap().path().to_path_buf();
 
     let (w, h, xy_px) = app.read_panel_rgba8(PanelKind::Xy);
@@ -266,13 +268,33 @@ fn drag_and_drop_upload_on_open_and_setup_screens() {
     app.click_exact_text("Set up a new dataset");
     app.step();
     assert!(
-        app.find_exact_text("Drop a file or folder here, or click to browse")
+        app.find_exact_text("Drop files or a folder here, or click to browse")
             .is_some()
     );
 
-    app.drop_files(vec![tif_a.clone(), tif_b.clone()]);
+    app.drop_files(vec![fx.multi_2lod.clone(), fx.series_4d_4.clone()]);
     assert!(
-        app.find_exact_text("Drop one file or folder at a time")
+        app.find_exact_text("Drop one .m4d dataset at a time")
+            .is_some()
+    );
+
+    app.drop_files(vec![tif_b.clone(), tif_a.clone()]);
+    assert!(
+        app.find_text_containing("2 files (alpha.tif, beta.tif)")
+            .is_some(),
+        "multi-file drop must populate channel in natural order, got: {}",
+        app.all_text_joined()
+    );
+    assert!(
+        app.find_text_containing("32×32×4  ·  T=2  ·  C=1  ·  2 files")
+            .is_some(),
+        "inspection line must report timepoints and file count, got: {}",
+        app.all_text_joined()
+    );
+    app.click_exact_text("Clear");
+    app.step();
+    assert!(
+        app.find_exact_text("Drop files or a folder here, or click to browse")
             .is_some()
     );
 
@@ -281,7 +303,7 @@ fn drag_and_drop_upload_on_open_and_setup_screens() {
     let drop_rects: Vec<_> = app
         .last_texts
         .iter()
-        .filter(|(t, _)| t == "Drop a file or folder here, or click to browse")
+        .filter(|(t, _)| t == "Drop files or a folder here, or click to browse")
         .map(|(_, r)| *r)
         .collect();
     assert_eq!(drop_rects.len(), 2);
@@ -293,7 +315,7 @@ fn drag_and_drop_upload_on_open_and_setup_screens() {
     app.drop_file_at(ch2_rect.center(), tif_b.clone());
     assert!(app.find_text_containing("beta.tif").is_some());
     assert!(
-        app.find_exact_text("Drop a file or folder here, or click to browse")
+        app.find_exact_text("Drop files or a folder here, or click to browse")
             .is_some()
     );
 
@@ -302,7 +324,7 @@ fn drag_and_drop_upload_on_open_and_setup_screens() {
     assert!(app.find_text_containing("alpha.tif").is_some());
     assert!(app.find_text_containing("beta.tif").is_some());
     assert!(
-        app.find_exact_text("Drop a file or folder here, or click to browse")
+        app.find_exact_text("Drop files or a folder here, or click to browse")
             .is_none()
     );
 
@@ -462,5 +484,98 @@ fn initial_package_arg_filters_launch_flags_and_respects_double_dash() {
     assert_eq!(
         m4d_app::initial_package_path_from_args(["mirante4d", "--", "-dash-name.m4d"]),
         Some(PathBuf::from("-dash-name.m4d"))
+    );
+}
+
+#[test]
+fn multi_file_channel_pick_and_drop_from_shared_folder_packages_and_opens() {
+    let dir = tempdir().unwrap();
+    let shared_dir = dir.path().join("mixed_experiment");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    let ch1_t1 = write_synthetic_tiff_stack(&shared_dir, "embryo_t1.tif", 32, 32, 4);
+    let ch1_t2 = write_synthetic_tiff_stack(&shared_dir, "embryo_t2.tif", 32, 32, 4);
+    let ch1_t10 = write_synthetic_tiff_stack(&shared_dir, "embryo_t10.tif", 32, 32, 4);
+    let ch2_t1 = write_synthetic_tiff_stack(&shared_dir, "nuclei_t1.tif", 32, 32, 4);
+    let ch2_t2 = write_synthetic_tiff_stack(&shared_dir, "nuclei_t2.tif", 32, 32, 4);
+    let ch2_t10 = write_synthetic_tiff_stack(&shared_dir, "nuclei_t10.tif", 32, 32, 4);
+    let _unrelated = write_synthetic_tiff_stack(&shared_dir, "unrelated.tif", 16, 16, 2);
+
+    let mut app = E2eApp::new(1280, 960);
+    app.step();
+    app.click_exact_text("Set up a new dataset");
+    app.step();
+
+    app.dialogs
+        .queue
+        .lock()
+        .unwrap()
+        .import_files
+        .push_back(Some(vec![ch1_t10, ch1_t2, ch1_t1]));
+    app.click_exact_text("Files...");
+    app.step();
+    assert!(
+        app.find_text_containing("3 files (embryo_t1.tif \u{2026} embryo_t10.tif)")
+            .is_some(),
+        "Files... must naturally sort multi-file picks, got: {}",
+        app.all_text_joined()
+    );
+    assert!(
+        app.find_text_containing("32×32×4  ·  T=3  ·  C=1  ·  3 files")
+            .is_some()
+    );
+
+    app.click_exact_text("Add new channel");
+    app.step();
+    let ch2_drop = app
+        .find_exact_text("Drop files or a folder here, or click to browse")
+        .expect("channel 2 drop zone must be visible");
+    app.drop_files_at(ch2_drop.center(), vec![ch2_t10, ch2_t1, ch2_t2]);
+    assert!(
+        app.find_text_containing("3 files (nuclei_t1.tif \u{2026} nuclei_t10.tif)")
+            .is_some(),
+        "dropping multiple files on channel 2 must sort naturally, got: {}",
+        app.all_text_joined()
+    );
+    assert!(
+        app.find_text_containing("Channels: 2  ·  Dimensions: 32×32×4  ·  Timepoints: 3")
+            .is_some(),
+        "review card must summarize both 3-timepoint multi-file channels, got: {}",
+        app.all_text_joined()
+    );
+
+    app.click_exact_text("Process dataset");
+    let mut opened = false;
+    for _ in 0..200 {
+        app.step();
+        if app.app.session().is_some() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(opened, "multi-file dataset did not package and auto-open");
+    app.settle(120);
+
+    let session = app.app.session().unwrap();
+    assert_eq!(session.manifest().dataset_name, "embryo");
+    assert_eq!(session.manifest().channels.len(), 2);
+    assert_eq!(session.manifest().channels[0].label, "Channel 1");
+    assert_eq!(session.manifest().channels[1].label, "Channel 2");
+    assert_eq!(session.manifest().timepoint_count, 3);
+    assert_eq!(session.manifest().dimensions_xyz, [32, 32, 4]);
+
+    let (_, _, xy_px) = app.read_panel_rgba8(PanelKind::Xy);
+    let lit = xy_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 30 || p[1] > 30 || p[2] > 30)
+        .count();
+    assert!(
+        lit > 100,
+        "expected lit XY pixels > 100, got lit={lit}, pending_residency={}, needs_repaint={}",
+        app.app.has_pending_residency_work(),
+        app.app.needs_repaint()
     );
 }

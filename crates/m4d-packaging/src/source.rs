@@ -2,6 +2,7 @@ use crate::error::PackagingError;
 use crate::mrc_source::MrcSource;
 use crate::tiff_source::TiffSource;
 use m4d_format::{IntensityType, PhysicalUnit};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,7 @@ pub enum SourceFormat {
 #[derive(Debug, Clone)]
 pub struct InspectedChannel {
     pub label: String,
+    pub has_explicit_label: bool,
     pub source_type: String,
     pub recommended_intensity: IntensityType,
 }
@@ -38,23 +40,48 @@ pub enum SourceDataset {
 
 impl SourceDataset {
     pub fn open(path: &Path) -> Result<(Self, SourceInspection), PackagingError> {
-        let meta = fs::metadata(path).map_err(|e| PackagingError::io(path, e))?;
-        let files = if meta.is_file() {
-            vec![path.to_path_buf()]
-        } else if meta.is_dir() {
-            collect_source_files(path)?
-        } else {
-            return Err(PackagingError::UnsupportedSource(format!(
-                "path is neither file nor directory: {}",
-                path.display()
-            )));
-        };
+        Self::open_paths(&[path.to_path_buf()])
+    }
 
-        if files.is_empty() {
-            return Err(PackagingError::UnsupportedSource(format!(
-                "no TIFF or MRC files found in {}",
-                path.display()
-            )));
+    pub fn open_paths(paths: &[PathBuf]) -> Result<(Self, SourceInspection), PackagingError> {
+        if paths.is_empty() {
+            return Err(PackagingError::UnsupportedSource(
+                "no source paths provided".into(),
+            ));
+        }
+
+        let mut expanded = Vec::new();
+        for path in paths {
+            let meta = fs::metadata(path).map_err(|e| PackagingError::io(path, e))?;
+            if meta.is_file() {
+                expanded.push(path.clone());
+            } else if meta.is_dir() {
+                expanded.extend(collect_source_files(path)?);
+            } else {
+                return Err(PackagingError::UnsupportedSource(format!(
+                    "path is neither file nor directory: {}",
+                    path.display()
+                )));
+            }
+        }
+
+        if expanded.is_empty() {
+            let msg = if paths.len() == 1 {
+                format!("no TIFF or MRC files found in {}", paths[0].display())
+            } else {
+                "no TIFF or MRC files found in selected sources".to_string()
+            };
+            return Err(PackagingError::UnsupportedSource(msg));
+        }
+
+        expanded.sort_by(|a, b| natural_path_cmp(a, b));
+        let mut seen = HashSet::with_capacity(expanded.len());
+        let mut files = Vec::with_capacity(expanded.len());
+        for p in expanded {
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                files.push(p);
+            }
         }
 
         let is_mrc = files.iter().all(|p| is_mrc_ext(p));
@@ -70,6 +97,7 @@ impl SourceDataset {
                 timepoint_count: src.timepoint_count(),
                 channels: vec![InspectedChannel {
                     label: "Channel 1".to_string(),
+                    has_explicit_label: false,
                     source_type: mode.label().to_string(),
                     recommended_intensity: rec,
                 }],
@@ -90,6 +118,7 @@ impl SourceDataset {
                 .iter()
                 .map(|lbl| InspectedChannel {
                     label: lbl.clone(),
+                    has_explicit_label: m.has_explicit_labels,
                     source_type: m.sample_type.label().to_string(),
                     recommended_intensity: rec,
                 })
@@ -159,6 +188,11 @@ pub fn inspect_source(path: &Path) -> Result<SourceInspection, PackagingError> {
     Ok(inspection)
 }
 
+pub fn inspect_sources(paths: &[PathBuf]) -> Result<SourceInspection, PackagingError> {
+    let (_, inspection) = SourceDataset::open_paths(paths)?;
+    Ok(inspection)
+}
+
 fn collect_source_files(dir: &Path) -> Result<Vec<PathBuf>, PackagingError> {
     let mut tiffs = Vec::new();
     let mut mrcs = Vec::new();
@@ -177,8 +211,8 @@ fn collect_source_files(dir: &Path) -> Result<Vec<PathBuf>, PackagingError> {
             mrcs.push(path);
         }
     }
-    tiffs.sort_by(|a, b| natural_cmp(a, b));
-    mrcs.sort_by(|a, b| natural_cmp(a, b));
+    tiffs.sort_by(|a, b| natural_path_cmp(a, b));
+    mrcs.sort_by(|a, b| natural_path_cmp(a, b));
     if !tiffs.is_empty() && mrcs.is_empty() {
         Ok(tiffs)
     } else if !mrcs.is_empty() && tiffs.is_empty() {
@@ -207,14 +241,14 @@ fn is_mrc_ext(p: &Path) -> bool {
     })
 }
 
-fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
-    let sa = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let sb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+pub fn natural_path_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let sa = a.to_string_lossy();
+    let sb = b.to_string_lossy();
     let mut ia = sa.chars().peekable();
     let mut ib = sb.chars().peekable();
     loop {
         match (ia.peek(), ib.peek()) {
-            (None, None) => return std::cmp::Ordering::Equal,
+            (None, None) => return a.cmp(b),
             (None, Some(_)) => return std::cmp::Ordering::Less,
             (Some(_), None) => return std::cmp::Ordering::Greater,
             (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {

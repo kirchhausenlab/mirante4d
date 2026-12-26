@@ -235,14 +235,14 @@ fn multislab_segmentation_preserves_coarse_lod_and_all_channels() {
     let mut cfg = PackagingConfig::default_for(intensity_path, out_slab.clone());
     cfg.channels = vec![
         ChannelSourceConfig {
-            source_path: cfg.source_path.clone(),
+            source_paths: vec![cfg.source_path.clone()],
             label: "Raw".into(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
             background: BackgroundMaskConfig::default(),
         },
         ChannelSourceConfig {
-            source_path: seg_path,
+            source_paths: vec![seg_path],
             label: "Labels".into(),
             kind: ChannelSourceKind::Segmentation,
             repeat_across_time: false,
@@ -336,14 +336,14 @@ fn multislab_segmentation_preserves_coarse_lod_and_all_channels() {
     let mut mc_cfg = PackagingConfig::default_for(mc_int.clone(), out_mc.clone());
     mc_cfg.channels = vec![
         ChannelSourceConfig {
-            source_path: mc_int,
+            source_paths: vec![mc_int],
             label: "Raw".into(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
             background: BackgroundMaskConfig::default(),
         },
         ChannelSourceConfig {
-            source_path: mc_seg,
+            source_paths: vec![mc_seg],
             label: String::new(),
             kind: ChannelSourceKind::Segmentation,
             repeat_across_time: false,

@@ -14,6 +14,62 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 impl AppUi {
+    pub(crate) fn trigger_save_seg_sqlite(&mut self) {
+        let ds = self
+            .session
+            .as_ref()
+            .map(|s| s.manifest().dataset_name.clone())
+            .unwrap_or_else(|| "mirante4d".to_string());
+        let existing = self
+            .session
+            .as_ref()
+            .and_then(|s| s.annotations().last_seg_save_path().map(PathBuf::from));
+        if let Some(path) = existing {
+            if let Some(session) = self.session.as_mut()
+                && let Err(err) = session.annotations_mut().save_seg_sqlite(&path)
+            {
+                self.status_error = Some(err.to_string());
+            }
+        } else {
+            self.dialogs.save_file_as(
+                "Save Segmentation SQLite",
+                "sqlite",
+                self.config.last_directory.as_deref(),
+                &format!("{ds}_seg.sqlite"),
+                self.dialog_ch.tx.clone(),
+                Box::new(DialogResult::SaveSegSqlite),
+            );
+        }
+    }
+
+    pub(crate) fn trigger_save_tracks_sqlite(&mut self) {
+        let ds = self
+            .session
+            .as_ref()
+            .map(|s| s.manifest().dataset_name.clone())
+            .unwrap_or_else(|| "mirante4d".to_string());
+        let existing = self
+            .session
+            .as_ref()
+            .and_then(|s| s.annotations().last_tracks_save_path().map(PathBuf::from));
+        if let Some(path) = existing {
+            if let Some(session) = self.session.as_mut()
+                && let Err(err) = session.annotations_mut().save_tracks_sqlite(&path)
+            {
+                self.status_error = Some(err.to_string());
+            }
+        } else {
+            self.dialogs.save_file_as(
+                "Save Tracks SQLite",
+                "sqlite",
+                self.config.last_directory.as_deref(),
+                &format!("{ds}_tracks.sqlite"),
+                self.dialog_ch.tx.clone(),
+                Box::new(DialogResult::SaveTracksSqlite),
+            );
+        }
+    }
+
     pub(crate) fn apply_ui_actions(
         &mut self,
         gpu: &GpuContext,
@@ -112,26 +168,7 @@ impl AppUi {
                     Box::new(DialogResult::LoadSegSqlite),
                 ),
                 TopBarAction::SaveSegSqlite => {
-                    let existing = self
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.annotations().last_seg_save_path().map(PathBuf::from));
-                    if let Some(path) = existing {
-                        if let Some(session) = self.session.as_mut()
-                            && let Err(err) = session.annotations_mut().save_seg_sqlite(&path)
-                        {
-                            self.status_error = Some(err.to_string());
-                        }
-                    } else {
-                        self.dialogs.save_file_as(
-                            "Save Segmentation SQLite",
-                            "sqlite",
-                            self.config.last_directory.as_deref(),
-                            &format!("{ds}_seg.sqlite"),
-                            self.dialog_ch.tx.clone(),
-                            Box::new(DialogResult::SaveSegSqlite),
-                        );
-                    }
+                    self.trigger_save_seg_sqlite();
                 }
                 TopBarAction::SaveSegSqliteAs => self.dialogs.save_file_as(
                     "Save Segmentation SQLite",
@@ -164,26 +201,7 @@ impl AppUi {
                     Box::new(DialogResult::LoadTracksSqlite),
                 ),
                 TopBarAction::SaveTracksSqlite => {
-                    let existing = self
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.annotations().last_tracks_save_path().map(PathBuf::from));
-                    if let Some(path) = existing {
-                        if let Some(session) = self.session.as_mut()
-                            && let Err(err) = session.annotations_mut().save_tracks_sqlite(&path)
-                        {
-                            self.status_error = Some(err.to_string());
-                        }
-                    } else {
-                        self.dialogs.save_file_as(
-                            "Save Tracks SQLite",
-                            "sqlite",
-                            self.config.last_directory.as_deref(),
-                            &format!("{ds}_tracks.sqlite"),
-                            self.dialog_ch.tx.clone(),
-                            Box::new(DialogResult::SaveTracksSqlite),
-                        );
-                    }
+                    self.trigger_save_tracks_sqlite();
                 }
                 TopBarAction::SaveTracksSqliteAs => self.dialogs.save_file_as(
                     "Save Tracks SQLite",
@@ -242,6 +260,11 @@ impl AppUi {
                 TopBarAction::EnterVr => {
                     if let Err(err) = self.enter_vr(gpu) {
                         self.status_error = Some(err);
+                    }
+                }
+                TopBarAction::SaveTempDataset => {
+                    if let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) {
+                        self.open_save_dataset_modal(tab_id, None);
                     }
                 }
             }

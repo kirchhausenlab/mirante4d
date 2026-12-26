@@ -1,18 +1,30 @@
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
-use m4d_format::{IntensityType, PhysicalUnit};
+use m4d_format::{
+    IntensityType, PhysicalUnit, TempPackageGuard, sanitize_package_file_name,
+    validate_package_file_name,
+};
 use m4d_packaging::{
     BackgroundMaskConfig, ChannelSourceConfig, ChannelSourceKind, DetectedPaddingCandidate,
     PackagingConfig, PackagingOutput, PackagingPhase, PackagingProgress, PackagingWarning,
-    ResolvedSeed, SourceDataset, SourceInspection, detect_border_padding, run_packaging,
+    ResolvedSeed, SourceDataset, SourceInspection, detect_border_padding, natural_path_cmp,
+    run_packaging,
 };
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DestinationMode {
+    #[default]
+    Temporary,
+    Saved,
+}
+
 pub struct PreflightChannelRow {
     pub id: u64,
-    pub source_path: Option<PathBuf>,
+    pub source_paths: Vec<PathBuf>,
     pub inspection: Option<SourceInspection>,
     pub inspect_error: Option<String>,
     pub label: String,
@@ -31,7 +43,7 @@ impl PreflightChannelRow {
     pub fn with_id(id: u64) -> Self {
         Self {
             id,
-            source_path: None,
+            source_paths: Vec::new(),
             inspection: None,
             inspect_error: None,
             label: String::new(),
@@ -54,11 +66,19 @@ impl Default for PreflightChannelRow {
     }
 }
 
-#[derive(Clone)]
 pub struct PendingImportWarnings {
     pub path: PathBuf,
     pub warnings: Vec<PackagingWarning>,
     pub overwrote_existing: bool,
+    pub temp_guard: Option<TempPackageGuard>,
+    pub suggested_save_dir: Option<PathBuf>,
+}
+
+pub struct FinishedImport {
+    pub path: PathBuf,
+    pub temp_guard: Option<TempPackageGuard>,
+    pub suggested_save_dir: Option<PathBuf>,
+    pub auto_open: bool,
 }
 
 pub struct RunningImport {
@@ -68,10 +88,13 @@ pub struct RunningImport {
     pub last_progress: Option<PackagingProgress>,
     pub worker: Option<JoinHandle<()>>,
     pub overwrote_existing: bool,
+    pub temp_guard: Option<TempPackageGuard>,
+    pub suggested_save_dir: Option<PathBuf>,
 }
 
 pub struct ImportWizardState {
     pub open: bool,
+    pub destination_mode: DestinationMode,
     pub dataset_name: String,
     pub dataset_description: String,
     pub channels: Vec<PreflightChannelRow>,
@@ -82,10 +105,10 @@ pub struct ImportWizardState {
     pub spacing_known: bool,
     pub package_file_name: String,
     pub destination_dir: Option<PathBuf>,
-    pub confirm_overwrite: bool,
+    pub confirmed_overwrite_path: Option<PathBuf>,
     pub running: Option<RunningImport>,
     pub pending_warnings: Option<PendingImportWarnings>,
-    pub finished_path: Option<PathBuf>,
+    pub finished: Option<FinishedImport>,
     pub error: Option<String>,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -100,6 +123,7 @@ impl Default for ImportWizardState {
     fn default() -> Self {
         Self {
             open: false,
+            destination_mode: DestinationMode::Temporary,
             dataset_name: String::new(),
             dataset_description: String::new(),
             channels: vec![PreflightChannelRow::with_id(1)],
@@ -110,10 +134,10 @@ impl Default for ImportWizardState {
             spacing_known: false,
             package_file_name: String::new(),
             destination_dir: None,
-            confirm_overwrite: false,
+            confirmed_overwrite_path: None,
             running: None,
             pending_warnings: None,
-            finished_path: None,
+            finished: None,
             error: None,
             wakeup: None,
         }
@@ -133,50 +157,55 @@ impl ImportWizardState {
 
     pub fn shared_bg_owner(&self) -> Option<usize> {
         self.channels.iter().position(|c| {
-            c.kind == ChannelSourceKind::Intensity && c.bg_share && c.source_path.is_some()
+            c.kind == ChannelSourceKind::Intensity && c.bg_share && !c.source_paths.is_empty()
         })
     }
 
-    pub fn set_channel_source_by_id(&mut self, row_id: u64, path: PathBuf) {
+    pub fn set_channel_sources_by_id(&mut self, row_id: u64, paths: Vec<PathBuf>) {
         if self.running.is_some() || self.pending_warnings.is_some() {
             return;
         }
         if let Some(idx) = self.channels.iter().position(|r| r.id == row_id) {
-            self.set_channel_source(idx, path);
+            self.set_channel_sources(idx, paths);
         }
     }
 
     pub fn decline_pending_warnings(&mut self) {
         if let Some(pw) = self.pending_warnings.take()
+            && pw.temp_guard.is_none()
             && !pw.overwrote_existing
         {
             let _ = std::fs::remove_dir_all(&pw.path);
         }
     }
 
-    pub fn set_channel_source(&mut self, index: usize, path: PathBuf) {
-        if index >= self.channels.len() || self.running.is_some() || self.pending_warnings.is_some()
+    pub fn set_channel_sources(&mut self, index: usize, paths: Vec<PathBuf>) {
+        if index >= self.channels.len()
+            || paths.is_empty()
+            || self.running.is_some()
+            || self.pending_warnings.is_some()
         {
             return;
         }
+        let mut sorted = paths;
+        sorted.sort_by(|a, b| natural_path_cmp(a, b));
+        let mut seen = HashSet::with_capacity(sorted.len());
+        let mut paths = Vec::with_capacity(sorted.len());
+        for p in sorted {
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                paths.push(p);
+            }
+        }
         self.error = None;
-        self.finished_path = None;
-        match SourceDataset::open(&path) {
+        self.finished = None;
+        match SourceDataset::open_paths(&paths) {
             Ok((ds, insp)) => {
-                if self.dataset_name.trim().is_empty() {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Dataset".to_string());
-                    self.dataset_name = stem.clone();
-                    if self.package_file_name.trim().is_empty() {
-                        self.package_file_name = format!("{stem}.m4d");
-                        self.confirm_overwrite = false;
-                    }
-                }
-                if self.destination_dir.is_none() {
-                    self.destination_dir = path.parent().map(PathBuf::from);
-                    self.confirm_overwrite = false;
+                if self.destination_dir.is_none()
+                    && let Some(parent) = paths[0].parent().filter(|p| !p.as_os_str().is_empty())
+                {
+                    self.destination_dir = Some(parent.to_path_buf());
+                    self.confirmed_overwrite_path = None;
                 }
                 if !self.spacing_known
                     && let Some(sp_um) = insp.voxel_spacing_micrometers
@@ -190,13 +219,6 @@ impl ImportWizardState {
                     self.spacing_known = true;
                 }
                 let row = &mut self.channels[index];
-                if row.label.trim().is_empty() {
-                    row.label = insp
-                        .channels
-                        .first()
-                        .map(|c| c.label.clone())
-                        .unwrap_or_else(|| format!("Channel {}", index + 1));
-                }
                 let detected_padding = if row.kind == ChannelSourceKind::Intensity {
                     let ch_indices: Vec<u32> = (0..insp.channels.len() as u32).collect();
                     detect_border_padding(&ds, &ch_indices)
@@ -207,7 +229,7 @@ impl ImportWizardState {
                 } else {
                     Vec::new()
                 };
-                row.source_path = Some(path);
+                row.source_paths = paths;
                 row.inspection = Some(insp);
                 row.inspect_error = None;
                 row.detected_padding = detected_padding;
@@ -216,7 +238,7 @@ impl ImportWizardState {
             }
             Err(err) => {
                 let row = &mut self.channels[index];
-                row.source_path = Some(path);
+                row.source_paths = paths;
                 row.inspection = None;
                 row.detected_padding.clear();
                 row.resolved_seeds.clear();
@@ -230,7 +252,7 @@ impl ImportWizardState {
         let Some(row) = self.channels.get_mut(index) else {
             return;
         };
-        row.source_path = None;
+        row.source_paths.clear();
         row.inspection = None;
         row.inspect_error = None;
         row.detected_padding.clear();
@@ -255,8 +277,8 @@ impl ImportWizardState {
             ChannelSourceKind::Intensity => {
                 if row.detected_padding.is_empty()
                     && let Some(ref insp) = row.inspection
-                    && let Some(ref p) = row.source_path
-                    && let Ok((ds, _)) = SourceDataset::open(p)
+                    && !row.source_paths.is_empty()
+                    && let Ok((ds, _)) = SourceDataset::open_paths(&row.source_paths)
                 {
                     let ch_indices: Vec<u32> = (0..insp.channels.len() as u32).collect();
                     row.detected_padding = detect_border_padding(&ds, &ch_indices)
@@ -273,28 +295,86 @@ impl ImportWizardState {
         }
     }
 
+    pub fn set_destination_mode(&mut self, mode: DestinationMode) {
+        if self.running.is_some() || self.pending_warnings.is_some() {
+            return;
+        }
+        if self.destination_mode != mode {
+            self.destination_mode = mode;
+            self.confirmed_overwrite_path = None;
+            if mode == DestinationMode::Saved && self.destination_dir.is_none() {
+                self.destination_dir = self.first_source_parent();
+            }
+        }
+    }
+
     pub fn set_destination_dir(&mut self, dir: PathBuf) {
         if self.running.is_some() || self.pending_warnings.is_some() {
             return;
         }
         if self.destination_dir.as_ref() != Some(&dir) {
             self.destination_dir = Some(dir);
-            self.confirm_overwrite = false;
+            self.confirmed_overwrite_path = None;
+        }
+    }
+
+    pub fn first_source_parent(&self) -> Option<PathBuf> {
+        self.channels
+            .iter()
+            .filter(|c| c.inspection.is_some())
+            .chain(self.channels.iter())
+            .find_map(|c| c.source_paths.first().map(PathBuf::as_path))
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    pub fn placeholder_dataset_name(&self) -> String {
+        self.channels
+            .iter()
+            .filter(|c| c.inspection.is_some())
+            .chain(self.channels.iter())
+            .find_map(|c| derive_sources_name(&c.source_paths))
+            .unwrap_or_else(|| "Untitled dataset".to_string())
+    }
+
+    pub fn effective_dataset_name(&self) -> String {
+        let trimmed = self.dataset_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            self.placeholder_dataset_name()
+        }
+    }
+
+    pub fn placeholder_package_file_name(&self) -> String {
+        sanitize_package_file_name(&self.effective_dataset_name())
+    }
+
+    pub fn validated_saved_package_name(&self) -> Result<String, String> {
+        let raw = self.package_file_name.trim();
+        if raw.is_empty() {
+            Ok(self.placeholder_package_file_name())
+        } else {
+            validate_package_file_name(raw).map_err(|e| e.to_string())
         }
     }
 
     pub fn resolved_destination(&self) -> Option<PathBuf> {
-        let dir = self.destination_dir.as_ref()?;
-        let raw = self.package_file_name.trim();
-        if raw.is_empty() {
+        if self.destination_mode == DestinationMode::Temporary {
             return None;
         }
-        let name = if raw.ends_with(".m4d") {
-            raw.to_string()
-        } else {
-            format!("{raw}.m4d")
-        };
+        let dir = self.destination_dir.as_ref()?;
+        let name = self.validated_saved_package_name().ok()?;
         Some(dir.join(name))
+    }
+
+    pub fn is_overwrite_confirmed(&self, dest: &Path) -> bool {
+        self.confirmed_overwrite_path.as_deref() == Some(dest)
+    }
+
+    pub fn set_overwrite_confirmed(&mut self, dest: &Path, confirmed: bool) {
+        self.confirmed_overwrite_path = confirmed.then(|| dest.to_path_buf());
     }
 
     pub fn poll(&mut self) -> bool {
@@ -315,16 +395,27 @@ impl ImportWizardState {
                 match done {
                     Ok(out) => {
                         if out.warnings.is_empty() {
-                            self.finished_path = Some(out.destination_path);
+                            let auto_open = finished.temp_guard.is_some();
+                            self.finished = Some(FinishedImport {
+                                path: out.destination_path,
+                                temp_guard: finished.temp_guard.take(),
+                                suggested_save_dir: finished.suggested_save_dir.take(),
+                                auto_open,
+                            });
                         } else {
                             self.pending_warnings = Some(PendingImportWarnings {
                                 path: out.destination_path,
                                 warnings: out.warnings,
                                 overwrote_existing: finished.overwrote_existing,
+                                temp_guard: finished.temp_guard.take(),
+                                suggested_save_dir: finished.suggested_save_dir.take(),
                             });
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        drop(finished.temp_guard.take());
+                        self.error = Some(e);
+                    }
                 }
             }
             Err(TryRecvError::Disconnected) => {
@@ -333,6 +424,7 @@ impl ImportWizardState {
                 if let Some(handle) = finished.worker.take() {
                     let _ = handle.join();
                 }
+                drop(finished.temp_guard.take());
                 self.error = Some("Packaging worker terminated unexpectedly".to_string());
             }
             Err(TryRecvError::Empty) => {}
@@ -346,6 +438,7 @@ impl ImportWizardState {
             if let Some(handle) = run.worker.take() {
                 let _ = handle.join();
             }
+            drop(run.temp_guard.take());
             self.error = None;
         }
     }
@@ -354,16 +447,12 @@ impl ImportWizardState {
         if self.running.is_some() || self.pending_warnings.is_some() {
             return;
         }
-        let Some(dest) = self.resolved_destination() else {
-            self.error = Some("Destination path is required".to_string());
-            return;
-        };
         let shared_owner = self.shared_bg_owner();
         let mut ch_cfgs = Vec::new();
         for (idx, row) in self.channels.iter().enumerate() {
-            let Some(ref path) = row.source_path else {
+            if row.source_paths.is_empty() {
                 continue;
-            };
+            }
             let bg = if row.kind == ChannelSourceKind::Intensity
                 && shared_owner.is_none_or(|owner| owner == idx)
             {
@@ -390,7 +479,7 @@ impl ImportWizardState {
                 BackgroundMaskConfig::default()
             };
             ch_cfgs.push(ChannelSourceConfig {
-                source_path: path.clone(),
+                source_paths: row.source_paths.clone(),
                 label: row.label.clone(),
                 kind: row.kind,
                 repeat_across_time: row.repeat_across_time,
@@ -401,10 +490,45 @@ impl ImportWizardState {
             self.error = Some("Add at least one channel source".to_string());
             return;
         }
-        let overwrote_existing = self.confirm_overwrite && std::fs::symlink_metadata(&dest).is_ok();
-        let mut cfg = PackagingConfig::default_for(ch_cfgs[0].source_path.clone(), dest);
+
+        let dataset_name = self.effective_dataset_name();
+        let suggested_save_dir = self.first_source_parent();
+        let (dest, overwrite, overwrote_existing, temp_guard) = match self.destination_mode {
+            DestinationMode::Temporary => {
+                let hint = sanitize_package_file_name(&dataset_name);
+                match TempPackageGuard::create(None, &hint) {
+                    Ok(guard) => {
+                        let p = guard.package_dir().to_path_buf();
+                        (p, false, false, Some(guard))
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Failed to create temporary storage: {err}"));
+                        return;
+                    }
+                }
+            }
+            DestinationMode::Saved => {
+                if let Err(err) = self.validated_saved_package_name() {
+                    self.error = Some(err);
+                    return;
+                }
+                let Some(dest) = self.resolved_destination() else {
+                    self.error = Some("Destination directory is required".to_string());
+                    return;
+                };
+                let confirmed = self.is_overwrite_confirmed(&dest);
+                let existed = std::fs::symlink_metadata(&dest).is_ok();
+                if existed && !confirmed {
+                    self.error = Some("Confirm overwrite before replacing existing package".into());
+                    return;
+                }
+                (dest, confirmed, confirmed && existed, None)
+            }
+        };
+
+        let mut cfg = PackagingConfig::default_for(ch_cfgs[0].source_paths[0].clone(), dest);
         cfg.channels = ch_cfgs;
-        cfg.dataset_name = self.dataset_name.trim().to_string();
+        cfg.dataset_name = dataset_name;
         cfg.dataset_description = self.dataset_description.clone();
         cfg.target_intensity = self.target_intensity;
         if self.spacing_known {
@@ -416,8 +540,8 @@ impl ImportWizardState {
             ]);
             cfg.preferred_physical_unit = Some(self.spacing_unit);
         }
-        cfg.overwrite = self.confirm_overwrite;
-        self.confirm_overwrite = false;
+        cfg.overwrite = overwrite;
+        self.confirmed_overwrite_path = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -432,7 +556,7 @@ impl ImportWizardState {
             }
         });
         self.error = None;
-        self.finished_path = None;
+        self.finished = None;
         self.pending_warnings = None;
         self.running = Some(RunningImport {
             cancel,
@@ -441,17 +565,85 @@ impl ImportWizardState {
             last_progress: None,
             worker: Some(worker),
             overwrote_existing,
+            temp_guard,
+            suggested_save_dir,
         });
     }
 }
 
 pub enum ImportUiAction {
-    PickChannelFile(u64),
+    PickChannelFiles(u64),
     PickChannelFolder(u64),
     PickDestinationDir,
-    OpenPackaged(PathBuf),
+    OpenPackaged(FinishedImport),
     ToggleTheme,
     Close,
+}
+
+pub(crate) fn derive_sources_name(paths: &[PathBuf]) -> Option<String> {
+    match paths {
+        [] => None,
+        [single] => derive_source_name(single),
+        many => {
+            let stems: Vec<String> = many.iter().filter_map(|p| derive_source_name(p)).collect();
+            if let Some(first) = stems.first() {
+                let mut prefix_chars: Vec<char> = first.chars().collect();
+                for s in &stems[1..] {
+                    let matching = prefix_chars
+                        .iter()
+                        .zip(s.chars())
+                        .take_while(|(a, b)| **a == *b)
+                        .count();
+                    prefix_chars.truncate(matching);
+                }
+                let mut candidate: String = prefix_chars.into_iter().collect();
+                candidate = candidate
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    .to_string();
+                let chars: Vec<char> = candidate.chars().collect();
+                if chars.len() >= 2
+                    && matches!(chars[chars.len() - 1], 't' | 'T' | 'z' | 'Z')
+                    && matches!(chars[chars.len() - 2], '_' | '-' | '.' | ' ')
+                {
+                    candidate.pop();
+                }
+                let cleaned = candidate.trim_end_matches(['_', '-', '.', ' ']).trim();
+                if cleaned.len() >= 2 {
+                    return Some(cleaned.to_string());
+                }
+            }
+            let shared_parent = many[0].parent().filter(|parent| {
+                !parent.as_os_str().is_empty() && many.iter().all(|p| p.parent() == Some(*parent))
+            });
+            shared_parent
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| derive_source_name(&many[0]))
+        }
+    }
+}
+
+pub(crate) fn derive_source_name(path: &Path) -> Option<String> {
+    let raw = if path.is_dir() {
+        path.file_name()?.to_string_lossy().into_owned()
+    } else {
+        let stem = path.file_stem()?.to_string_lossy().into_owned();
+        if let Some(stripped) = stem
+            .strip_suffix(".ome")
+            .or_else(|| stem.strip_suffix(".OME"))
+        {
+            stripped.to_string()
+        } else {
+            stem
+        }
+    };
+    let trimmed = raw.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub(crate) fn phase_label(phase: PackagingPhase) -> &'static str {

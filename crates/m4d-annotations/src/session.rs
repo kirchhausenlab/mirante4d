@@ -288,7 +288,32 @@ fn remove_locked_session_dir(dir: &Path, lock: File) -> io::Result<()> {
         ignore_not_found(fs::remove_file(&lock_path))?;
         ignore_not_found(fs::remove_dir(dir))?;
     }
+    if let Some(parent) = dir.parent() {
+        let _ = fs::remove_dir(parent);
+    }
     Ok(())
+}
+
+pub fn remove_orphan_sessions_for_package(scratch_root: Option<&Path>, package_id: Uuid) {
+    let base = resolve_sessions_base(scratch_root, package_id);
+    let Ok(entries) = fs::read_dir(&base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let lock_path = dir.join("session.lock");
+        let Ok(lock) = open_existing_exclusive_lock(&lock_path) else {
+            continue;
+        };
+        let _ = remove_locked_session_dir(&dir, lock);
+    }
+    let _ = fs::remove_dir(&base);
 }
 
 fn sqlite_probe_table(path: &Path, table: &str, query: &str) -> SqliteProbe {

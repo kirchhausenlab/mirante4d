@@ -14,21 +14,31 @@ pub enum SingleDrop {
     Multiple,
 }
 
-pub fn read_single_drop(ctx: &egui::Context) -> SingleDrop {
+pub fn read_dropped_paths(ctx: &egui::Context) -> Vec<PathBuf> {
     ctx.input(|i| {
-        if i.raw.dropped_files.is_empty() {
-            SingleDrop::None
-        } else if i.raw.dropped_files.len() > 1 {
-            SingleDrop::Multiple
-        } else {
-            let p = i.raw.dropped_files[0].path();
-            if p.as_os_str().is_empty() {
-                SingleDrop::None
-            } else {
-                SingleDrop::Path(p.to_path_buf())
-            }
-        }
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| {
+                let p = f.path();
+                (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
+            })
+            .collect()
     })
+}
+
+pub fn read_single_drop(ctx: &egui::Context) -> SingleDrop {
+    SingleDrop::from_paths(read_dropped_paths(ctx))
+}
+
+impl SingleDrop {
+    pub fn from_paths(mut paths: Vec<PathBuf>) -> Self {
+        match paths.len() {
+            0 => Self::None,
+            1 => Self::Path(paths.pop().unwrap()),
+            _ => Self::Multiple,
+        }
+    }
 }
 
 pub fn is_m4d_dir(p: &Path) -> bool {
@@ -79,6 +89,101 @@ pub fn path_drop_zone(
     fallback_highlight: bool,
     disabled: bool,
 ) -> DropZoneOutput {
+    let summary = path.map(|p| {
+        let text = p.display().to_string();
+        (text.clone(), text)
+    });
+    drop_zone_ui(
+        ui,
+        id,
+        pal,
+        summary.as_ref().map(|(d, h)| (d.as_str(), h.as_str())),
+        prompt,
+        fallback_highlight,
+        disabled,
+    )
+}
+
+pub fn paths_drop_zone(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    pal: &UiPalette,
+    paths: &[PathBuf],
+    prompt: &str,
+    fallback_highlight: bool,
+    disabled: bool,
+) -> DropZoneOutput {
+    let summary = format_paths_summary(paths);
+    drop_zone_ui(
+        ui,
+        id,
+        pal,
+        summary.as_ref().map(|(d, h)| (d.as_str(), h.as_str())),
+        prompt,
+        fallback_highlight,
+        disabled,
+    )
+}
+
+fn format_paths_summary(paths: &[PathBuf]) -> Option<(String, String)> {
+    match paths {
+        [] => None,
+        [single] => {
+            let text = single.display().to_string();
+            Some((text.clone(), text))
+        }
+        many => {
+            let noun = if many.iter().all(|p| p.is_file()) {
+                "files"
+            } else if many.iter().all(|p| p.is_dir()) {
+                "folders"
+            } else {
+                "items"
+            };
+            let label_for = |p: &Path| -> String {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            };
+            let first = label_for(&many[0]);
+            let last = label_for(&many[many.len() - 1]);
+            let display = if many.len() == 2 {
+                format!("2 {noun} ({first}, {last})")
+            } else {
+                format!("{} {noun} ({first} \u{2026} {last})", many.len())
+            };
+
+            let shared_parent = many[0].parent().filter(|parent| {
+                !parent.as_os_str().is_empty() && many.iter().all(|p| p.parent() == Some(*parent))
+            });
+            let mut lines = Vec::new();
+            if let Some(parent) = shared_parent {
+                lines.push(parent.display().to_string());
+                for p in many.iter().take(20) {
+                    lines.push(format!("  {}", label_for(p)));
+                }
+            } else {
+                for p in many.iter().take(20) {
+                    lines.push(p.display().to_string());
+                }
+            }
+            if many.len() > 20 {
+                lines.push(format!("  \u{2026} and {} more", many.len() - 20));
+            }
+            Some((display, lines.join("\n")))
+        }
+    }
+}
+
+fn drop_zone_ui(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    pal: &UiPalette,
+    summary: Option<(&str, &str)>,
+    prompt: &str,
+    fallback_highlight: bool,
+    disabled: bool,
+) -> DropZoneOutput {
     let hovered_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
     let zone_id = ui.make_persistent_id(id);
@@ -110,7 +215,7 @@ pub fn path_drop_zone(
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(p) = path {
+            if let Some((display, hover)) = summary {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -120,17 +225,16 @@ pub fn path_drop_zone(
                             clear_clicked = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let display = p.display().to_string();
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&display)
+                                    RichText::new(display)
                                         .monospace()
                                         .size(11.5)
                                         .color(pal.text_primary),
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(display);
+                            .on_hover_text(hover);
                         });
                     });
                 });

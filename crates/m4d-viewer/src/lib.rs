@@ -42,7 +42,7 @@ pub use residency::{
     PublishedPresentation, ResidencyManager, ResidencyPublishReport, ResidencyStats, StageOptions,
 };
 pub use session::{FrameReport, ViewerSession};
-pub use session_lifecycle::ParkedSession;
+pub use session_lifecycle::{ParkedSession, RelocateError};
 pub use state::{
     AxisSnap, BackgroundPreset, ChannelSelection, DEFAULT_CHANNEL_COLORS, FocusRoiState,
     INTERACTIVE_RES_SCALE, LayoutMode, MeasurementState, MemoryBudgets, PanelKind, ViewerState,

@@ -96,6 +96,7 @@ pub(crate) struct SharedSliceOptions<'a> {
     pub quality_preference: bool,
     pub horizon_frames: usize,
     pub non_const_per_lod: &'a [usize],
+    pub vol_visible_channels: &'a [u32],
     pub focus_bounds: Option<ClipBounds>,
 }
 
@@ -187,7 +188,8 @@ pub(crate) fn choose_shared_slice_lod(
                 let overlap = unique_non_const_keys
                     .iter()
                     .filter(|k| {
-                        k.bx >= bmin[0]
+                        opts.vol_visible_channels.binary_search(&k.c).is_ok()
+                            && k.bx >= bmin[0]
                             && k.bx < bmax_excl[0]
                             && k.by >= bmin[1]
                             && k.by < bmax_excl[1]
@@ -271,6 +273,7 @@ pub(crate) fn compute_extra_3d_per_lod(
     base_non_const_per_lod: &[usize],
     slice_lod: Option<u32>,
     slice_non_const_keys: &HashSet<BrickKey>,
+    vol_visible_channels: &[u32],
     focus_bounds: Option<ClipBounds>,
 ) -> Vec<usize> {
     let mut extra = base_non_const_per_lod.to_vec();
@@ -283,6 +286,7 @@ pub(crate) fn compute_extra_3d_per_lod(
             .iter()
             .filter(|k| {
                 k.lod == slod
+                    && vol_visible_channels.binary_search(&k.c).is_ok()
                     && k.bx >= bmin[0]
                     && k.bx < bmax_excl[0]
                     && k.by >= bmin[1]

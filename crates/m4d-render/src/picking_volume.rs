@@ -256,10 +256,14 @@ pub fn pick_volume_ray_cached(
         rd.z / level_spacing.z,
     );
     let vox_per_unit = dir_vox.length().max(1e-6);
-    let active_apps = &query.appearances[..query.appearances.len().min(MAX_VOLUME_CHANNELS)];
-    let any_iso = active_apps
+    let active_apps: Vec<(usize, &ChannelAppearance)> = query
+        .appearances
         .iter()
-        .any(|a| a.visible && a.mode == RenderMode::Iso);
+        .enumerate()
+        .filter(|(_, a)| a.visible)
+        .take(MAX_VOLUME_CHANNELS)
+        .collect();
+    let any_iso = active_apps.iter().any(|(_, a)| a.mode == RenderMode::Iso);
     let (step_vox, max_steps) = if any_iso {
         (0.5, 4096usize)
     } else {
@@ -312,27 +316,25 @@ pub fn pick_volume_ray_cached(
         let mut step_dvr_best_raw = 0.0f32;
         let mut step_dvr_best_contrib = 0.0f32;
 
-        for (c, app) in active_apps.iter().enumerate() {
-            if !app.visible {
-                continue;
-            }
+        for (slot, &(orig_ch, app)) in active_apps.iter().enumerate() {
+            let ch_u32 = orig_ch as u32;
             if app.mode == RenderMode::Iso {
-                let Some(raw) = sampler.sample_iso(world, c as u32) else {
-                    prev_iso_valid[c] = false;
+                let Some(raw) = sampler.sample_iso(world, ch_u32) else {
+                    prev_iso_valid[slot] = false;
                     continue;
                 };
                 if !raw.is_finite() {
-                    prev_iso_valid[c] = false;
+                    prev_iso_valid[slot] = false;
                     continue;
                 }
                 let side = iso_side_cpu(raw, app);
-                let crossed = side == 0 || (prev_iso_valid[c] && prev_iso_side[c] * side < 0);
+                let crossed = side == 0 || (prev_iso_valid[slot] && prev_iso_side[slot] * side < 0);
                 if crossed {
                     let mut hit = sampler.refine_iso_hit(
                         manifest,
                         (ro, rd),
                         (t_enter, t, dt),
-                        (c as u32, raw, prev_iso_valid[c], prev_iso_side[c], lxyz),
+                        (ch_u32, raw, prev_iso_valid[slot], prev_iso_side[slot], lxyz),
                         app,
                         query.appearances,
                     );
@@ -343,12 +345,12 @@ pub fn pick_volume_ray_cached(
                     }
                     return hit;
                 }
-                prev_iso_side[c] = side;
-                prev_iso_valid[c] = true;
+                prev_iso_side[slot] = side;
+                prev_iso_valid[slot] = true;
                 continue;
             }
             let Some(raw) =
-                (sampler.sample_level_voxel)(sampler.timepoint, c as u32, sampler.lod, lxyz)
+                (sampler.sample_level_voxel)(sampler.timepoint, ch_u32, sampler.lod, lxyz)
             else {
                 continue;
             };
@@ -361,7 +363,7 @@ pub fn pick_volume_ray_cached(
                     step_dvr_sigma += sigma;
                     if sigma > step_dvr_best_contrib {
                         step_dvr_best_contrib = sigma;
-                        step_dvr_best_ch = c as u32;
+                        step_dvr_best_ch = ch_u32;
                         step_dvr_best_raw = raw;
                     }
                 }
@@ -374,17 +376,17 @@ pub fn pick_volume_ray_cached(
                     .max(0.1);
                     let score = mapped * opacity * color_w;
                     let better_raw = if app.invert {
-                        raw < best_mip_raw[c]
+                        raw < best_mip_raw[slot]
                     } else {
-                        raw > best_mip_raw[c]
+                        raw > best_mip_raw[slot]
                     };
-                    if best_mip_hit[c].is_none()
-                        || score > best_mip_score[c] + 1e-6
-                        || ((score - best_mip_score[c]).abs() <= 1e-6 && better_raw)
+                    if best_mip_hit[slot].is_none()
+                        || score > best_mip_score[slot] + 1e-6
+                        || ((score - best_mip_score[slot]).abs() <= 1e-6 && better_raw)
                     {
-                        best_mip_score[c] = score;
-                        best_mip_raw[c] = raw;
-                        best_mip_hit[c] = Some((world, full_v, raw));
+                        best_mip_score[slot] = score;
+                        best_mip_raw[slot] = raw;
+                        best_mip_hit[slot] = Some((world, full_v, raw));
                     }
                 }
             }
@@ -411,16 +413,16 @@ pub fn pick_volume_ray_cached(
 
     let mut best = PickResult::default();
     let mut win_mip_score = 0.0f32;
-    for (c, hit) in best_mip_hit.iter().enumerate() {
+    for (slot, hit) in best_mip_hit.iter().enumerate() {
         if let Some((w, v, raw)) = *hit
-            && best_mip_score[c] > win_mip_score
+            && best_mip_score[slot] > win_mip_score
         {
-            win_mip_score = best_mip_score[c];
+            win_mip_score = best_mip_score[slot];
             best = PickResult {
                 hit: true,
                 world_pos: w,
                 voxel_pos: v,
-                winning_channel: c as u32,
+                winning_channel: active_apps[slot].0 as u32,
                 raw_value: raw,
                 surface_normal: None,
                 channel_values: Vec::new(),

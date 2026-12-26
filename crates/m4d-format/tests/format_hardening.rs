@@ -677,3 +677,150 @@ fn package_writer_poisons_on_dirty_buffer_error_and_scratch_resolves_relative_pa
         assert!(status.success());
     }
 }
+
+#[test]
+fn temp_package_guard_locking_sweep_name_validation_and_atomic_relocate() {
+    use m4d_format::{
+        CopyOutcome, RenameOutcome, TempPackageGuard, copy_package_dir_atomic,
+        sanitize_package_file_name, sweep_stale_temp_packages, try_rename_package_dir,
+        validate_package_file_name,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    assert_eq!(validate_package_file_name("embryo").unwrap(), "embryo.m4d");
+    assert_eq!(
+        validate_package_file_name("embryo.m4d").unwrap(),
+        "embryo.m4d"
+    );
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape.m4d",
+        "a/b.m4d",
+        "a\\b.m4d",
+        ".hidden.m4d",
+        "CON.m4d",
+        "nul",
+        "COM1.m4d",
+    ] {
+        assert!(
+            validate_package_file_name(bad).is_err(),
+            "must reject invalid package name {bad:?}"
+        );
+    }
+    assert_eq!(sanitize_package_file_name("CON"), "dataset.m4d");
+    assert_eq!(sanitize_package_file_name("a/b:c"), "a_b_c.m4d");
+
+    let scratch = tempdir().unwrap();
+    let live_guard = TempPackageGuard::create(Some(scratch.path()), "live").unwrap();
+    let live_manifest = make_manifest("LiveTemp", [8, 8, 8], 1);
+    let live_pkg_id = live_manifest.package_identifier;
+    {
+        let bins = live_manifest.intensity_type.histogram_bins();
+        let writer = PackageWriter::create(live_guard.package_dir(), live_manifest).unwrap();
+        let hist = vec![0u64; bins];
+        writer.finish(&[hist], false).unwrap();
+    }
+    assert!(live_guard.package_dir().is_dir());
+
+    let stale_wrapper = scratch
+        .path()
+        .join("temp-packages")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&stale_wrapper).unwrap();
+    let stale_lock_path = stale_wrapper.join("temp.lock");
+    drop(m4d_format::os::open_exclusive_lock(&stale_lock_path).unwrap());
+    let stale_manifest = make_manifest("StaleTemp", [8, 8, 8], 1);
+    let stale_pkg_id = stale_manifest.package_identifier;
+    {
+        let bins = stale_manifest.intensity_type.histogram_bins();
+        let writer =
+            PackageWriter::create(stale_wrapper.join("stale.m4d"), stale_manifest).unwrap();
+        let hist = vec![0u64; bins];
+        writer.finish(&[hist], false).unwrap();
+    }
+
+    let swept = sweep_stale_temp_packages(Some(scratch.path()));
+    assert_eq!(swept, vec![stale_pkg_id]);
+    assert!(!stale_wrapper.exists());
+    assert!(live_guard.package_dir().is_dir());
+    assert!(!swept.contains(&live_pkg_id));
+
+    assert!(
+        try_rename_package_dir(live_guard.package_dir(), live_guard.wrapper_dir(), true).is_err()
+    );
+    assert!(
+        try_rename_package_dir(
+            live_guard.package_dir(),
+            &live_guard.package_dir().join("nested.m4d"),
+            true
+        )
+        .is_err()
+    );
+
+    let dst_root = tempdir().unwrap();
+    let copied_dest = dst_root.path().join("copied.m4d");
+    let cancel = AtomicBool::new(true);
+    let cancelled = copy_package_dir_atomic(
+        live_guard.package_dir(),
+        &copied_dest,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(cancelled, CopyOutcome::Cancelled);
+    assert!(!copied_dest.exists());
+
+    let no_cancel = AtomicBool::new(false);
+    let mut progress_seen = false;
+    let copied = copy_package_dir_atomic(
+        live_guard.package_dir(),
+        &copied_dest,
+        false,
+        &no_cancel,
+        |p| {
+            assert!(p.copied_bytes <= p.total_bytes);
+            progress_seen = true;
+        },
+    )
+    .unwrap();
+    assert_eq!(copied, CopyOutcome::Copied);
+    assert!(progress_seen);
+    assert!(copied_dest.join("shards").is_dir());
+    let reader = PackageReader::open(&copied_dest).unwrap();
+    assert_eq!(reader.manifest().package_identifier, live_pkg_id);
+    drop(reader);
+
+    assert!(
+        copy_package_dir_atomic(
+            live_guard.package_dir(),
+            &copied_dest,
+            false,
+            &no_cancel,
+            |_| {}
+        )
+        .is_err()
+    );
+
+    let renamed_dest = scratch.path().join("promoted_same_fs.m4d");
+    fs::create_dir_all(&renamed_dest).unwrap();
+    fs::write(renamed_dest.join("old.txt"), b"old").unwrap();
+    assert!(try_rename_package_dir(live_guard.package_dir(), &renamed_dest, false).is_err());
+    let rename_out = try_rename_package_dir(live_guard.package_dir(), &renamed_dest, true).unwrap();
+    assert_eq!(rename_out, RenameOutcome::Renamed);
+    assert!(!renamed_dest.join("old.txt").exists());
+    assert_eq!(
+        PackageReader::open(&renamed_dest)
+            .unwrap()
+            .manifest()
+            .package_identifier,
+        live_pkg_id
+    );
+
+    let live_wrapper = live_guard.wrapper_dir().to_path_buf();
+    drop(live_guard);
+    assert!(!live_wrapper.exists());
+}

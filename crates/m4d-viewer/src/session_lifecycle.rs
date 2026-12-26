@@ -10,6 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub struct RelocateError {
+    pub session: Option<Box<ViewerSession>>,
+    pub message: String,
+    pub relocated_to: Option<PathBuf>,
+}
+
 pub struct ParkedSession {
     pub path: PathBuf,
     pub dataset_name: String,
@@ -22,6 +28,14 @@ pub struct ParkedSession {
 }
 
 impl ParkedSession {
+    pub fn has_unsaved_seg(&self) -> bool {
+        self.annotations.has_unsaved_seg()
+    }
+
+    pub fn has_unsaved_tracks(&self) -> bool {
+        self.annotations.has_unsaved_tracks()
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
         self.annotations.has_unsaved_changes()
     }
@@ -115,7 +129,201 @@ impl ViewerSession {
             last_track_pulse: Instant::now(),
             motion_3d_until: None,
             published_panel_targets: [None; 4],
+            wakeup: None,
         })
+    }
+
+    pub fn relocate_package_path<F>(self, relocate: F) -> Result<(Self, bool), RelocateError>
+    where
+        F: FnOnce(&std::path::Path) -> Result<Option<PathBuf>, String>,
+    {
+        if self.annotations.is_seg_job_running() || self.annotations.has_active_seg_stroke() {
+            return Err(RelocateError {
+                session: Some(Box::new(self)),
+                message: "Wait for active segmentation edit to finish before saving dataset"
+                    .to_string(),
+                relocated_to: None,
+            });
+        }
+        let Self {
+            path: old_path,
+            reader,
+            mut state,
+            residency,
+            mut playback,
+            histograms,
+            auto_contrast_stage,
+            last_published_volume_lod,
+            last_target_volume_lod,
+            last_slice_viewports,
+            last_slice_non_const_slots,
+            plan_cache,
+            focus_estimate_cache,
+            mut annotations,
+            opened_at,
+            last_track_pulse,
+            motion_3d_until,
+            published_panel_targets,
+            wakeup,
+        } = self;
+
+        drop(residency);
+        drop(reader);
+
+        let relocate_res = relocate(&old_path);
+        match relocate_res {
+            Ok(Some(new_path)) => match PackageReader::open(&new_path) {
+                Ok(new_reader) => {
+                    let reader = Arc::new(new_reader);
+                    let mut residency =
+                        ResidencyManager::new(Arc::clone(&reader), state.budgets.ram_bytes);
+                    residency.set_wakeup(wakeup.clone());
+                    annotations.set_package_dir(new_path.clone());
+                    state.mark_all_dirty();
+                    if playback.is_playing() {
+                        playback.reprepare();
+                    }
+                    Ok((
+                        Self {
+                            path: new_path,
+                            reader,
+                            state,
+                            residency,
+                            playback,
+                            histograms,
+                            auto_contrast_stage,
+                            last_published_volume_lod,
+                            last_target_volume_lod,
+                            last_slice_viewports,
+                            last_slice_non_const_slots,
+                            plan_cache,
+                            focus_estimate_cache,
+                            annotations,
+                            opened_at,
+                            last_track_pulse,
+                            motion_3d_until,
+                            published_panel_targets,
+                            wakeup,
+                        },
+                        true,
+                    ))
+                }
+                Err(err) => Err(RelocateError {
+                    session: None,
+                    message: format!("Saved package could not be reopened: {err}"),
+                    relocated_to: Some(new_path),
+                }),
+            },
+            Ok(None) => match PackageReader::open(&old_path) {
+                Ok(reopened) => {
+                    let reader = Arc::new(reopened);
+                    let mut residency =
+                        ResidencyManager::new(Arc::clone(&reader), state.budgets.ram_bytes);
+                    residency.set_wakeup(wakeup.clone());
+                    state.mark_all_dirty();
+                    if playback.is_playing() {
+                        playback.reprepare();
+                    }
+                    Ok((
+                        Self {
+                            path: old_path,
+                            reader,
+                            state,
+                            residency,
+                            playback,
+                            histograms,
+                            auto_contrast_stage,
+                            last_published_volume_lod,
+                            last_target_volume_lod,
+                            last_slice_viewports,
+                            last_slice_non_const_slots,
+                            plan_cache,
+                            focus_estimate_cache,
+                            annotations,
+                            opened_at,
+                            last_track_pulse,
+                            motion_3d_until,
+                            published_panel_targets,
+                            wakeup,
+                        },
+                        false,
+                    ))
+                }
+                Err(err) => Err(RelocateError {
+                    session: None,
+                    message: format!("Failed to reopen temporary package: {err}"),
+                    relocated_to: None,
+                }),
+            },
+            Err(reloc_err) => match PackageReader::open(&old_path) {
+                Ok(reopened) => {
+                    let reader = Arc::new(reopened);
+                    let mut residency =
+                        ResidencyManager::new(Arc::clone(&reader), state.budgets.ram_bytes);
+                    residency.set_wakeup(wakeup.clone());
+                    state.mark_all_dirty();
+                    if playback.is_playing() {
+                        playback.reprepare();
+                    }
+                    Err(RelocateError {
+                        session: Some(Box::new(Self {
+                            path: old_path,
+                            reader,
+                            state,
+                            residency,
+                            playback,
+                            histograms,
+                            auto_contrast_stage,
+                            last_published_volume_lod,
+                            last_target_volume_lod,
+                            last_slice_viewports,
+                            last_slice_non_const_slots,
+                            plan_cache,
+                            focus_estimate_cache,
+                            annotations,
+                            opened_at,
+                            last_track_pulse,
+                            motion_3d_until,
+                            published_panel_targets,
+                            wakeup,
+                        })),
+                        message: reloc_err,
+                        relocated_to: None,
+                    })
+                }
+                Err(reopen_err) => Err(RelocateError {
+                    session: None,
+                    message: format!(
+                        "{reloc_err}; failed to reopen temporary package: {reopen_err}"
+                    ),
+                    relocated_to: None,
+                }),
+            },
+        }
+    }
+
+    pub fn rebind_package_path(&mut self, new_path: PathBuf) -> Result<(), String> {
+        if self.annotations.is_seg_job_running() || self.annotations.has_active_seg_stroke() {
+            return Err(
+                "Wait for active segmentation edit to finish before saving dataset".to_string(),
+            );
+        }
+        let new_reader = Arc::new(PackageReader::open(&new_path).map_err(|e| e.to_string())?);
+        if new_reader.manifest().package_identifier != self.reader.manifest().package_identifier {
+            return Err("Saved package identifier does not match active session".to_string());
+        }
+        let mut new_residency =
+            ResidencyManager::new(Arc::clone(&new_reader), self.state.budgets.ram_bytes);
+        new_residency.set_wakeup(self.wakeup.clone());
+        self.residency = new_residency;
+        self.reader = new_reader;
+        self.path = new_path.clone();
+        self.annotations.set_package_dir(new_path);
+        self.state.mark_all_dirty();
+        if self.playback.is_playing() {
+            self.playback.reprepare();
+        }
+        Ok(())
     }
 
     pub fn estimate_focus_roi(&mut self, atlas_slot_capacity: usize) -> FocusRoiEstimate {
@@ -125,6 +333,7 @@ impl ViewerSession {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| c.visible.then_some(i as u32))
+            .take(m4d_render::MAX_VOLUME_CHANNELS)
             .collect();
         let slice_slots = if self.state.layout.shows(crate::state::PanelKind::Volume3D) {
             self.last_slice_non_const_slots
@@ -144,7 +353,13 @@ impl ViewerSession {
     }
 
     pub fn default_focus_half_extent_norm(&self, atlas_slot_capacity: usize) -> [f64; 3] {
-        let vis = self.state.channels.iter().filter(|c| c.visible).count();
+        let vis = self
+            .state
+            .channels
+            .iter()
+            .filter(|c| c.visible)
+            .count()
+            .min(m4d_render::MAX_VOLUME_CHANNELS);
         default_focus_half_extent_norm(self.reader.manifest(), vis, atlas_slot_capacity)
     }
 }

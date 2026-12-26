@@ -102,8 +102,16 @@ pub struct ParkedAnnotations {
 }
 
 impl ParkedAnnotations {
+    pub fn has_unsaved_seg(&self) -> bool {
+        !self.seg_dirty_channels.is_empty()
+    }
+
+    pub fn has_unsaved_tracks(&self) -> bool {
+        !self.tracks_dirty_channels.is_empty()
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
-        !self.seg_dirty_channels.is_empty() || !self.tracks_dirty_channels.is_empty()
+        self.has_unsaved_seg() || self.has_unsaved_tracks()
     }
 
     pub fn close_clean(&mut self) {
@@ -456,9 +464,20 @@ impl AnnotationBridge {
         self.session_dir = None;
     }
 
-    pub fn has_unsaved_changes(&self) -> bool {
+    pub fn set_package_dir(&mut self, package_dir: PathBuf) {
+        self.package_dir = package_dir;
+    }
+
+    pub fn has_unsaved_seg(&self) -> bool {
         self.seg.as_ref().is_some_and(SegmentationStore::any_dirty)
-            || self.tracks.as_ref().is_some_and(TracksStore::any_dirty)
+    }
+
+    pub fn has_unsaved_tracks(&self) -> bool {
+        self.tracks.as_ref().is_some_and(TracksStore::any_dirty)
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.has_unsaved_seg() || self.has_unsaved_tracks()
     }
 
     pub fn has_undo_or_redo(&self) -> bool {

@@ -1,6 +1,6 @@
 use crate::app::{AppUi, SidebarTab};
 use crate::dialogs::{DialogChannel, DialogResult};
-use crate::drop_zone::{SingleDrop, is_m4d_dir, read_single_drop};
+use crate::drop_zone::{SingleDrop, is_m4d_dir, read_dropped_paths};
 use crate::icons::{Icon, icon_button};
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
@@ -68,10 +68,11 @@ impl AppUi {
         gpu: &GpuContext,
         import_finished: bool,
     ) {
-        let drop = if self.tab_confirm.is_none() {
-            read_single_drop(ctx)
+        let overlay_blocking = self.has_blocking_overlay();
+        let dropped_paths = if !overlay_blocking {
+            read_dropped_paths(ctx)
         } else {
-            SingleDrop::None
+            Vec::new()
         };
         let pal = UiPalette::for_mode(self.config.theme);
         let resources = self.resource_view_data(gpu);
@@ -98,7 +99,7 @@ impl AppUi {
                         .inner_margin(egui::Margin::same(16)),
                 )
                 .show(ui, |ui| {
-                    ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                    ui.add_enabled_ui(!overlay_blocking, |ui| {
                         if let Some(TabContent::Start {
                             import_wizard,
                             settings_open,
@@ -126,59 +127,65 @@ impl AppUi {
             self.telemetry.set_active(res_open);
             let wizard_busy = still_running || has_pending_warnings;
             let mut drop_handled = false;
-            match drop {
-                SingleDrop::None => {}
-                SingleDrop::Multiple => {
+            if !dropped_paths.is_empty() {
+                if dropped_paths.len() == 1 && is_m4d_dir(&dropped_paths[0]) {
+                    self.request_open_in_new_tab(gpu, &dropped_paths[0]);
+                    drop_handled = true;
+                } else if dropped_paths.iter().any(|p| is_m4d_dir(p)) {
                     if !wizard_busy
                         && let Some(TabContent::Start { import_wizard, .. }) =
                             self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
-                        import_wizard.error = Some("Drop one file or folder at a time".to_string());
+                        import_wizard.error = Some("Drop one .m4d dataset at a time".to_string());
                         drop_handled = true;
                     }
-                }
-                SingleDrop::Path(path) => {
-                    if is_m4d_dir(&path) {
-                        self.request_open_in_new_tab(gpu, &path);
-                        drop_handled = true;
-                    } else if !wizard_busy
-                        && let Some(TabContent::Start { import_wizard, .. }) =
-                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
-                    {
-                        let pointer = ctx.input(|i| i.pointer.latest_pos());
-                        let hit_idx = pointer.and_then(|pos| {
-                            drop_rects
+                } else if !wizard_busy
+                    && let Some(TabContent::Start { import_wizard, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                {
+                    let pointer = ctx.input(|i| i.pointer.latest_pos());
+                    let hit_idx = pointer.and_then(|pos| {
+                        drop_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(pos))
+                            .map(|(idx, _)| *idx)
+                    });
+                    let target_idx = hit_idx
+                        .or_else(|| {
+                            import_wizard
+                                .channels
                                 .iter()
-                                .find(|(_, r)| r.contains(pos))
-                                .map(|(idx, _)| *idx)
-                        });
-                        let target_idx = hit_idx
-                            .or_else(|| {
-                                import_wizard
-                                    .channels
-                                    .iter()
-                                    .position(|c| c.source_path.is_none())
-                            })
-                            .unwrap_or(import_wizard.channels.len().saturating_sub(1));
-                        import_wizard.set_channel_source(target_idx, path);
-                        drop_handled = true;
-                    }
+                                .position(|c| c.source_paths.is_empty())
+                        })
+                        .unwrap_or(import_wizard.channels.len().saturating_sub(1));
+                    import_wizard.set_channel_sources(target_idx, dropped_paths);
+                    drop_handled = true;
                 }
             }
             let act_ran = import_act.is_some();
             if let Some(act) = import_act {
+                let import_start_dir = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|t| match &t.content {
+                        TabContent::Start { import_wizard, .. } => {
+                            import_wizard.first_source_parent()
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| self.config.last_directory.clone());
                 match act {
-                    ImportUiAction::PickChannelFile(row_id) => {
-                        self.dialogs.pick_import_file(
+                    ImportUiAction::PickChannelFiles(row_id) => {
+                        self.dialogs.pick_import_files(
                             row_id,
-                            self.config.last_directory.as_deref(),
+                            import_start_dir.as_deref(),
                             self.dialog_ch.tx.clone(),
                         );
                     }
                     ImportUiAction::PickChannelFolder(row_id) => {
                         self.dialogs.pick_import_source(
                             row_id,
-                            self.config.last_directory.as_deref(),
+                            import_start_dir.as_deref(),
                             self.dialog_ch.tx.clone(),
                         );
                     }
@@ -190,14 +197,18 @@ impl AppUi {
                             Box::new(DialogResult::PickPackageOutputDir),
                         );
                     }
-                    ImportUiAction::OpenPackaged(path) => {
-                        if let Some(TabContent::Start { import_wizard, .. }) =
-                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
-                        {
-                            import_wizard.open = false;
-                        }
-                        if let Err(err) = self.open_package(gpu, &path)
-                            && self.duplicate_notice.is_none()
+                    ImportUiAction::OpenPackaged(fin) => {
+                        let open_in_new = matches!(
+                            self.tabs.get(self.active_tab).map(|t| &t.content),
+                            Some(TabContent::ActiveDataset { .. })
+                        );
+                        if let Err(err) = self.open_package_with_origin(
+                            gpu,
+                            &fin.path,
+                            open_in_new,
+                            fin.temp_guard,
+                            fin.suggested_save_dir,
+                        ) && self.duplicate_notice.is_none()
                         {
                             self.status_error = Some(err);
                         }
@@ -210,6 +221,7 @@ impl AppUi {
                             self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                         {
                             import_wizard.open = false;
+                            import_wizard.finished = None;
                         }
                         self.dialog_ch = DialogChannel::default();
                     }
@@ -221,6 +233,7 @@ impl AppUi {
             return;
         }
 
+        let drop = SingleDrop::from_paths(dropped_paths);
         let mut drop_handled = false;
         match drop {
             SingleDrop::None => {}
@@ -306,7 +319,7 @@ impl AppUi {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(self.tab_confirm.is_none(), |ui| {
+                ui.add_enabled_ui(!overlay_blocking, |ui| {
                     if let Some(TabContent::Start {
                         open_dataset,
                         settings_open,
@@ -384,6 +397,9 @@ impl AppUi {
                     {
                         self.status_error = Some(err);
                     }
+                }
+                StartAction::RemoveRecent(path) => {
+                    self.config.remove_recent(&path);
                 }
                 StartAction::CancelPreview => {
                     if let Some(TabContent::Start { open_dataset, .. }) =

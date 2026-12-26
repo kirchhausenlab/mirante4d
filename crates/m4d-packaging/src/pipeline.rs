@@ -62,7 +62,7 @@ pub fn run_packaging(
 
     let rows_cfg: Vec<ChannelSourceConfig> = if config.channels.is_empty() {
         vec![ChannelSourceConfig {
-            source_path: config.source_path.clone(),
+            source_paths: vec![config.source_path.clone()],
             label: String::new(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
@@ -77,7 +77,7 @@ pub fn run_packaging(
         if cancel.load(Ordering::Relaxed) {
             return Err(PackagingError::Cancelled);
         }
-        let (dataset, inspection) = SourceDataset::open(&rcfg.source_path)?;
+        let (dataset, inspection) = SourceDataset::open_paths(&rcfg.source_paths)?;
         opened.push(OpenedRow {
             dataset,
             inspection,
@@ -242,7 +242,13 @@ pub fn run_packaging(
                                 None
                             }
                         })
-                        .unwrap_or_else(|| ch.label.clone());
+                        .unwrap_or_else(|| {
+                            if ch.has_explicit_label {
+                                ch.label.clone()
+                            } else {
+                                format!("Channel {}", global_ch_idx + 1)
+                            }
+                        });
                     let cal = cals[sub_c];
                     let span = cal.quant_max - cal.quant_min;
                     let step = span / f64::from(config.target_intensity.max_value()).max(1.0);
@@ -275,7 +281,7 @@ pub fn run_packaging(
                         } else {
                             format!("{custom_lbl} {}", sub_c + 1)
                         }
-                    } else if row_ch_count > 1 && !ch.label.trim().is_empty() {
+                    } else if ch.has_explicit_label && !ch.label.trim().is_empty() {
                         ch.label.trim().to_string()
                     } else {
                         format!("Segmentation {}", seg_rows.len() + 1)

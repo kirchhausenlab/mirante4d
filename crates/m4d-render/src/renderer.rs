@@ -126,6 +126,7 @@ pub struct VolumeRenderer {
     channel_buffer: wgpu::Buffer,
     channel_capacity: usize,
     channel_generation: u64,
+    pub(crate) visible_channels: Vec<u32>,
     pub(crate) mode_family: VolumeModeFamily,
     lut_buffer: wgpu::Buffer,
     pub(crate) sampler_linear: wgpu::Sampler,
@@ -249,6 +250,7 @@ impl VolumeRenderer {
             channel_buffer,
             channel_capacity: initial_channels,
             channel_generation: 1,
+            visible_channels: Vec::new(),
             mode_family: VolumeModeFamily::General,
             lut_buffer,
             sampler_linear,
@@ -332,11 +334,23 @@ impl VolumeRenderer {
         intensity_type: IntensityType,
     ) {
         let max_val = f32::from(intensity_type.max_value());
-        let gpu_channels: Vec<ChannelGpu> = appearances
-            .iter()
-            .enumerate()
-            .map(|(i, a)| ChannelGpu::from_appearance(i as u32, a, max_val))
-            .collect();
+        self.visible_channels.clear();
+        let mut gpu_channels = Vec::new();
+        for (i, a) in appearances.iter().enumerate() {
+            if !a.visible {
+                continue;
+            }
+            let slot = gpu_channels.len();
+            let dir_slot = if slot < crate::params::MAX_VOLUME_CHANNELS {
+                slot as u32
+            } else {
+                u32::MAX
+            };
+            self.visible_channels.push(i as u32);
+            gpu_channels.push(ChannelGpu::from_appearance_with_slot(
+                i as u32, dir_slot, a, max_val,
+            ));
+        }
         if gpu_channels.len() > self.channel_capacity {
             let new_cap = gpu_channels.len().next_power_of_two();
             self.channel_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -348,7 +362,14 @@ impl VolumeRenderer {
             self.channel_capacity = new_cap;
             self.channel_generation = self.channel_generation.wrapping_add(1);
         }
-        if !gpu_channels.is_empty() {
+        if gpu_channels.is_empty() {
+            let zero = bytemuck::Zeroable::zeroed();
+            gpu.queue.write_buffer(
+                &self.channel_buffer,
+                0,
+                bytemuck::bytes_of::<ChannelGpu>(&zero),
+            );
+        } else {
             gpu.queue
                 .write_buffer(&self.channel_buffer, 0, bytemuck::cast_slice(&gpu_channels));
         }
@@ -372,11 +393,14 @@ impl VolumeRenderer {
         timer: Option<&mut GpuPassTimer>,
     ) {
         let layout = self.atlas.layout();
+        let eff_slice_channels = self
+            .visible_channels
+            .partition_point(|&ci| ci < args.channel_count) as u32;
         let uniforms = SliceUniforms::build(&SliceUniformInput {
             manifest: args.manifest,
             plane: args.plane,
             lod: args.lod,
-            channel_count: args.channel_count,
+            channel_count: eff_slice_channels,
             page_mask: self.page_table.mask(),
             page_max_probes: self.page_table.max_probes(),
             filtering: args.filtering,

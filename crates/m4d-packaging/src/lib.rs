@@ -25,5 +25,8 @@ pub use pipeline::{
     ChannelSourceConfig, ChannelSourceKind, PackagingConfig, PackagingOutput, PackagingPhase,
     PackagingProgress, PackagingWarning, run_packaging,
 };
-pub use source::{InspectedChannel, SourceDataset, SourceFormat, SourceInspection, inspect_source};
+pub use source::{
+    InspectedChannel, SourceDataset, SourceFormat, SourceInspection, inspect_source,
+    inspect_sources, natural_path_cmp,
+};
 pub use tiff_source::{TiffMetadata, TiffSampleType, TiffSource};

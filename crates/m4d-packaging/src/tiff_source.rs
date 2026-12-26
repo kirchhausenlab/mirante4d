@@ -57,6 +57,7 @@ pub struct TiffMetadata {
     pub timepoint_count: u32,
     pub channel_count: u32,
     pub channel_labels: Vec<String>,
+    pub has_explicit_labels: bool,
     pub sample_type: TiffSampleType,
     pub voxel_spacing_micrometers: Option<[f64; 3]>,
     pub preferred_unit: Option<PhysicalUnit>,
@@ -269,6 +270,7 @@ impl TiffSource {
                     message: format!("dimension mismatch ({w}x{h} != {width}x{height})"),
                 });
             }
+            detect_sample_type(&mut d, p)?;
             per_file_pages.push(count_ifds(&mut d, p)?);
         }
 
@@ -335,7 +337,8 @@ impl TiffSource {
             (c, z, nt, map)
         };
 
-        let channel_labels = if hints.labels.len() == channel_count as usize {
+        let has_explicit_labels = hints.labels.len() == channel_count as usize;
+        let channel_labels = if has_explicit_labels {
             hints.labels
         } else {
             (0..channel_count)
@@ -350,6 +353,7 @@ impl TiffSource {
                 timepoint_count: nt,
                 channel_count,
                 channel_labels,
+                has_explicit_labels,
                 sample_type,
                 voxel_spacing_micrometers: hints.spacing,
                 preferred_unit: hints.unit,

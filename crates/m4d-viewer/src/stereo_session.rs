@@ -63,10 +63,12 @@ pub fn compile_stereo_frame_plan_cached(
         .enumerate()
         .filter_map(|(i, c)| c.visible.then_some(i as u32))
         .collect();
+    let vol_visible =
+        &visible_channels[..visible_channels.len().min(m4d_render::MAX_VOLUME_CHANNELS)];
 
     let focus_bounds = state.active_focus_bounds();
     let focus_sig = focus_bounds_signature(manifest, focus_bounds);
-    brick_cache.ensure(reader, opts.timepoint, &visible_channels, focus_bounds);
+    brick_cache.ensure(reader, opts.timepoint, vol_visible, focus_bounds);
 
     let mut slice_visible = [false; 3];
     let mut slice_lods = [0u32; 3];
@@ -92,6 +94,7 @@ pub fn compile_stereo_frame_plan_cached(
                 quality_preference: opts.quality_preference,
                 horizon_frames: opts.horizon_frames,
                 non_const_per_lod: brick_cache.non_const_counts(),
+                vol_visible_channels: vol_visible,
                 focus_bounds,
             },
         );
@@ -114,6 +117,7 @@ pub fn compile_stereo_frame_plan_cached(
         brick_cache.non_const_counts(),
         shared_slice_lod,
         &slice_non_const_keys,
+        vol_visible,
         focus_bounds,
     );
     let min_3d_extra = extra_3d.last().copied().unwrap_or(0);
@@ -135,12 +139,12 @@ pub fn compile_stereo_frame_plan_cached(
         focus_bounds,
     );
 
-    let volume_bricks = if !visible_channels.is_empty() {
+    let volume_bricks = if !vol_visible.is_empty() {
         brick_cache.level_bricks(
             manifest,
             opts.timepoint,
             volume_lod,
-            &visible_channels,
+            vol_visible,
             focus_bounds,
         )
     } else {
@@ -150,7 +154,7 @@ pub fn compile_stereo_frame_plan_cached(
     let leftover_for_tail = opts
         .atlas_slot_capacity
         .saturating_sub(slice_non_const_slots);
-    let tail_floor = if !visible_channels.is_empty() {
+    let tail_floor = if !vol_visible.is_empty() {
         choose_resident_tail_floor_with_counts(&extra_3d, leftover_for_tail, opts.is_playing)
     } else {
         None
@@ -160,39 +164,37 @@ pub fn compile_stereo_frame_plan_cached(
     if let Some(floor) = tail_floor {
         let max_lod = manifest.levels.len().saturating_sub(1) as u32;
         for lod in (floor..=max_lod).rev() {
-            let bricks = brick_cache.level_bricks(
-                manifest,
-                opts.timepoint,
-                lod,
-                &visible_channels,
-                focus_bounds,
-            );
+            let bricks =
+                brick_cache.level_bricks(manifest, opts.timepoint, lod, vol_visible, focus_bounds);
             tail_levels.push((lod, bricks));
         }
     }
 
-    let (coarse_lod, coarse_bricks) = if opts.is_playing
-        || visible_channels.is_empty()
-        || manifest.levels.len() <= 1
-    {
-        (None, Arc::new(Vec::new()))
-    } else {
-        let clod = choose_coarse_base_lod_for_budget(
-            manifest,
-            visible_channels.len(),
-            opts.atlas_slot_capacity,
-        );
-        if clod > volume_lod
-            || shared_slice_lod.is_some_and(|slod| slod < clod)
-            || focus_bounds.is_some()
-        {
-            let bricks =
-                brick_cache.full_level_bricks(manifest, opts.timepoint, clod, &visible_channels);
-            (Some(clod), bricks)
-        } else {
+    let (coarse_lod, coarse_bricks) =
+        if opts.is_playing || visible_channels.is_empty() || manifest.levels.len() <= 1 {
             (None, Arc::new(Vec::new()))
-        }
-    };
+        } else {
+            let coarse_channels = if slice_visible[0] {
+                &visible_channels
+            } else {
+                vol_visible
+            };
+            let clod = choose_coarse_base_lod_for_budget(
+                manifest,
+                coarse_channels.len(),
+                opts.atlas_slot_capacity,
+            );
+            if clod > volume_lod
+                || shared_slice_lod.is_some_and(|slod| slod < clod)
+                || focus_bounds.is_some()
+            {
+                let bricks =
+                    brick_cache.full_level_bricks(manifest, opts.timepoint, clod, coarse_channels);
+                (Some(clod), bricks)
+            } else {
+                (None, Arc::new(Vec::new()))
+            }
+        };
 
     FrameBrickPlan {
         timepoint: opts.timepoint,

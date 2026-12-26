@@ -2,7 +2,8 @@ use m4d_annotations::{LabelChunkKey, SegmentationStore};
 use m4d_format::{BrickData, BrickKey, IntensityType, PackageReader};
 use m4d_packaging::{
     BackgroundMaskConfig, ChannelSourceConfig, ChannelSourceKind, PackagingConfig, PackagingError,
-    SourceDataset, detect_border_padding, inspect_source, resolve_background_seeds, run_packaging,
+    SourceDataset, detect_border_padding, inspect_source, inspect_sources,
+    resolve_background_seeds, run_packaging,
 };
 use m4d_testkit::sources::{
     write_synthetic_float32_tiff_with_nan, write_synthetic_imagej_hyperstack,
@@ -314,7 +315,7 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
     cfg.dataset_name = "MultiDataset".to_string();
     cfg.channels = vec![
         ChannelSourceConfig {
-            source_path: ch0_path,
+            source_paths: vec![ch0_path],
             label: "Actin".to_string(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
@@ -327,14 +328,14 @@ fn multi_channel_separate_sources_packaged_segmentation_and_shared_background() 
             },
         },
         ChannelSourceConfig {
-            source_path: ch1_path,
+            source_paths: vec![ch1_path],
             label: "Membrane".to_string(),
             kind: ChannelSourceKind::Intensity,
             repeat_across_time: false,
             background: BackgroundMaskConfig::default(),
         },
         ChannelSourceConfig {
-            source_path: seg_path,
+            source_paths: vec![seg_path],
             label: "Nuclei".to_string(),
             kind: ChannelSourceKind::Segmentation,
             repeat_across_time: true,
@@ -645,4 +646,106 @@ fn large_tiff_slice_sequence_does_not_leak_file_descriptors() {
             "packaging 200 single-page TIFF slices leaked file descriptors: before={fds_before}, after={fds_after}"
         );
     }
+}
+
+#[test]
+fn multi_file_channel_subset_natural_order_and_dedup() {
+    let dir = tempdir().unwrap();
+    let shared_dir = dir.path().join("shared_capture");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    let write_const_stack = |name: &str, w: u32, h: u32, z_count: u32, val: u16| {
+        let p = shared_dir.join(name);
+        let f = File::create(&p).unwrap();
+        let mut enc = TiffEncoder::new(BufWriter::new(f)).unwrap();
+        let plane = vec![val; (w * h) as usize];
+        for _ in 0..z_count {
+            enc.write_image::<Gray16>(w, h, &plane).unwrap();
+        }
+        p
+    };
+
+    let ch_a_t1 = write_const_stack("chA_t1.tif", 16, 16, 4, 1000);
+    let ch_a_t2 = write_const_stack("chA_t2.tif", 16, 16, 4, 2000);
+    let ch_a_t10 = write_const_stack("chA_t10.tif", 16, 16, 4, 3000);
+    let ch_b_t1 = write_const_stack("chB_t1.tif", 16, 16, 4, 4000);
+    let ch_b_t2 = write_const_stack("chB_t2.tif", 16, 16, 4, 5000);
+    let ch_b_t10 = write_const_stack("chB_t10.tif", 16, 16, 4, 6000);
+    let _unrelated_size = write_const_stack("unrelated_99x99.tif", 24, 24, 2, 123);
+    std::fs::write(shared_dir.join("notes.txt"), "ignored").unwrap();
+    let mrc_path = dir.path().join("other.mrc");
+    write_synthetic_mrc_f32(&mrc_path, 16, 16, 4, 1);
+
+    assert!(matches!(
+        SourceDataset::open_paths(&[]),
+        Err(PackagingError::UnsupportedSource(_))
+    ));
+    assert!(matches!(
+        SourceDataset::open_paths(&[ch_a_t1.clone(), mrc_path]),
+        Err(PackagingError::UnsupportedSource(_))
+    ));
+
+    let insp_a = inspect_sources(&[
+        ch_a_t10.clone(),
+        ch_a_t2.clone(),
+        ch_a_t1.clone(),
+        ch_a_t2.clone(),
+    ])
+    .unwrap();
+    assert_eq!(insp_a.dimensions_xyz, [16, 16, 4]);
+    assert_eq!(insp_a.timepoint_count, 3);
+    assert_eq!(insp_a.file_count, 3);
+
+    let out_pkg = dir.path().join("subset_channels.m4d");
+    let mut cfg = PackagingConfig::default_for(ch_a_t1.clone(), out_pkg.clone());
+    cfg.dataset_name = "SubsetChannels".into();
+    cfg.target_intensity = IntensityType::U16;
+    cfg.channels = vec![
+        ChannelSourceConfig {
+            source_paths: vec![ch_a_t10, ch_a_t1, ch_a_t2],
+            label: String::new(),
+            kind: ChannelSourceKind::Intensity,
+            repeat_across_time: false,
+            background: BackgroundMaskConfig::default(),
+        },
+        ChannelSourceConfig {
+            source_paths: vec![ch_b_t2, ch_b_t10, ch_b_t1],
+            label: String::new(),
+            kind: ChannelSourceKind::Intensity,
+            repeat_across_time: false,
+            background: BackgroundMaskConfig::default(),
+        },
+    ];
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = run_packaging(&cfg, &cancel, None).unwrap();
+    assert_eq!(out.manifest.timepoint_count, 3);
+    assert_eq!(out.manifest.channels.len(), 2);
+    assert_eq!(out.manifest.channels[0].label, "Channel 1");
+    assert_eq!(out.manifest.channels[1].label, "Channel 2");
+
+    let rdr = PackageReader::open(&out_pkg).unwrap();
+    let read_voxel = |t: u32, c: u32| -> u16 {
+        match rdr
+            .read_brick(BrickKey {
+                t,
+                c,
+                lod: 0,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            })
+            .unwrap()
+        {
+            BrickData::Constant(v) => v,
+            BrickData::U16 { voxels, .. } => voxels[(66 + 1) * 66 + 1],
+            other => panic!("expected U16 brick, got {other:?}"),
+        }
+    };
+    assert_eq!(read_voxel(0, 0), 1000);
+    assert_eq!(read_voxel(1, 0), 2000);
+    assert_eq!(read_voxel(2, 0), 3000);
+    assert_eq!(read_voxel(0, 1), 4000);
+    assert_eq!(read_voxel(1, 1), 5000);
+    assert_eq!(read_voxel(2, 1), 6000);
 }

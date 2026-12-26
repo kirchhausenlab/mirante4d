@@ -149,13 +149,15 @@ fn multi_dataset_tabs_switch_duplicate_notice_undo_guard_and_preprocess_cancel()
     app.step();
     app.click_exact_text("Set up a new dataset");
     app.step();
+    app.click_exact_text("Save to folder");
+    app.step();
     app.dialogs
         .queue
         .lock()
         .unwrap()
-        .import_file
-        .push_back(Some(tif));
-    app.click_exact_text("File...");
+        .import_files
+        .push_back(Some(vec![tif]));
+    app.click_exact_text("Files...");
     app.step();
     app.dialogs
         .queue
@@ -183,13 +185,11 @@ fn multi_dataset_tabs_switch_duplicate_notice_undo_guard_and_preprocess_cancel()
 fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     let dir = tempdir().unwrap();
     let pkg = build_4d_2lod_multibrick_pkg(dir.path());
-    let cfg = AppConfig {
-        auto_memory: false,
-        budgets: MemoryBudgets {
-            ram_bytes: 256 * 1024 * 1024,
-            vram_bytes: 10 * 1024 * 1024,
-        },
-        ..AppConfig::default()
+    let mut cfg = AppConfig::default();
+    cfg.auto_memory = false;
+    cfg.budgets = MemoryBudgets {
+        ram_bytes: 256 * 1024 * 1024,
+        vram_bytes: 10 * 1024 * 1024,
     };
     let mut app = E2eApp::with_config(1280, 1100, cfg);
     app.open_package(&pkg);

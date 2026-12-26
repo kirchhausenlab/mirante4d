@@ -1,10 +1,12 @@
 use crate::app::SidebarTab;
+use crate::close_modal::TabUnsavedFlags;
 use crate::icons::{Icon, icon_button, paint_icon, toolbar_icon_button};
 use crate::import_state::ImportWizardState;
 use crate::start_ui::OpenDatasetState;
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_bar::{measure_text_width, truncate_to_width};
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use m4d_format::TempPackageGuard;
 use m4d_viewer::{ParkedSession, ViewerSession};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -19,11 +21,15 @@ pub(crate) enum TabContent {
         canonical_path: PathBuf,
         dataset_name: String,
         package_id: Uuid,
+        temp_guard: Option<TempPackageGuard>,
+        suggested_save_dir: Option<PathBuf>,
     },
     DormantDataset {
         canonical_path: PathBuf,
         parked: Box<ParkedSession>,
         sidebar_tab: SidebarTab,
+        temp_guard: Option<TempPackageGuard>,
+        suggested_save_dir: Option<PathBuf>,
     },
 }
 
@@ -72,14 +78,34 @@ impl TabEntry {
         }
     }
 
-    pub(crate) fn has_unsaved_changes(&self, active_session: Option<&ViewerSession>) -> bool {
+    pub(crate) fn is_temporary(&self) -> bool {
         match &self.content {
+            TabContent::ActiveDataset { temp_guard, .. }
+            | TabContent::DormantDataset { temp_guard, .. } => temp_guard.is_some(),
             TabContent::Start { .. } => false,
-            TabContent::ActiveDataset { .. } => {
-                active_session.is_some_and(|s| s.annotations().has_unsaved_changes())
-            }
-            TabContent::DormantDataset { parked, .. } => parked.has_unsaved_changes(),
         }
+    }
+
+    pub(crate) fn unsaved_flags(&self, active_session: Option<&ViewerSession>) -> TabUnsavedFlags {
+        match &self.content {
+            TabContent::Start { .. } => TabUnsavedFlags::default(),
+            TabContent::ActiveDataset { temp_guard, .. } => TabUnsavedFlags {
+                is_temp: temp_guard.is_some(),
+                seg_dirty: active_session.is_some_and(|s| s.annotations().has_unsaved_seg()),
+                tracks_dirty: active_session.is_some_and(|s| s.annotations().has_unsaved_tracks()),
+            },
+            TabContent::DormantDataset {
+                parked, temp_guard, ..
+            } => TabUnsavedFlags {
+                is_temp: temp_guard.is_some(),
+                seg_dirty: parked.has_unsaved_seg(),
+                tracks_dirty: parked.has_unsaved_tracks(),
+            },
+        }
+    }
+
+    pub(crate) fn has_unsaved_changes(&self, active_session: Option<&ViewerSession>) -> bool {
+        self.unsaved_flags(active_session).any_annotations()
     }
 
     pub(crate) fn matches_dataset(&self, canonical: &Path, pkg_id: Option<Uuid>) -> bool {
@@ -122,7 +148,7 @@ pub(crate) enum TabConfirmReason {
     CancelFill,
     CancelMorph,
     ClearUndoRedo,
-    DiscardUnsaved,
+    UnsavedWork,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +196,7 @@ pub(crate) fn show_tab_bar(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for (idx, tab) in tabs.iter().enumerate() {
                                 let is_active = idx == active_idx;
+                                let is_temp = tab.is_temporary();
                                 let dirty = tab.has_unsaved_changes(if is_active {
                                     active_session
                                 } else {
@@ -183,9 +210,10 @@ pub(crate) fn show_tab_bar(
                                 } else {
                                     base_title.clone()
                                 };
+                                let temp_icon_w = if is_temp { 15.0 } else { 0.0 };
                                 let label_w = measure_text_width(ui.painter(), &label, &label_font)
                                     .clamp(42.0, 180.0);
-                                let tab_w = 9.0 + label_w + 4.0 + close_w;
+                                let tab_w = 9.0 + temp_icon_w + label_w + 4.0 + close_w;
                                 let (_, tab_rect) = ui.allocate_space(Vec2::new(tab_w, tab_h));
                                 let id = ui.scope_id().with(("dataset-tab", tab.id));
 
@@ -250,14 +278,26 @@ pub(crate) fn show_tab_bar(
                                         );
                                         painter.rect_filled(bar, 0.0, pal.indicator);
                                     }
+                                    if is_temp {
+                                        paint_icon(
+                                            painter,
+                                            Rect::from_center_size(
+                                                Pos2::new(
+                                                    tab_rect.left() + 13.0,
+                                                    tab_rect.center().y,
+                                                ),
+                                                Vec2::splat(11.0),
+                                            ),
+                                            Icon::Temp,
+                                            pal.warn,
+                                        );
+                                    }
                                     let (shown, _) =
                                         truncate_to_width(painter, &label, &label_font, label_w);
+                                    let txt_left = tab_rect.left() + 9.0 + temp_icon_w;
                                     let txt_rect = Rect::from_min_max(
-                                        Pos2::new(tab_rect.left() + 9.0, tab_rect.top()),
-                                        Pos2::new(
-                                            tab_rect.left() + 9.0 + label_w + 1.0,
-                                            tab_rect.bottom(),
-                                        ),
+                                        Pos2::new(txt_left, tab_rect.top()),
+                                        Pos2::new(txt_left + label_w + 1.0, tab_rect.bottom()),
                                     );
                                     let fg = if is_active {
                                         pal.text_primary
@@ -287,7 +327,12 @@ pub(crate) fn show_tab_bar(
                                     );
                                 }
 
-                                if body_resp.on_hover_text(&base_title).clicked() && !is_active {
+                                let hover_tip = if is_temp {
+                                    format!("{base_title} (Temporary)")
+                                } else {
+                                    base_title.clone()
+                                };
+                                if body_resp.on_hover_text(hover_tip).clicked() && !is_active {
                                     action = Some(TabBarAction::Select(idx));
                                 }
                                 if close_resp.on_hover_text(close_tip).clicked() {
@@ -384,16 +429,7 @@ pub(crate) fn show_tab_confirm_modal(
             "Switching tabs will clear in-memory undo/redo history (annotations remain saved in this tab). Continue?",
             "Switch Tab",
         ),
-        (PendingTabOp::QuitApp, TabConfirmReason::DiscardUnsaved) => (
-            "Unsaved changes",
-            "Discard unsaved annotation changes and quit?",
-            "Quit",
-        ),
-        (_, TabConfirmReason::DiscardUnsaved) => (
-            "Unsaved changes",
-            "Discard unsaved annotation changes and close tab?",
-            "Discard",
-        ),
+        (_, TabConfirmReason::UnsavedWork) => return (None, false),
     };
 
     egui::Window::new(title)

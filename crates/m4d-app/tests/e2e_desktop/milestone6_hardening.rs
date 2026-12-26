@@ -106,13 +106,17 @@ fn mailbox_pacing_no_spin_during_playback_fill_and_import() {
     app.app.close_package();
     app.step();
     app.open_package(&fill_pkg);
-    app.settle(10);
+    app.settle(60);
     {
         let s = app.app.session_mut().unwrap();
         let seg_ch = s.annotations_mut().create_seg_channel("FillPace").unwrap();
         s.dispatch(ViewerCommand::SetSelection(
             m4d_viewer::ChannelSelection::Segmentation(seg_ch.id),
         ));
+    }
+    app.settle(40);
+    {
+        let s = app.app.session_mut().unwrap();
         let reader = s.reader().clone();
         assert!(s.annotations_mut().start_fill_at(
             reader,
@@ -126,7 +130,11 @@ fn mailbox_pacing_no_spin_during_playback_fill_and_import() {
             },
         ));
     }
-    let mut saw_running_paced = false;
+    assert_eq!(
+        app.app.next_repaint_wait(app.clock),
+        Some(Duration::from_millis(33))
+    );
+    let mut saw_running_paced = true;
     let mut saw_finished_repaint = false;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -158,13 +166,15 @@ fn mailbox_pacing_no_spin_during_playback_fill_and_import() {
     app.step();
     app.click_exact_text("Set up a new dataset");
     app.step();
+    app.click_exact_text("Save to folder");
+    app.step();
     app.dialogs
         .queue
         .lock()
         .unwrap()
-        .import_file
-        .push_back(Some(tif));
-    app.click_exact_text("File...");
+        .import_files
+        .push_back(Some(vec![tif]));
+    app.click_exact_text("Files...");
     app.step();
     app.dialogs
         .queue

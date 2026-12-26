@@ -13,11 +13,15 @@ pub enum DialogResult {
         row_id: u64,
         path: Option<PathBuf>,
     },
-    PickImportFile {
+    PickImportFiles {
         row_id: u64,
-        path: Option<PathBuf>,
+        paths: Option<Vec<PathBuf>>,
     },
     PickPackageOutputDir(Option<PathBuf>),
+    PickSaveDatasetDir {
+        modal_id: u64,
+        path: Option<PathBuf>,
+    },
     ExportSegTiff {
         channel_id: u32,
         first_t: u32,
@@ -50,7 +54,7 @@ pub trait DialogProvider: Send + Sync {
         tx: Sender<DialogResult>,
     );
     fn pick_import_source(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>);
-    fn pick_import_file(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>);
+    fn pick_import_files(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>);
     fn pick_folder_as(
         &self,
         title: &str,
@@ -157,20 +161,20 @@ impl DialogProvider for NativeDialogProvider {
         });
     }
 
-    fn pick_import_file(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
+    fn pick_import_files(&self, row_id: u64, start_dir: Option<&Path>, tx: Sender<DialogResult>) {
         let dir = start_dir.map(Path::to_path_buf);
         let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Select TIFF or MRC File")
+                .set_title("Select TIFF or MRC Files")
                 .add_filter("Microscopy", &["tif", "tiff", "mrc", "rec", "st", "map"]);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
-            let picked = dialog.pick_file();
-            let _ = tx.send(DialogResult::PickImportFile {
+            let picked = dialog.pick_files();
+            let _ = tx.send(DialogResult::PickImportFiles {
                 row_id,
-                path: picked,
+                paths: picked,
             });
             notify_wakeup(wakeup.as_ref());
         });

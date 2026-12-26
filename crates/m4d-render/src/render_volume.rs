@@ -81,16 +81,23 @@ impl VolumeRenderer {
             .max(safe_lod)
             .min(max_lod);
 
+        let eff_vol_n = self
+            .visible_channels
+            .partition_point(|&ci| ci < args.channel_count)
+            .min(MAX_VOLUME_CHANNELS);
+        let vol_visible = &self.visible_channels[..eff_vol_n];
+        let eff_vol_channels = eff_vol_n as u32;
+
         let mut cache = self.cache.borrow_mut();
         let (scalar_dir_dims, scalar_dir_origin, label_dir_dims) =
-            self.sync_direct_dirs(gpu, &mut cache, args, safe_lod, label_lod);
+            self.sync_direct_dirs(gpu, &mut cache, args, safe_lod, label_lod, vol_visible);
 
         let layout = self.atlas.layout();
         let vol_u = VolumeUniforms::build(&VolumeUniformInput {
             manifest: args.manifest,
             view: args.view,
             lod: safe_lod,
-            channel_count: args.channel_count,
+            channel_count: eff_vol_channels,
             page_mask: self.page_table.mask(),
             page_max_probes: self.page_table.max_probes(),
             page_slots: layout.page_slots_xyz,
@@ -132,7 +139,7 @@ impl VolumeRenderer {
         );
 
         let vol_key = VolumePipelineKey {
-            tier: VolumeChTier::for_channels(args.channel_count),
+            tier: VolumeChTier::for_channels(eff_vol_channels),
             mode: self.mode_family,
         };
         let vol_pipeline = cache
@@ -176,6 +183,7 @@ impl VolumeRenderer {
         args: &VolumeRenderArgs<'_>,
         safe_lod: u32,
         label_lod: u32,
+        vol_visible: &[u32],
     ) -> ([u32; 4], [u32; 4], [u32; 4]) {
         let level = &args.manifest.levels[safe_lod as usize];
         let full_grid = level.brick_grid_xyz();
@@ -205,7 +213,7 @@ impl VolumeRenderer {
             safe_lod,
             origin_xyz,
             subgrid_xyz,
-            args.channel_count.min(MAX_VOLUME_CHANNELS as u32),
+            vol_visible,
         );
         let label_grid = args.manifest.levels[label_lod as usize].brick_grid_xyz();
         cache.label_dir.sync(
@@ -228,7 +236,7 @@ impl VolumeRenderer {
                     cache.scalar_dir.origin_xyz[0],
                     cache.scalar_dir.origin_xyz[1],
                     cache.scalar_dir.origin_xyz[2],
-                    0,
+                    cache.scalar_dir.channel_count,
                 ],
             )
         } else {

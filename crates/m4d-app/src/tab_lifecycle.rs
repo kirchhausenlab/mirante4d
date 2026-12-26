@@ -2,10 +2,10 @@ use crate::app::{AppUi, SidebarTab};
 use crate::dialogs::DialogChannel;
 use crate::modals::ModalState;
 use crate::tabs::{DuplicateNotice, TabContent, TabEntry, canonical_or_raw};
-use m4d_format::PackageReader;
+use m4d_format::{PackageReader, TempPackageGuard};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::{ViewerCommand, ViewerSession};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl AppUi {
     pub fn open_package(&mut self, gpu: &GpuContext, path: &Path) -> Result<(), String> {
@@ -24,6 +24,17 @@ impl AppUi {
         gpu: &GpuContext,
         path: &Path,
         force_new_tab: bool,
+    ) -> Result<(), String> {
+        self.open_package_with_origin(gpu, path, force_new_tab, None, None)
+    }
+
+    pub(crate) fn open_package_with_origin(
+        &mut self,
+        gpu: &GpuContext,
+        path: &Path,
+        force_new_tab: bool,
+        temp_guard: Option<TempPackageGuard>,
+        suggested_save_dir: Option<PathBuf>,
     ) -> Result<(), String> {
         let probe_reader = PackageReader::open(path).map_err(|e| e.to_string())?;
         let canonical = canonical_or_raw(path);
@@ -84,6 +95,7 @@ impl AppUi {
             Err(e) => {
                 let err = e.to_string();
                 session.close_clean();
+                drop(session);
                 if parked_prev && !self.activate_current_tab(gpu) {
                     let combined = match self.status_error.take() {
                         Some(rb) => format!("{err}; failed to restore previous tab: {rb}"),
@@ -96,10 +108,13 @@ impl AppUi {
             }
         };
 
+        let is_temp = temp_guard.is_some();
         let active_content = TabContent::ActiveDataset {
             canonical_path: canonical,
             dataset_name,
             package_id,
+            temp_guard,
+            suggested_save_dir,
         };
         if force_new_tab {
             let id = self.next_tab_id();
@@ -128,15 +143,34 @@ impl AppUi {
         self.duplicate_notice = None;
         self.sidebar_tab = SidebarTab::Dynamic;
         self.modals = ModalState::default();
-        self.config.record_recent(path);
+        if !is_temp {
+            self.config.record_recent(path);
+        }
         self.needs_repaint = true;
         Ok(())
     }
 
     pub fn close_package(&mut self) {
         self.exit_vr();
+        if let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) {
+            if self
+                .running_dataset_save
+                .as_ref()
+                .is_some_and(|r| r.tab_id == tab_id)
+            {
+                self.cancel_running_dataset_save_and_wait();
+            }
+            if self
+                .save_dataset_modal
+                .as_ref()
+                .is_some_and(|m| m.tab_id == tab_id)
+            {
+                self.save_dataset_modal = None;
+            }
+        }
         if let Some(mut session) = self.session.take() {
             session.close_clean();
+            drop(session);
         }
         self.renderer = None;
         self.dialog_ch = DialogChannel::default();
@@ -158,8 +192,10 @@ impl AppUi {
     pub fn close_all_tabs(&mut self) {
         self.exit_vr();
         self.cancel_all_background_jobs();
+        self.save_dataset_modal = None;
         if let Some(mut session) = self.session.take() {
             session.close_clean();
+            drop(session);
         }
         self.renderer = None;
         for tab in &mut self.tabs {
@@ -180,6 +216,7 @@ impl AppUi {
     }
 
     pub(crate) fn cancel_active_background_jobs(&mut self) {
+        self.cancel_running_dataset_save_and_wait();
         if let Some(TabContent::Start { import_wizard, .. }) =
             self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
         {
@@ -192,6 +229,7 @@ impl AppUi {
     }
 
     pub(crate) fn cancel_all_background_jobs(&mut self) {
+        self.cancel_running_dataset_save_and_wait();
         for tab in &mut self.tabs {
             if let TabContent::Start { import_wizard, .. } = &mut tab.content {
                 import_wizard.cancel_and_wait();
@@ -237,14 +275,25 @@ impl AppUi {
         if let Some(parked) = parked_session
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
         {
-            let canonical_path = match &tab.content {
-                TabContent::ActiveDataset { canonical_path, .. } => canonical_path.clone(),
-                _ => canonical_or_raw(&parked.path),
+            let (canonical_path, temp_guard, suggested_save_dir) = match &mut tab.content {
+                TabContent::ActiveDataset {
+                    canonical_path,
+                    temp_guard,
+                    suggested_save_dir,
+                    ..
+                } => (
+                    canonical_path.clone(),
+                    temp_guard.take(),
+                    suggested_save_dir.take(),
+                ),
+                _ => (canonical_or_raw(&parked.path), None, None),
             };
             tab.content = TabContent::DormantDataset {
                 canonical_path,
                 parked: Box::new(parked),
                 sidebar_tab: self.sidebar_tab,
+                temp_guard,
+                suggested_save_dir,
             };
         }
     }
@@ -288,6 +337,21 @@ impl AppUi {
         if idx >= self.tabs.len() {
             return;
         }
+        let closing_tab_id = self.tabs[idx].id;
+        if self
+            .running_dataset_save
+            .as_ref()
+            .is_some_and(|r| r.tab_id == closing_tab_id)
+        {
+            self.cancel_running_dataset_save_and_wait();
+        }
+        if self
+            .save_dataset_modal
+            .as_ref()
+            .is_some_and(|m| m.tab_id == closing_tab_id)
+        {
+            self.save_dataset_modal = None;
+        }
         self.duplicate_notice = None;
         let closing_active = idx == self.active_tab;
         if closing_active {
@@ -306,6 +370,7 @@ impl AppUi {
             }
             TabContent::ActiveDataset { .. } => {}
         }
+        drop(removed);
 
         if self.tabs.is_empty() {
             let id = self.next_tab_id();
@@ -349,6 +414,8 @@ impl AppUi {
             canonical_path,
             parked,
             sidebar_tab,
+            temp_guard,
+            suggested_save_dir,
         } = prev
         else {
             return false;
@@ -374,6 +441,8 @@ impl AppUi {
                         canonical_path,
                         dataset_name,
                         package_id,
+                        temp_guard,
+                        suggested_save_dir,
                     };
                     true
                 }
@@ -382,6 +451,8 @@ impl AppUi {
                         canonical_path,
                         parked: Box::new(session.park()),
                         sidebar_tab,
+                        temp_guard,
+                        suggested_save_dir,
                     };
                     self.status_error = Some(err.to_string());
                     false
@@ -392,6 +463,8 @@ impl AppUi {
                     canonical_path,
                     parked,
                     sidebar_tab,
+                    temp_guard,
+                    suggested_save_dir,
                 };
                 self.status_error = Some(err);
                 false

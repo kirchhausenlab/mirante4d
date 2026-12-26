@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 pub struct DialogQueue {
     pub open_package: VecDeque<Option<PathBuf>>,
     pub save_screenshot: VecDeque<Option<PathBuf>>,
-    pub import_file: VecDeque<Option<PathBuf>>,
+    pub import_files: VecDeque<Option<Vec<PathBuf>>>,
     pub import_source: VecDeque<Option<PathBuf>>,
     pub folder: VecDeque<Option<PathBuf>>,
     pub save_file: VecDeque<Option<PathBuf>>,
@@ -65,9 +65,15 @@ impl DialogProvider for ScriptedDialogProvider {
         let _ = tx.send(DialogResult::PickImportSource { row_id, path: p });
     }
 
-    fn pick_import_file(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
-        let p = self.queue.lock().unwrap().import_file.pop_front().flatten();
-        let _ = tx.send(DialogResult::PickImportFile { row_id, path: p });
+    fn pick_import_files(&self, row_id: u64, _start_dir: Option<&Path>, tx: Sender<DialogResult>) {
+        let paths = self
+            .queue
+            .lock()
+            .unwrap()
+            .import_files
+            .pop_front()
+            .flatten();
+        let _ = tx.send(DialogResult::PickImportFiles { row_id, paths });
     }
 
     fn pick_folder_as(
