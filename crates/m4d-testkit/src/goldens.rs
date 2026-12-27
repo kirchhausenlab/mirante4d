@@ -66,14 +66,20 @@ pub fn read_rgba8_png(path: &Path) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buf)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct GoldenTolerance {
+    pub max_channel_diff: u8,
+    pub max_outlier_pixels: usize,
+    pub max_rmse: f64,
+}
+
 pub fn check_golden_png(
     golden_path: &Path,
     diff_dir: &Path,
     width: u32,
     height: u32,
     actual_rgba: &[u8],
-    max_channel_diff: u8,
-    max_rmse: f64,
+    tol: GoldenTolerance,
 ) -> Result<(), String> {
     assert_eq!(actual_rgba.len(), (width * height * 4) as usize);
     if should_update_goldens() {
@@ -89,6 +95,7 @@ pub fn check_golden_png(
     );
 
     let mut max_diff = 0u8;
+    let mut outlier_pixels = 0usize;
     let mut worst_pixel = (0u32, 0u32);
     let mut sum_sq = 0.0f64;
     let mut diff_img = vec![0u8; actual_rgba.len()];
@@ -107,15 +114,22 @@ pub fn check_golden_png(
                     worst_pixel = (x, y);
                 }
             }
+            if px_max > tol.max_channel_diff {
+                outlier_pixels += 1;
+            }
             let amp = px_max.saturating_mul(16);
             diff_img[idx] = amp;
-            diff_img[idx + 1] = if px_max > max_channel_diff { 0 } else { amp };
+            diff_img[idx + 1] = if px_max > tol.max_channel_diff {
+                0
+            } else {
+                amp
+            };
             diff_img[idx + 2] = 0;
             diff_img[idx + 3] = 255;
         }
     }
     let rmse = (sum_sq / (actual_rgba.len() as f64)).sqrt();
-    if max_diff > max_channel_diff || rmse > max_rmse {
+    if outlier_pixels > tol.max_outlier_pixels || rmse > tol.max_rmse {
         let stem = golden_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -125,9 +139,12 @@ pub fn check_golden_png(
         write_rgba8_png(&actual_path, width, height, actual_rgba);
         write_rgba8_png(&diff_path, width, height, &diff_img);
         return Err(format!(
-            "golden PNG mismatch at {}: max_diff={max_diff} (limit {max_channel_diff}) at {:?}, rmse={rmse:.3} (limit {max_rmse:.3}); wrote {} and {}",
+            "golden PNG mismatch at {}: outliers={outlier_pixels} (limit {}), max_diff={max_diff} (limit {}) at {:?}, rmse={rmse:.3} (limit {:.3}); wrote {} and {}",
             golden_path.display(),
+            tol.max_outlier_pixels,
+            tol.max_channel_diff,
             worst_pixel,
+            tol.max_rmse,
             actual_path.display(),
             diff_path.display()
         ));
@@ -141,18 +158,9 @@ pub fn assert_golden_png(
     width: u32,
     height: u32,
     actual_rgba: &[u8],
-    max_channel_diff: u8,
-    max_rmse: f64,
+    tol: GoldenTolerance,
 ) {
-    if let Err(msg) = check_golden_png(
-        golden_path,
-        diff_dir,
-        width,
-        height,
-        actual_rgba,
-        max_channel_diff,
-        max_rmse,
-    ) {
+    if let Err(msg) = check_golden_png(golden_path, diff_dir, width, height, actual_rgba, tol) {
         panic!("{msg}");
     }
 }

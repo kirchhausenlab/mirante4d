@@ -1,4 +1,3 @@
-use m4d_annotations::SegmentationStore;
 use m4d_format::{
     BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, ChannelInfo, FORMAT_VERSION,
     IntensityType, LevelInfo, Manifest, PackageWriter, PackagedSegmentationInfo, PhysicalUnit,
@@ -64,6 +63,7 @@ fn packaged_segmentation_rejects_symlink_escape_and_surfaces_corrupt_error() {
 
     #[cfg(unix)]
     {
+        use m4d_annotations::SegmentationStore;
         let outside_db = dir.path().join("outside.sqlite");
         let mut outside = SegmentationStore::open(
             &outside_db,

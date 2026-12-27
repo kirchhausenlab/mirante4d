@@ -44,7 +44,7 @@ Shared fixtures and golden helpers live in `m4d-testkit` (`publish = false`, `[d
 - `crates/m4d-format/tests/goldens/v1_minimal.m4d/`: Canonical `.m4d` v1 container (`manifest.json`, `index.bin`, `histograms.bin`, `shards/s000000.bin`).
 - `crates/m4d-vr/tests/goldens/wire_v1.json`: Binary wire vectors for tags `0x01..0x05` and `0x81..0x85`.
 - `crates/m4d-annotations/tests/goldens/{trackmate,napari}.csv`: TrackMate and Napari CSV import schemas.
-- `crates/m4d-render/tests/goldens/*.png`: Seven `128×128` RGBA8 renders (`max_abs_diff <= 2` for 2D slice, `<= 8` for 3D volume raymarching across hardware/Lavapipe drivers; `rmse <= 1.0`).
+- `crates/m4d-render/tests/goldens/*.png`: Seven `128×128` RGBA8 renders (2D slice: `max_abs_diff <= 2`, 0 outliers, `rmse <= 1.0`; 3D volumes: `max_abs_diff <= 8`, 0 outliers, `rmse <= 1.0`; VR foveated/passthrough silhouette goldens: `max_abs_diff <= 8` with `<= 8` silhouette outlier pixels, `rmse <= 1.0` / `2.0` across hardware and Lavapipe drivers).
 
 ## Release Profiling (`m4d-bench`)
 

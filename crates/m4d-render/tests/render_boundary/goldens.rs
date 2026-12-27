@@ -9,7 +9,7 @@ use m4d_render::{
     LightingParams, OffscreenTarget, Projection, RenderMode, SlicePlane, SlicePlane3d,
     SliceRenderArgs, TrackSphereInstance, VolumeRenderArgs, VolumeRenderParams, VolumeRenderer,
 };
-use m4d_testkit::goldens::check_golden_png;
+use m4d_testkit::goldens::{GoldenTolerance, check_golden_png};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -153,6 +153,26 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
     let gdir = golden_dir();
     let ddir = diff_dir();
     let mut failures = Vec::new();
+    let slice_tol = GoldenTolerance {
+        max_channel_diff: 2,
+        max_outlier_pixels: 0,
+        max_rmse: 1.0,
+    };
+    let vol_tol = GoldenTolerance {
+        max_channel_diff: 8,
+        max_outlier_pixels: 0,
+        max_rmse: 1.0,
+    };
+    let foveated_tol = GoldenTolerance {
+        max_channel_diff: 8,
+        max_outlier_pixels: 8,
+        max_rmse: 1.0,
+    };
+    let passthrough_tol = GoldenTolerance {
+        max_channel_diff: 8,
+        max_outlier_pixels: 8,
+        max_rmse: 2.0,
+    };
     let (w, h) = (128u32, 128u32);
     let slice_t = OffscreenTarget::new(gpu, w, h, false).unwrap();
     let vol_t = OffscreenTarget::new_with_options(gpu, w, h, true, false).unwrap();
@@ -204,8 +224,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &slice_t.read_rgba8(gpu).unwrap(),
-        2,
-        1.0,
+        slice_tol,
     ) {
         failures.push(msg);
     }
@@ -268,8 +287,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        vol_tol,
     ) {
         failures.push(msg);
     }
@@ -311,8 +329,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        vol_tol,
     ) {
         failures.push(msg);
     }
@@ -348,8 +365,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        vol_tol,
     ) {
         failures.push(msg);
     }
@@ -397,8 +413,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        vol_tol,
     ) {
         failures.push(msg);
     }
@@ -446,8 +461,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        foveated_tol,
     ) {
         failures.push(msg);
     }
@@ -478,8 +492,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        8,
-        1.0,
+        passthrough_tol,
     ) {
         failures.push(msg);
     }

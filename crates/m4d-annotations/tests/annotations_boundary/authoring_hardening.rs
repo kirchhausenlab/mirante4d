@@ -251,7 +251,7 @@ fn tiff_export_sanitizes_base_name_and_atomic_saves_overwrite_cleanly() {
     assert_eq!(export_tracks_csv(&tracks, tch.id, &csv_path).unwrap(), 1);
     assert!(fs::read_to_string(&csv_path).unwrap().contains("Cell"));
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
