@@ -174,6 +174,8 @@ pub(crate) struct VtFns {
     pub vt_complete_frames: FnVtCompressionSessionCompleteFrames,
     pub vt_invalidate: FnVtCompressionSessionInvalidate,
     pub vt_set_property: FnVtSessionSetProperty,
+    pub vt_force_key_frame_key: CfStringRef,
+    pub vt_allow_open_gop_key: Option<CfStringRef>,
     pub cv_pb_create: FnCvPixelBufferCreate,
     pub cv_pb_lock: FnCvPixelBufferLockBaseAddress,
     pub cv_pb_unlock: FnCvPixelBufferUnlockBaseAddress,
@@ -255,6 +257,15 @@ impl VtFns {
                 b"VTCompressionSessionInvalidate\0"
             );
             let vt_set_property = sym!(vt, FnVtSessionSetProperty, b"VTSessionSetProperty\0");
+            let vt_force_key_frame_key = *sym!(
+                vt,
+                *const CfStringRef,
+                b"kVTEncodeFrameOptionKey_ForceKeyFrame\0"
+            );
+            let vt_allow_open_gop_key = vt
+                .get::<*const CfStringRef>(b"kVTCompressionPropertyKey_AllowOpenGOP\0")
+                .ok()
+                .map(|s| **s);
             let cv_pb_create = sym!(cv, FnCvPixelBufferCreate, b"CVPixelBufferCreate\0");
             let cv_pb_lock = sym!(
                 cv,
@@ -327,6 +338,8 @@ impl VtFns {
                 vt_complete_frames,
                 vt_invalidate,
                 vt_set_property,
+                vt_force_key_frame_key,
+                vt_allow_open_gop_key,
                 cv_pb_create,
                 cv_pb_lock,
                 cv_pb_unlock,
@@ -351,6 +364,25 @@ impl VtFns {
                 K_CF_STRING_ENCODING_UTF8,
                 0,
             )
+        }
+    }
+
+    pub(crate) unsafe fn set_prop_bool_ref(
+        &self,
+        sess: VtCompressionSessionRef,
+        key: CfStringRef,
+        val: bool,
+    ) {
+        if key.is_null() {
+            return;
+        }
+        unsafe {
+            let v = if val {
+                self.cf_bool_true
+            } else {
+                self.cf_bool_false
+            };
+            let _ = (self.vt_set_property)(sess, key, v);
         }
     }
 

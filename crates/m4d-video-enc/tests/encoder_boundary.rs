@@ -7,6 +7,34 @@ fn has_annex_b_start_code(data: &[u8]) -> bool {
     data.windows(4).any(|w| w == [0, 0, 0, 1]) || data.windows(3).any(|w| w == [0, 0, 1])
 }
 
+fn annex_b_nal_types(data: &[u8], codec: VideoCodec) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let len = data.len();
+    while i + 3 < len {
+        let sc_len = if i + 4 <= len && data[i..i + 4] == [0, 0, 0, 1] {
+            4
+        } else if data[i..i + 3] == [0, 0, 1] {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_pos = i + sc_len;
+        if nal_pos < len {
+            let nal_byte = data[nal_pos];
+            let ntype = match codec {
+                VideoCodec::H264 => nal_byte & 0x1F,
+                VideoCodec::Hevc => (nal_byte >> 1) & 0x3F,
+                VideoCodec::LosslessZstd => nal_byte,
+            };
+            out.push(ntype);
+        }
+        i = nal_pos;
+    }
+    out
+}
+
 #[test]
 fn annex_b_idr_detection_for_h264_and_hevc() {
     let h264_idr_4b = [
@@ -174,7 +202,12 @@ fn hardware_encoder_gop_idr_persistence_reconfigure_or_clean_unsupported_error()
             assert!(enc.encode_nv12(&[0u8; 16], false).is_err());
             let recovered_idr = enc.encode_nv12(&nv12, false).unwrap();
             assert!(
-                recovered_idr.is_keyframe && annex_b_contains_idr(&recovered_idr.data, cfg.codec)
+                recovered_idr.is_keyframe && annex_b_contains_idr(&recovered_idr.data, cfg.codec),
+                "expected IDR after force_idr+error: backend={:?} is_keyframe={} len={} nal_types={:?}",
+                recovered_idr.backend,
+                recovered_idr.is_keyframe,
+                recovered_idr.data.len(),
+                annex_b_nal_types(&recovered_idr.data, cfg.codec)
             );
 
             assert!(enc.reconfigure(bad_cfg).is_err());

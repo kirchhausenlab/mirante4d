@@ -1,9 +1,9 @@
 #![allow(unsafe_code)]
 
 use crate::videotoolbox_ffi::{
-    CfMutableDictionaryRef, CfStringRef, CmSampleBufferRef, CmTime, CvPixelBufferRef,
-    K_CM_TIME_INVALID, K_CM_VIDEO_CODEC_H264, K_CM_VIDEO_CODEC_HEVC, K_CV_PIXEL_FORMAT_420F,
-    OsStatus, VtCompressionSessionRef, VtFns,
+    CfMutableDictionaryRef, CmSampleBufferRef, CmTime, CvPixelBufferRef, K_CM_TIME_INVALID,
+    K_CM_VIDEO_CODEC_H264, K_CM_VIDEO_CODEC_HEVC, K_CV_PIXEL_FORMAT_420F, OsStatus,
+    VtCompressionSessionRef, VtFns,
 };
 use crate::{
     EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderError, VideoCodec, VideoEncoder,
@@ -260,6 +260,9 @@ impl VideoToolboxEncoder {
             }
             fns.set_prop_bool(session, "RealTime", true);
             fns.set_prop_bool(session, "AllowFrameReordering", false);
+            if let Some(k_open_gop) = fns.vt_allow_open_gop_key {
+                fns.set_prop_bool_ref(session, k_open_gop, false);
+            }
             fns.set_prop_i32(session, "AverageBitRate", config.bitrate_bps as i32);
             fns.set_prop_i32(session, "ExpectedFrameRate", config.fps as i32);
             fns.set_prop_i32(
@@ -404,7 +407,6 @@ impl VideoEncoder for VideoToolboxEncoder {
 
         let (st1, st2) = unsafe {
             let mut frame_props: CfMutableDictionaryRef = ptr::null_mut();
-            let mut key_force: CfStringRef = ptr::null();
             if is_idr {
                 frame_props = (self.fns.cf_dict_create_mutable)(
                     ptr::null(),
@@ -412,7 +414,7 @@ impl VideoEncoder for VideoToolboxEncoder {
                     self.fns.cf_dict_key_cbs,
                     self.fns.cf_dict_val_cbs,
                 );
-                key_force = self.fns.cf_str("ForceKeyFrame");
+                let key_force = self.fns.vt_force_key_frame_key;
                 if !frame_props.is_null() && !key_force.is_null() {
                     (self.fns.cf_dict_set_value)(frame_props, key_force, self.fns.cf_bool_true);
                 }
@@ -426,9 +428,6 @@ impl VideoEncoder for VideoToolboxEncoder {
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
-            if !key_force.is_null() {
-                (self.fns.cf_release)(key_force);
-            }
             if !frame_props.is_null() {
                 (self.fns.cf_release)(frame_props);
             }
