@@ -80,6 +80,8 @@ pub(crate) const MF_E_TRANSFORM_NEED_MORE_INPUT: HResult = 0xC00D_6D72u32 as i32
 pub(crate) const MF_E_TRANSFORM_STREAM_CHANGE: HResult = 0xC00D_6D61u32 as i32;
 pub(crate) const MF_E_NOTACCEPTING: HResult = 0xC00D_36B5u32 as i32;
 pub(crate) const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x0000_0100;
+pub(crate) const E_AV_ENC_COMMON_RATE_CONTROL_MODE_CBR: u32 = 0;
+pub(crate) const E_AV_ENC_H264_VPROFILE_BASE: u32 = 66;
 
 pub(crate) const MFT_CATEGORY_VIDEO_ENCODER: Guid = Guid {
     d1: 0xf79e_ac7d,
@@ -110,6 +112,36 @@ pub(crate) const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: Guid = Guid {
     d2: 0x8353,
     d3: 0x475a,
     d4: [0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45],
+};
+pub(crate) const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: Guid = Guid {
+    d1: 0x1c06_08e9,
+    d2: 0x370c,
+    d3: 0x4710,
+    d4: [0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23],
+};
+pub(crate) const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: Guid = Guid {
+    d1: 0xf722_2374,
+    d2: 0x2144,
+    d3: 0x4815,
+    d4: [0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52],
+};
+pub(crate) const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: Guid = Guid {
+    d1: 0x8d39_0aac,
+    d2: 0xdc5c,
+    d3: 0x4200,
+    d4: [0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2],
+};
+pub(crate) const CODECAPI_AV_ENC_MPV_GOP_SIZE: Guid = Guid {
+    d1: 0x95f3_1b26,
+    d2: 0x95a4,
+    d3: 0x41aa,
+    d4: [0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1],
+};
+pub(crate) const MF_MT_MPEG2_PROFILE: Guid = Guid {
+    d1: 0xad76_a80b,
+    d2: 0x2d5c,
+    d3: 0x4e0b,
+    d4: [0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36],
 };
 pub(crate) const MF_MT_MAJOR_TYPE: Guid = Guid {
     d1: 0x48eb_a18e,
@@ -303,6 +335,40 @@ pub(crate) unsafe fn attr_set_u64(obj: *mut c_void, key: &Guid, val: u64) -> HRe
             unsafe extern "system" fn(*mut c_void, *const Guid, u64) -> HResult,
         >(*vt.add(22));
         f(obj, key, val)
+    }
+}
+
+pub(crate) unsafe fn codec_api_set_bool(obj: *mut c_void, key: &Guid, val: bool) -> HResult {
+    unsafe {
+        let vt = *(obj as *const *const *const c_void);
+        let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*vt.add(9));
+        let v = VariantBool {
+            vt: 11,
+            r1: 0,
+            r2: 0,
+            r3: 0,
+            val: if val { -1 } else { 0 },
+            pad1: [0; 3],
+            pad2: 0,
+        };
+        set_val(obj, key, (&v as *const VariantBool) as *const c_void)
+    }
+}
+
+pub(crate) unsafe fn codec_api_set_u32(obj: *mut c_void, key: &Guid, val: u32) -> HResult {
+    unsafe {
+        let vt = *(obj as *const *const *const c_void);
+        let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*vt.add(9));
+        let v = VariantU32 {
+            vt: 19,
+            r1: 0,
+            r2: 0,
+            r3: 0,
+            val,
+            pad1: 0,
+            pad2: 0,
+        };
+        set_val(obj, key, (&v as *const VariantU32) as *const c_void)
     }
 }
 

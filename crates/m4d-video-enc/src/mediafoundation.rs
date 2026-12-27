@@ -1,14 +1,17 @@
 #![allow(unsafe_code)]
 
 use crate::mediafoundation_ffi::{
+    CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+    CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, CODECAPI_AV_ENC_MPV_GOP_SIZE,
     CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, CODECAPI_AV_LOW_LATENCY_MODE, ComInitGuard, ComPtr,
-    FnAddBuf, FnGetOutAvail, FnGetOutInfo, FnLockBuf, FnProcIn, FnProcMsg, FnProcOut,
-    FnSetCodecVal, FnSetI64, FnSetLen, FnSetType, FnToContig, FnUnlockBuf, HResult, IID_ICODEC_API,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_AVG_BITRATE, MF_VIDEO_FORMAT_H264, MF_VIDEO_FORMAT_HEVC, MF_VIDEO_FORMAT_NV12,
+    E_AV_ENC_COMMON_RATE_CONTROL_MODE_CBR, E_AV_ENC_H264_VPROFILE_BASE, FnAddBuf, FnGetOutAvail,
+    FnGetOutInfo, FnLockBuf, FnProcIn, FnProcMsg, FnProcOut, FnSetI64, FnSetLen, FnSetType,
+    FnToContig, FnUnlockBuf, HResult, IID_ICODEC_API, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_MPEG2_PROFILE, MF_VIDEO_FORMAT_H264, MF_VIDEO_FORMAT_HEVC, MF_VIDEO_FORMAT_NV12,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MfFns, MfSessionGuard,
-    MftOutputDataBuffer, MftOutputStreamInfo, VariantBool, VariantU32, attr_set_u32,
+    MftOutputDataBuffer, MftOutputStreamInfo, attr_set_u32, codec_api_set_bool, codec_api_set_u32,
     com_query_interface, com_release, set_common_video_attrs,
 };
 use crate::{
@@ -74,7 +77,43 @@ impl<'a> MfInner<'a> {
                         "MFCreateMediaType failed".to_string(),
                     ));
                 }
+                let codec_api = ComPtr(com_query_interface(candidate.as_ptr(), &IID_ICODEC_API));
+                if !codec_api.is_null() {
+                    let _ = codec_api_set_u32(
+                        codec_api.as_ptr(),
+                        &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                        E_AV_ENC_COMMON_RATE_CONTROL_MODE_CBR,
+                    );
+                    let _ = codec_api_set_u32(
+                        codec_api.as_ptr(),
+                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                        config.bitrate_bps,
+                    );
+                    let _ = codec_api_set_u32(
+                        codec_api.as_ptr(),
+                        &CODECAPI_AV_ENC_MPV_GOP_SIZE,
+                        config.fps.saturating_mul(10).max(60),
+                    );
+                    let _ = codec_api_set_u32(
+                        codec_api.as_ptr(),
+                        &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+                        0,
+                    );
+                    if codec_api_set_bool(codec_api.as_ptr(), &CODECAPI_AV_LOW_LATENCY_MODE, true)
+                        < 0
+                    {
+                        let _ =
+                            codec_api_set_u32(codec_api.as_ptr(), &CODECAPI_AV_LOW_LATENCY_MODE, 1);
+                    }
+                }
                 set_common_video_attrs(out_type.as_ptr(), &out_sub, frame_size, frame_rate);
+                if config.codec == VideoCodec::H264 {
+                    attr_set_u32(
+                        out_type.as_ptr(),
+                        &MF_MT_MPEG2_PROFILE,
+                        E_AV_ENC_H264_VPROFILE_BASE,
+                    );
+                }
                 attr_set_u32(out_type.as_ptr(), &MF_MT_AVG_BITRATE, config.bitrate_bps);
                 set_common_video_attrs(
                     in_type.as_ptr(),
@@ -92,14 +131,14 @@ impl<'a> MfInner<'a> {
                     hr1
                 };
                 if hr2 >= 0 {
-                    selected = Some(candidate);
+                    selected = Some((candidate, codec_api));
                     break;
                 }
                 last_hr = Some(hr2);
             }
             drop(activates);
 
-            let Some(mft) = selected else {
+            let Some((mft, codec_api)) = selected else {
                 let msg = match last_hr {
                     Some(hr) => format!(
                         "no MediaFoundation sync encoder MFT accepted type negotiation (last 0x{:08x})",
@@ -114,25 +153,6 @@ impl<'a> MfInner<'a> {
             let get_out_info = std::mem::transmute::<*const c_void, FnGetOutInfo>(*vt.add(7));
             let proc_msg = std::mem::transmute::<*const c_void, FnProcMsg>(*vt.add(23));
 
-            let codec_api = ComPtr(com_query_interface(mft.as_ptr(), &IID_ICODEC_API));
-            if !codec_api.is_null() {
-                let api_vt = *(codec_api.as_ptr() as *const *const *const c_void);
-                let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*api_vt.add(9));
-                let low_lat = VariantBool {
-                    vt: 11,
-                    r1: 0,
-                    r2: 0,
-                    r3: 0,
-                    val: -1,
-                    pad1: [0; 3],
-                    pad2: 0,
-                };
-                let _ = set_val(
-                    codec_api.as_ptr(),
-                    &CODECAPI_AV_LOW_LATENCY_MODE,
-                    (&low_lat as *const VariantBool) as *const c_void,
-                );
-            }
             let mut info = MftOutputStreamInfo {
                 flags: 0,
                 size: 0,
@@ -158,21 +178,10 @@ impl<'a> MfInner<'a> {
     unsafe fn request_hw_keyframe(&self) {
         if !self.codec_api.is_null() {
             unsafe {
-                let api_vt = *(self.codec_api.as_ptr() as *const *const *const c_void);
-                let set_val = std::mem::transmute::<*const c_void, FnSetCodecVal>(*api_vt.add(9));
-                let one = VariantU32 {
-                    vt: 19,
-                    r1: 0,
-                    r2: 0,
-                    r3: 0,
-                    val: 1,
-                    pad1: 0,
-                    pad2: 0,
-                };
-                let _ = set_val(
+                let _ = codec_api_set_u32(
                     self.codec_api.as_ptr(),
                     &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
-                    (&one as *const VariantU32) as *const c_void,
+                    1,
                 );
             }
         }
