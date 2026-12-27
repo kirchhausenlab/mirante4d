@@ -15,7 +15,7 @@ jobs:
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         run: |
@@ -39,7 +39,7 @@ jobs:
           cp assets/fonts/LICENSE.txt dist/mirante4d-linux-x86_64/FONT_LICENSE.txt
           tar --owner=0 --group=0 -C dist -czf dist/mirante4d-linux-x86_64.tar.gz mirante4d-linux-x86_64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mirante4d-linux-x86_64.tar.gz
           path: dist/mirante4d-linux-x86_64.tar.gz
@@ -55,7 +55,7 @@ jobs:
           - target: x86_64-apple-darwin
             artifact: mirante4d-macos-x86_64.dmg
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
@@ -126,7 +126,7 @@ jobs:
             hdiutil create -volname "Mirante4D" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
@@ -134,7 +134,7 @@ jobs:
   build-windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
@@ -153,7 +153,7 @@ jobs:
           Copy-Item assets/fonts/LICENSE.txt dist/mirante4d-windows-x86_64/FONT_LICENSE.txt
           Compress-Archive -Path dist/mirante4d-windows-x86_64/* -DestinationPath dist/mirante4d-windows-x86_64.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mirante4d-windows-x86_64.zip
           path: dist/mirante4d-windows-x86_64.zip
@@ -163,7 +163,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -174,7 +174,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           prerelease: ${{ contains(github.ref_name, '-') }}
