@@ -425,10 +425,7 @@ pub(crate) fn draw_transient_readouts(
         }
     }
 
-    match max_right_x {
-        Some(lim) => cur_x.min(lim),
-        None => cur_x,
-    }
+    cur_x
 }
 
 fn active_tool_label(tool: ActiveTool) -> Option<&'static str> {

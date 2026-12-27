@@ -142,13 +142,17 @@ pub fn system_memory() -> MemoryInfo {
         }
     };
     sys.refresh_memory();
-    let mut total_bytes = sys.total_memory();
-    let mut available_bytes = sys.available_memory();
+    let total_bytes = sys.total_memory();
+    let available_bytes = sys.available_memory();
     #[cfg(target_os = "linux")]
-    if let Some(cg) = linux_cgroup_memory_limits() {
-        total_bytes = total_bytes.min(cg.limit_bytes);
-        available_bytes = available_bytes.min(cg.available_bytes);
-    }
+    let (total_bytes, available_bytes) = if let Some(cg) = linux_cgroup_memory_limits() {
+        (
+            total_bytes.min(cg.limit_bytes),
+            available_bytes.min(cg.available_bytes),
+        )
+    } else {
+        (total_bytes, available_bytes)
+    };
     MemoryInfo {
         total_bytes,
         available_bytes: available_bytes.min(total_bytes),

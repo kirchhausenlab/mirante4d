@@ -265,7 +265,7 @@ impl VideoToolboxEncoder {
             fns.set_prop_i32(
                 session,
                 "MaxKeyFrameInterval",
-                (config.fps.saturating_mul(10).max(60)) as i32,
+                config.fps.saturating_mul(10).max(60) as i32,
             );
             fns.set_prop_str(session, "ColorPrimaries", "ITU_R_709_2");
             fns.set_prop_str(session, "TransferFunction", "ITU_R_709_2");

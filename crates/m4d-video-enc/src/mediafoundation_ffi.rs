@@ -7,6 +7,7 @@ use std::ptr;
 
 pub(crate) type HResult = i32;
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Guid {
@@ -16,6 +17,7 @@ pub(crate) struct Guid {
     pub d4: [u8; 8],
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct MftRegisterTypeInfo {
@@ -23,6 +25,7 @@ pub(crate) struct MftRegisterTypeInfo {
     pub guid_subtype: Guid,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 pub(crate) struct MftOutputStreamInfo {
     pub flags: u32,
@@ -30,6 +33,7 @@ pub(crate) struct MftOutputStreamInfo {
     pub alignment: u32,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 pub(crate) struct MftOutputDataBuffer {
     pub stream_id: u32,
@@ -38,6 +42,7 @@ pub(crate) struct MftOutputDataBuffer {
     pub events: *mut c_void,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 pub(crate) struct VariantBool {
     pub vt: u16,
@@ -49,6 +54,7 @@ pub(crate) struct VariantBool {
     pub pad2: u64,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 pub(crate) struct VariantU32 {
     pub vt: u16,

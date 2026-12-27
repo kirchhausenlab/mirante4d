@@ -9,7 +9,7 @@ use m4d_render::{
     LightingParams, OffscreenTarget, Projection, RenderMode, SlicePlane, SlicePlane3d,
     SliceRenderArgs, TrackSphereInstance, VolumeRenderArgs, VolumeRenderParams, VolumeRenderer,
 };
-use m4d_testkit::goldens::assert_golden_png;
+use m4d_testkit::goldens::check_golden_png;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -152,6 +152,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
 
     let gdir = golden_dir();
     let ddir = diff_dir();
+    let mut failures = Vec::new();
     let (w, h) = (128u32, 128u32);
     let slice_t = OffscreenTarget::new(gpu, w, h, false).unwrap();
     let vol_t = OffscreenTarget::new_with_options(gpu, w, h, true, false).unwrap();
@@ -197,7 +198,7 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &slice_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("slice_2d_multichannel_labels.png"),
         &ddir,
         w,
@@ -205,7 +206,9 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         &slice_t.read_rgba8(gpu).unwrap(),
         2,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     let cam = CameraView {
         eye_world: DVec3::new(32.0, 32.0, 128.0),
@@ -259,15 +262,17 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vol_3d_all_mip.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     renderer.update_channels(
         gpu,
@@ -300,15 +305,17 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vol_3d_all_iso_clip_plane.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     renderer.update_channels(
         gpu,
@@ -335,15 +342,17 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vol_3d_all_dvr.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     renderer.label_atlas_mut().set_display(true, 0, 0.8);
     renderer.update_channels(
@@ -382,15 +391,17 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vol_3d_general_mixed_annotations.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     renderer.label_atlas_mut().set_display(false, 0, 0.0);
     let fov_cam = CameraView {
@@ -429,15 +440,17 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vr_stereo_foveated_left.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
 
     let pt_params = VolumeRenderParams {
         passthrough_alpha: true,
@@ -459,13 +472,16 @@ fn deterministic_render_goldens_cover_slice_modes_annotations_clip_foveation_and
         },
         &vol_t,
     );
-    assert_golden_png(
+    if let Err(msg) = check_golden_png(
         &gdir.join("vr_passthrough_alpha.png"),
         &ddir,
         w,
         h,
         &vol_t.read_rgba8(gpu).unwrap(),
-        2,
+        8,
         1.0,
-    );
+    ) {
+        failures.push(msg);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

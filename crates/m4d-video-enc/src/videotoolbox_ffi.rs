@@ -24,6 +24,7 @@ pub(crate) const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066;
 pub(crate) const K_CM_VIDEO_CODEC_H264: u32 = 0x6176_6331;
 pub(crate) const K_CM_VIDEO_CODEC_HEVC: u32 = 0x6876_6331;
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CmTime {

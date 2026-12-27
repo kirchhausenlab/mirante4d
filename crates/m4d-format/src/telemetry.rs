@@ -193,14 +193,15 @@ fn collect_sample(
     if let Some(s) = sys {
         s.refresh_memory();
         s.refresh_cpu_usage();
-        let mut total = s.total_memory();
-        let mut avail = s.available_memory();
+        let total = s.total_memory();
+        let avail = s.available_memory();
         #[cfg(target_os = "linux")]
-        if let Some(cg) = crate::os::linux_cgroup_memory_limits() {
-            total = total.min(cg.limit_bytes);
-            avail = avail.min(cg.available_bytes);
-        }
-        avail = avail.min(total);
+        let (total, avail) = if let Some(cg) = crate::os::linux_cgroup_memory_limits() {
+            (total.min(cg.limit_bytes), avail.min(cg.available_bytes))
+        } else {
+            (total, avail)
+        };
+        let avail = avail.min(total);
         out.system_ram_total_bytes = total;
         out.system_ram_available_bytes = avail;
         out.system_ram_used_bytes = total.saturating_sub(avail);

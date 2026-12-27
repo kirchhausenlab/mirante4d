@@ -66,7 +66,7 @@ pub fn read_rgba8_png(path: &Path) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buf)
 }
 
-pub fn assert_golden_png(
+pub fn check_golden_png(
     golden_path: &Path,
     diff_dir: &Path,
     width: u32,
@@ -74,11 +74,11 @@ pub fn assert_golden_png(
     actual_rgba: &[u8],
     max_channel_diff: u8,
     max_rmse: f64,
-) {
+) -> Result<(), String> {
     assert_eq!(actual_rgba.len(), (width * height * 4) as usize);
     if should_update_goldens() {
         write_rgba8_png(golden_path, width, height, actual_rgba);
-        return;
+        return Ok(());
     }
     let (exp_w, exp_h, expected) = read_rgba8_png(golden_path);
     assert_eq!(
@@ -124,12 +124,35 @@ pub fn assert_golden_png(
         let diff_path = diff_dir.join(format!("{stem}.diff.png"));
         write_rgba8_png(&actual_path, width, height, actual_rgba);
         write_rgba8_png(&diff_path, width, height, &diff_img);
-        panic!(
+        return Err(format!(
             "golden PNG mismatch at {}: max_diff={max_diff} (limit {max_channel_diff}) at {:?}, rmse={rmse:.3} (limit {max_rmse:.3}); wrote {} and {}",
             golden_path.display(),
             worst_pixel,
             actual_path.display(),
             diff_path.display()
-        );
+        ));
+    }
+    Ok(())
+}
+
+pub fn assert_golden_png(
+    golden_path: &Path,
+    diff_dir: &Path,
+    width: u32,
+    height: u32,
+    actual_rgba: &[u8],
+    max_channel_diff: u8,
+    max_rmse: f64,
+) {
+    if let Err(msg) = check_golden_png(
+        golden_path,
+        diff_dir,
+        width,
+        height,
+        actual_rgba,
+        max_channel_diff,
+        max_rmse,
+    ) {
+        panic!("{msg}");
     }
 }

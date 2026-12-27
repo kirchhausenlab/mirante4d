@@ -170,6 +170,12 @@ pub fn show_readouts_bar(
                 );
                 mid_ui.set_clip_rect(middle_rect.intersect(ui.clip_rect()));
                 mid_ui.spacing_mut().item_spacing.x = 0.0;
+                let hovered_reserve = hovered_label
+                    .as_ref()
+                    .map(|lbl| measure_text_width(mid_ui.painter(), lbl, &fonts.val).ceil() + 7.0)
+                    .unwrap_or(0.0);
+                let optional_right_x =
+                    (middle_rect.right() - hovered_reserve).max(middle_rect.left());
                 let left_used_x = draw_transient_readouts(
                     &mut mid_ui,
                     session,
@@ -177,7 +183,7 @@ pub fn show_readouts_bar(
                     &pal,
                     &fonts,
                     row_h,
-                    Some(middle_rect.right()),
+                    Some(optional_right_x),
                 );
                 if let Some(ref lbl) = hovered_label {
                     let label_left = if left_used_x > middle_rect.left() + 0.5 {

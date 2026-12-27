@@ -1,13 +1,11 @@
 use crate::common::{E2eApp, shared_fixtures};
 use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
-use m4d_app::{
-    AppConfig, VrMenuTab, draw_vr_in_headset_menu, intensity_window::format_compact_number,
-};
+use m4d_app::{VrMenuTab, draw_vr_in_headset_menu, intensity_window::format_compact_number};
 use m4d_format::{
     BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, ChannelInfo, FORMAT_VERSION,
     IntensityType, LevelInfo, Manifest, PackageWriter, PhysicalUnit,
 };
-use m4d_render::{ClipBounds, Filtering};
+use m4d_render::ClipBounds;
 use m4d_viewer::{ActiveTool, LayoutMode, PanelKind, TrackToolKind, ViewerCommand};
 use m4d_vr::{VrMenuActions, VrPreferences, VrSliceMode};
 use std::path::PathBuf;
@@ -375,6 +373,8 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
 #[cfg(target_os = "linux")]
 #[test]
 fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir() {
+    use m4d_app::AppConfig;
+    use m4d_render::Filtering;
     const CHILD_ENV: &str = "M4D_TEST_CFG_PERSIST_CHILD";
     if std::env::var_os(CHILD_ENV).is_none() {
         let cfg_home = tempdir().unwrap();
