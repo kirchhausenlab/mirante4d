@@ -1,20 +1,17 @@
-use crate::config::ThemeMode;
-use crate::icons::{Icon, icon_button};
+use crate::channels_bar::show_channels_bar;
 use crate::intensity_window::format_compact_number;
-use crate::resource_ui::{ResourceViewData, show_resource_popover_button};
+use crate::lod_readouts::{build_lod_summary, draw_stable_lod_readouts};
+use crate::readouts_bar::{draw_bar_divider, readout_fonts};
 use crate::start_ui::format_spacing;
-use crate::theme::{UiPalette, semibold_family, semibold_text};
-use egui::{Align, FontId, Layout, Pos2, Rect, RichText, UiBuilder, Vec2};
+use crate::theme::{UiPalette, UiSurface, semibold_family, semibold_text};
+use crate::viewer_menus::draw_left_menus;
+use egui::{Align, FontId, Layout, Pos2, Rect, RichText, Stroke, UiBuilder, Vec2};
 use m4d_format::{PhysicalUnit, dataset_physical_extent};
-use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
+use m4d_viewer::{FrameReport, LayoutMode, PanelKind, ViewerCommand, ViewerSession};
 
 pub enum TopBarAction {
-    NewTab,
-    OpenAnother,
-    CloseTab,
     Quit,
     Screenshot,
-    ToggleTheme,
     ShowControlsWindow,
     ShowAboutWindow,
     Undo,
@@ -28,6 +25,20 @@ pub enum TopBarAction {
     SaveTracksSqliteAs,
     ImportTracksCsv,
     ExportTracksCsv,
+    LoadRoisSqlite,
+    SaveRoisSqlite,
+    SaveRoisSqliteAs,
+    ImportFijiRois,
+    ExportFijiRois,
+    Measure,
+    MeasureAll,
+    MeasureOverT,
+    PlotProfile,
+    MeasureSegLabel,
+    MeasureAllSegLabels,
+    ToggleRoiManager,
+    ToggleRoiResults,
+    OpenSetMeasurements,
     OpenCopySegModal(u32),
     SelectDynamicTab,
     EnterVr,
@@ -89,300 +100,183 @@ pub(crate) fn measure_text_width(painter: &egui::Painter, text: &str, font: &Fon
 pub fn show_menu_bar(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
-    theme: ThemeMode,
-    resources: &ResourceViewData,
+    report: &FrameReport,
+    active_tab_id: u64,
     is_temporary: bool,
-) -> (Option<TopBarAction>, bool) {
+) -> Option<TopBarAction> {
     let mut action = None;
-    let mut resource_open = false;
     let pal = UiPalette::from_visuals(ui.visuals());
+    let fonts = readout_fonts();
 
     let row_w = ui.available_width().max(240.0);
     let row_h = 30.0;
+    let btn_h = 26.0;
     let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, row_h));
 
     let seg_busy = session.annotations().is_seg_job_running();
     let stroke_active = session.annotations().has_active_seg_stroke();
-    let has_seg_channels = !session.annotations().seg_channels().is_empty();
-    let has_track_channels = !session.annotations().track_channels().is_empty();
-    let has_active_seg = session.annotations().active_seg_channel.is_some();
-    let has_active_track = session.annotations().active_track_channel.is_some();
-    let (can_undo, can_redo) = match session.state().selection {
-        ChannelSelection::Tracks(_) => session
-            .annotations()
-            .tracks()
-            .map(|t| (t.can_undo(), t.can_redo()))
-            .unwrap_or((false, false)),
-        _ => session
-            .annotations()
-            .seg()
-            .map(|s| (s.undo_history().can_undo(), s.undo_history().can_redo()))
-            .unwrap_or((false, false)),
-    };
+    let any_visible = session.state().channels.iter().any(|c| c.visible);
+    let lods = build_lod_summary(ui.painter(), session, report, any_visible, &fonts, &pal);
 
-    let left_resp = ui.scope_builder(
+    let mut right_ui = ui.new_child(
         UiBuilder::new()
-            .max_rect(row_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.spacing_mut().interact_size.y = 26.0;
-
-            ui.menu_button("File", |ui| {
-                ui.set_min_width(176.0);
-                ui.menu_button("Tracks", |ui| {
-                    ui.set_min_width(148.0);
-                    if ui
-                        .add_enabled(!seg_busy, egui::Button::new("Load..."))
-                        .on_hover_text("Open saved tracks")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::LoadTracksSqlite);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(has_track_channels && !seg_busy, egui::Button::new("Save"))
-                        .on_hover_text("Save tracks changes")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::SaveTracksSqlite);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            has_track_channels && !seg_busy,
-                            egui::Button::new("Save as..."),
-                        )
-                        .on_hover_text("Save tracks to a new file")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::SaveTracksSqliteAs);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(!seg_busy, egui::Button::new("Import CSV..."))
-                        .on_hover_text("Import tracks from CSV")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::ImportTracksCsv);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            has_active_track && !seg_busy,
-                            egui::Button::new("Export CSV..."),
-                        )
-                        .on_hover_text("Export active tracks channel as CSV")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::ExportTracksCsv);
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Segmentation", |ui| {
-                    ui.set_min_width(148.0);
-                    if ui
-                        .add_enabled(!seg_busy, egui::Button::new("Load..."))
-                        .on_hover_text("Open a saved segmentation")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::LoadSegSqlite);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(has_seg_channels && !seg_busy, egui::Button::new("Save"))
-                        .on_hover_text("Save segmentation changes")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::SaveSegSqlite);
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            has_seg_channels && !seg_busy,
-                            egui::Button::new("Save as..."),
-                        )
-                        .on_hover_text("Save segmentation to a new file")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::SaveSegSqliteAs);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            has_active_seg && !seg_busy,
-                            egui::Button::new("Export TIFF..."),
-                        )
-                        .on_hover_text("Export active segmentation as TIFF")
-                        .clicked()
-                    {
-                        action = Some(TopBarAction::OpenExportSegTiff);
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                if is_temporary
-                    && ui
-                        .add_enabled(
-                            !seg_busy && !stroke_active,
-                            egui::Button::new("Save dataset as..."),
-                        )
-                        .on_hover_text("Save temporary dataset to a folder")
-                        .clicked()
-                {
-                    action = Some(TopBarAction::SaveTempDataset);
-                    ui.close();
-                }
-                if ui
-                    .button("Save screenshot...")
-                    .on_hover_text("Save active panel as PNG")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::Screenshot);
-                    ui.close();
-                }
-                if ui
-                    .button("New tab")
-                    .on_hover_text("Open a new tab (Ctrl+T)")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::NewTab);
-                    ui.close();
-                }
-                if ui
-                    .button("Open another dataset...")
-                    .on_hover_text("Open a dataset in a new tab")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::OpenAnother);
-                    ui.close();
-                }
-                if ui
-                    .button("Close tab")
-                    .on_hover_text("Close current tab (Ctrl+W)")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::CloseTab);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Quit").on_hover_text("Close Mirante4D").clicked() {
-                    action = Some(TopBarAction::Quit);
-                    ui.close();
-                }
-            });
-
-            ui.menu_button("Edit", |ui| {
-                ui.set_min_width(168.0);
-                if ui
-                    .add_enabled(
-                        can_undo && !stroke_active,
-                        egui::Button::new("Undo").shortcut_text("Ctrl+Z"),
-                    )
-                    .on_hover_text("Undo last annotation edit")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::Undo);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        can_redo && !stroke_active,
-                        egui::Button::new("Redo").shortcut_text("Ctrl+Shift+Z"),
-                    )
-                    .on_hover_text("Redo undone annotation edit")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::Redo);
-                    ui.close();
-                }
-            });
-
-            ui.menu_button("Help", |ui| {
-                ui.set_min_width(132.0);
-                if ui
-                    .button("Controls")
-                    .on_hover_text("Show mouse, keyboard, and VR controls")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::ShowControlsWindow);
-                    ui.close();
-                }
-                if ui
-                    .button("About")
-                    .on_hover_text("About Mirante4D")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::ShowAboutWindow);
-                    ui.close();
-                }
-            });
-        },
-    );
-
-    let right_resp = ui.scope_builder(
-        UiBuilder::new()
+            .id_salt("topbar-right")
             .max_rect(row_rect)
             .layout(Layout::right_to_left(Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.spacing_mut().interact_size.y = 26.0;
-            let (icon, tip) = match theme {
-                ThemeMode::Dark => (Icon::Sun, "Switch to light theme"),
-                ThemeMode::Light => (Icon::Moon, "Switch to dark theme"),
-            };
-            if icon_button(ui, icon, 26.0, false, true, tip).clicked() {
-                action = Some(TopBarAction::ToggleTheme);
-            }
-            resource_open = show_resource_popover_button(ui, "viewer-resources", resources, 26.0);
-            if ui
-                .add(egui::Button::new("Reset View").min_size(Vec2::new(0.0, 26.0)))
-                .on_hover_text("Restore starting camera and slice views")
-                .clicked()
-            {
-                session.dispatch(ViewerCommand::ResetViewAll);
-            }
-            if ui
-                .add(egui::Button::new("Enter VR").min_size(Vec2::new(0.0, 26.0)))
-                .on_hover_text("Connect a VR/AR headset")
-                .clicked()
-            {
-                action = Some(TopBarAction::EnterVr);
-            }
-        },
     );
+    right_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+    right_ui.spacing_mut().item_spacing.x = 5.0;
+    right_ui.spacing_mut().interact_size.y = btn_h;
 
-    let center_left = left_resp.response.rect.right() + 12.0;
-    let center_right = right_resp.response.rect.left() - 12.0;
-    let center_avail = (center_right - center_left).max(0.0);
-    if center_avail >= 48.0
-        && let Some(summary_act) = draw_centered_dataset_summary(
-            ui,
-            session,
-            &pal,
-            row_rect,
-            center_left,
-            center_right,
-            is_temporary,
-            !seg_busy && !stroke_active,
-        )
+    if right_ui
+        .add(egui::Button::new("Enter VR").min_size(Vec2::new(0.0, btn_h)))
+        .on_hover_text("Connect a VR/AR headset")
+        .clicked()
     {
-        action = Some(summary_act);
+        action = Some(TopBarAction::EnterVr);
+    }
+    if right_ui
+        .add(egui::Button::new("Reset View").min_size(Vec2::new(0.0, btn_h)))
+        .on_hover_text("Restore starting camera and slice views")
+        .clicked()
+    {
+        session.dispatch(ViewerCommand::ResetViewAll);
     }
 
-    (action, resource_open)
+    let layout = session.state().layout;
+    for (i, (mode, kind, lbl)) in [
+        (LayoutMode::Yz, PanelKind::Yz, "YZ"),
+        (LayoutMode::Xz, PanelKind::Xz, "XZ"),
+        (LayoutMode::Xy, PanelKind::Xy, "XY"),
+        (LayoutMode::Volume3D, PanelKind::Volume3D, "3D"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            right_ui.spacing_mut().item_spacing.x = 4.0;
+        }
+        let active = layout == mode;
+        let tip = if active {
+            "Restore multi-panel layout".to_string()
+        } else {
+            format!("Show {lbl} alone")
+        };
+        let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        }))
+        .fill(if active { pal.highlight } else { pal.control })
+        .stroke(Stroke::new(
+            1.0,
+            if active { pal.indicator } else { pal.border },
+        ))
+        .min_size(Vec2::new(30.0, btn_h));
+        if right_ui.add(btn).on_hover_text(tip).clicked() {
+            if active {
+                session.dispatch(ViewerCommand::ToggleMaximizePanel(kind));
+            } else {
+                session.dispatch(ViewerCommand::SetLayout(mode));
+            }
+        }
+    }
+    right_ui.spacing_mut().item_spacing.x = 0.0;
+    draw_bar_divider(&mut right_ui, row_h, pal.border);
+
+    let (_, lod_rect) = right_ui.allocate_space(Vec2::new(lods.lod_reserved_w.ceil(), row_h));
+    let mut lod_ui = right_ui.new_child(
+        UiBuilder::new()
+            .id_salt("topbar-lod")
+            .max_rect(lod_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    lod_ui.set_clip_rect(lod_rect.intersect(right_ui.clip_rect()));
+    lod_ui.spacing_mut().item_spacing.x = 0.0;
+    draw_stable_lod_readouts(&mut lod_ui, &lods, report, &pal, &fonts, row_h);
+
+    let right_left_x = right_ui.min_rect().left().max(row_rect.left());
+
+    let left_clip_rect =
+        Rect::from_min_max(row_rect.min, Pos2::new(right_left_x, row_rect.bottom()));
+    let mut left_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("topbar-left")
+            .max_rect(left_clip_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    left_ui.set_clip_rect(left_clip_rect.intersect(ui.clip_rect()));
+    left_ui.spacing_mut().item_spacing.x = 5.0;
+    left_ui.spacing_mut().interact_size.y = btn_h;
+
+    draw_left_menus(&mut left_ui, session, is_temporary, &mut action);
+    left_ui.spacing_mut().item_spacing.x = 0.0;
+    draw_bar_divider(&mut left_ui, row_h, pal.border);
+    left_ui.spacing_mut().item_spacing.x = 5.0;
+
+    let max_ds_btn_w = (row_w * 0.16).clamp(84.0, 200.0);
+    if let Some(ds_act) = draw_dataset_name_button(
+        &mut left_ui,
+        session,
+        &pal,
+        max_ds_btn_w,
+        is_temporary,
+        !seg_busy && !stroke_active,
+    ) {
+        action = Some(ds_act);
+    }
+
+    let left_end_x = left_ui.min_rect().right().min(right_left_x);
+
+    let zone_left = left_end_x + 6.0;
+    let zone_right = right_left_x;
+    let zone_w = (zone_right - zone_left).max(0.0);
+    const DIV_W: f32 = 10.0;
+    if zone_w >= DIV_W {
+        let div_rect = Rect::from_min_max(
+            Pos2::new(zone_right - DIV_W, row_rect.top()),
+            Pos2::new(zone_right, row_rect.bottom()),
+        );
+        let mut div_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("topbar-channels-div")
+                .max_rect(div_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        div_ui.set_clip_rect(div_rect.intersect(ui.clip_rect()));
+        div_ui.spacing_mut().item_spacing.x = 0.0;
+        draw_bar_divider(&mut div_ui, row_h, pal.border);
+
+        let strip_avail_w = (zone_w - DIV_W).max(0.0);
+        if strip_avail_w >= 1.0 {
+            let strip_rect = Rect::from_min_size(
+                Pos2::new(zone_left, row_rect.top()),
+                Vec2::new(strip_avail_w, row_h),
+            );
+            let mut ch_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("topbar-channels")
+                    .max_rect(strip_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            ch_ui.set_clip_rect(strip_rect.intersect(ui.clip_rect()));
+            ch_ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some(ch_act) =
+                show_channels_bar(&mut ch_ui, session, UiSurface::Desktop, active_tab_id)
+            {
+                action = Some(ch_act);
+            }
+        }
+    }
+
+    action
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_centered_dataset_summary(
+fn draw_dataset_name_button(
     ui: &mut egui::Ui,
     session: &ViewerSession,
     pal: &UiPalette,
-    row_rect: Rect,
-    center_left: f32,
-    center_right: f32,
+    max_btn_w: f32,
     is_temporary: bool,
     can_save_dataset: bool,
 ) -> Option<TopBarAction> {
@@ -390,60 +284,9 @@ fn draw_centered_dataset_summary(
     let unit = session.state().effective_physical_unit(m);
     let eff_unit = unit.unwrap_or(PhysicalUnit::Micrometer);
     let ext = dataset_physical_extent(m) / eff_unit.micrometers_per_unit();
-    let avail = (center_right - center_left).max(0.0);
 
     let name_font = FontId::new(12.5, semibold_family());
-    let fact_font = FontId::proportional(12.0);
     let painter = ui.painter();
-
-    let axis_facts: Vec<(String, String, Option<String>)> = [
-        ("X", m.dimensions_xyz[0], ext.x),
-        ("Y", m.dimensions_xyz[1], ext.y),
-        ("Z", m.dimensions_xyz[2], ext.z),
-    ]
-    .into_iter()
-    .map(|(axis, vox, phys)| {
-        let phys_str =
-            unit.map(|u| format!("({} {})", format_compact_number(phys, None), u.symbol()));
-        (axis.to_string(), vox.to_string(), phys_str)
-    })
-    .collect();
-    let t_fact = (m.timepoint_count > 1).then(|| m.timepoint_count.to_string());
-
-    let full_facts_w: f32 = {
-        let mut w = 0.0f32;
-        for (i, (axis, vox, phys)) in axis_facts.iter().enumerate() {
-            if i > 0 {
-                w += 10.0;
-            }
-            w += measure_text_width(painter, axis, &fact_font) + 3.0;
-            w += measure_text_width(painter, vox, &fact_font);
-            if let Some(ps) = phys {
-                w += 3.0 + measure_text_width(painter, ps, &fact_font);
-            }
-        }
-        if let Some(ref tf) = t_fact {
-            w += 10.0
-                + measure_text_width(painter, "T", &fact_font)
-                + 3.0
-                + measure_text_width(painter, tf, &fact_font);
-        }
-        w
-    };
-
-    let compact_facts_str = if let Some(ref tf) = t_fact {
-        format!(
-            "{}×{}×{}  ·  T {}",
-            m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2], tf
-        )
-    } else {
-        format!(
-            "{}×{}×{}",
-            m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2]
-        )
-    };
-    let compact_facts_w = measure_text_width(painter, &compact_facts_str, &fact_font);
-
     let btn_chrome_w = 18.0;
     let suffix = if is_temporary { " (Temp)" } else { "" };
     let suffix_w = if is_temporary {
@@ -451,203 +294,91 @@ fn draw_centered_dataset_summary(
     } else {
         0.0
     };
-    let natural_name_w = measure_text_width(painter, &m.dataset_name, &name_font) + suffix_w;
-    let natural_btn_w = (natural_name_w + btn_chrome_w).min(260.0);
-
-    #[derive(Clone, Copy)]
-    enum FactsDisplay {
-        Full,
-        Compact,
-        None,
-    }
-
-    let (facts_mode, btn_max_text_w) = if natural_btn_w + 10.0 + full_facts_w <= avail {
-        (
-            FactsDisplay::Full,
-            (natural_btn_w - btn_chrome_w - suffix_w).max(16.0),
-        )
-    } else if natural_btn_w + 10.0 + compact_facts_w <= avail {
-        (
-            FactsDisplay::Compact,
-            (natural_btn_w - btn_chrome_w - suffix_w).max(16.0),
-        )
-    } else {
-        let clamped_btn_w = natural_btn_w.min(avail);
-        (
-            FactsDisplay::None,
-            (clamped_btn_w - btn_chrome_w - suffix_w).max(16.0),
-        )
-    };
-
-    let (display_name, _) = truncate_to_width(painter, &m.dataset_name, &name_font, btn_max_text_w);
+    let max_text_w = (max_btn_w - btn_chrome_w - suffix_w).max(16.0);
+    let (display_name, _) = truncate_to_width(painter, &m.dataset_name, &name_font, max_text_w);
     let btn_text = format!("{display_name}{suffix}");
-    let actual_btn_w = measure_text_width(painter, &btn_text, &name_font) + btn_chrome_w;
-    let actual_total_w = match facts_mode {
-        FactsDisplay::Full => actual_btn_w + 10.0 + full_facts_w,
-        FactsDisplay::Compact => actual_btn_w + 10.0 + compact_facts_w,
-        FactsDisplay::None => actual_btn_w,
-    }
-    .min(avail);
-
-    let start_x = (row_rect.center().x - actual_total_w * 0.5).clamp(
-        center_left,
-        (center_right - actual_total_w).max(center_left),
-    );
-    let summary_rect = Rect::from_min_max(
-        Pos2::new(start_x, row_rect.top()),
-        Pos2::new(
-            (start_x + actual_total_w + 2.0).min(center_right),
-            row_rect.bottom(),
-        ),
-    );
 
     let mut action = None;
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(summary_rect)
-            .layout(Layout::left_to_right(Align::Center)),
+    let menu_resp = ui.menu_button(
+        semibold_text(&btn_text, 12.5).color(pal.text_primary),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.spacing_mut().interact_size.y = 26.0;
-
-            let menu_resp = ui.menu_button(
-                semibold_text(&btn_text, 12.5).color(pal.text_primary),
-                |ui| {
-                    ui.set_min_width(280.0);
-                    ui.set_max_width(420.0);
-                    ui.label(semibold_text(&m.dataset_name, 14.0).color(pal.text_primary));
-                    if !m.dataset_description.trim().is_empty() {
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(160.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(m.dataset_description.trim())
-                                            .color(pal.text_secondary),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                    }
-                    ui.separator();
-                    egui::Grid::new("dataset-summary-grid")
-                        .num_columns(2)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            if is_temporary {
-                                ui.label(RichText::new("Storage").color(pal.text_secondary));
-                                ui.colored_label(pal.warn, "Temporary");
-                                ui.end_row();
-                            }
-
-                            ui.label(RichText::new("Voxels").color(pal.text_secondary));
-                            ui.label(format!(
-                                "{} × {} × {}",
-                                m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2]
-                            ));
-                            ui.end_row();
-
-                            if unit.is_some() {
-                                ui.label(RichText::new("Extent").color(pal.text_secondary));
-                                ui.label(format!(
-                                    "{} × {} × {} {}",
-                                    format_compact_number(ext.x, None),
-                                    format_compact_number(ext.y, None),
-                                    format_compact_number(ext.z, None),
-                                    eff_unit.symbol()
-                                ));
-                                ui.end_row();
-                            }
-
-                            ui.label(RichText::new("Spacing").color(pal.text_secondary));
-                            ui.label(format_spacing(m.voxel_spacing_micrometers, unit));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Timepoints").color(pal.text_secondary));
-                            ui.label(m.timepoint_count.to_string());
-                            ui.end_row();
-
-                            ui.label(RichText::new("Channels").color(pal.text_secondary));
-                            ui.label(m.channels.len().to_string());
-                            ui.end_row();
-
-                            ui.label(RichText::new("LOD levels").color(pal.text_secondary));
-                            ui.label(m.levels.len().to_string());
-                            ui.end_row();
-                        });
+            ui.set_min_width(280.0);
+            ui.set_max_width(420.0);
+            ui.label(semibold_text(&m.dataset_name, 14.0).color(pal.text_primary));
+            if !m.dataset_description.trim().is_empty() {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(m.dataset_description.trim())
+                                    .color(pal.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+            ui.separator();
+            egui::Grid::new("dataset-summary-grid")
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
                     if is_temporary {
-                        ui.separator();
-                        if ui
-                            .add_enabled(can_save_dataset, egui::Button::new("Save dataset..."))
-                            .clicked()
-                        {
-                            action = Some(TopBarAction::SaveTempDataset);
-                            ui.close();
-                        }
+                        ui.label(RichText::new("Storage").color(pal.text_secondary));
+                        ui.colored_label(pal.warn, "Temporary");
+                        ui.end_row();
                     }
-                },
-            );
-            menu_resp
-                .response
-                .on_hover_text(format!("Dataset details: {}", m.dataset_name));
 
-            match facts_mode {
-                FactsDisplay::Full => {
-                    ui.add_space(10.0);
-                    for (i, (axis, vox, phys)) in axis_facts.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(10.0);
-                        }
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            axis,
-                            0.0,
-                            egui::TextFormat::simple(fact_font.clone(), pal.text_muted),
-                        );
-                        job.append(
-                            &format!(" {vox}"),
-                            0.0,
-                            egui::TextFormat::simple(fact_font.clone(), pal.text_primary),
-                        );
-                        if let Some(ps) = phys {
-                            job.append(
-                                &format!(" {ps}"),
-                                0.0,
-                                egui::TextFormat::simple(fact_font.clone(), pal.text_secondary),
-                            );
-                        }
-                        ui.label(job)
-                            .on_hover_text("Dataset size in voxels and physical units");
+                    ui.label(RichText::new("Voxels").color(pal.text_secondary));
+                    ui.label(format!(
+                        "{} × {} × {}",
+                        m.dimensions_xyz[0], m.dimensions_xyz[1], m.dimensions_xyz[2]
+                    ));
+                    ui.end_row();
+
+                    if unit.is_some() {
+                        ui.label(RichText::new("Extent").color(pal.text_secondary));
+                        ui.label(format!(
+                            "{} × {} × {} {}",
+                            format_compact_number(ext.x, None),
+                            format_compact_number(ext.y, None),
+                            format_compact_number(ext.z, None),
+                            eff_unit.symbol()
+                        ));
+                        ui.end_row();
                     }
-                    if let Some(ref tf) = t_fact {
-                        ui.add_space(10.0);
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            "T",
-                            0.0,
-                            egui::TextFormat::simple(fact_font.clone(), pal.text_muted),
-                        );
-                        job.append(
-                            &format!(" {tf}"),
-                            0.0,
-                            egui::TextFormat::simple(fact_font.clone(), pal.text_primary),
-                        );
-                        ui.label(job).on_hover_text("Number of timepoints");
-                    }
+
+                    ui.label(RichText::new("Spacing").color(pal.text_secondary));
+                    ui.label(format_spacing(m.voxel_spacing_micrometers, unit));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Timepoints").color(pal.text_secondary));
+                    ui.label(m.timepoint_count.to_string());
+                    ui.end_row();
+
+                    ui.label(RichText::new("Channels").color(pal.text_secondary));
+                    ui.label(m.channels.len().to_string());
+                    ui.end_row();
+
+                    ui.label(RichText::new("LOD levels").color(pal.text_secondary));
+                    ui.label(m.levels.len().to_string());
+                    ui.end_row();
+                });
+            if is_temporary {
+                ui.separator();
+                if ui
+                    .add_enabled(can_save_dataset, egui::Button::new("Save dataset..."))
+                    .clicked()
+                {
+                    action = Some(TopBarAction::SaveTempDataset);
+                    ui.close();
                 }
-                FactsDisplay::Compact => {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(&compact_facts_str)
-                            .size(12.0)
-                            .color(pal.text_secondary),
-                    )
-                    .on_hover_text("Dataset dimensions");
-                }
-                FactsDisplay::None => {}
             }
         },
     );
+    menu_resp
+        .response
+        .on_hover_text(format!("Dataset details: {}", m.dataset_name));
     action
 }

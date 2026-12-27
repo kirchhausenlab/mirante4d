@@ -1,14 +1,9 @@
-use crate::config::{AppConfig, ThemeMode};
-use crate::icons::{Icon, icon_button};
 use crate::import_channels_ui::show_channels_section;
 use crate::import_state::{
     DestinationMode, FinishedImport, ImportUiAction, ImportWizardState, phase_label,
 };
-use crate::resource_ui::{
-    ResourceViewData, show_resource_popover_button, show_resource_usage_block,
-};
 use crate::theme::{UiPalette, section_heading, semibold_text};
-use crate::widgets::{labeled_row, segmented_button, show_memory_controls};
+use crate::widgets::{labeled_row, segmented_button};
 use egui::{CornerRadius, Rect, RichText, Stroke};
 use m4d_format::{IntensityType, PhysicalUnit};
 use std::sync::atomic::Ordering;
@@ -16,67 +11,11 @@ use std::sync::atomic::Ordering;
 pub fn show_import_wizard(
     ui: &mut egui::Ui,
     state: &mut ImportWizardState,
-    config: &mut AppConfig,
-    settings_open: &mut bool,
-    resources: &ResourceViewData,
     dest_open_in_tab: bool,
-) -> (Option<ImportUiAction>, bool, Vec<(usize, Rect)>) {
+) -> (Option<ImportUiAction>, Vec<(usize, Rect)>) {
     let mut action = None;
-    let mut resource_open = false;
     let mut channel_drop_rects: Vec<(usize, Rect)> = Vec::new();
     let pal = UiPalette::from_visuals(ui.visuals());
-
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (theme_icon, theme_tip) = match config.theme {
-                ThemeMode::Dark => (Icon::Sun, "Switch to light theme"),
-                ThemeMode::Light => (Icon::Moon, "Switch to dark theme"),
-            };
-            if icon_button(ui, theme_icon, 28.0, false, true, theme_tip).clicked() {
-                action = Some(ImportUiAction::ToggleTheme);
-            }
-            if icon_button(
-                ui,
-                Icon::Settings,
-                28.0,
-                *settings_open,
-                true,
-                "Memory settings",
-            )
-            .clicked()
-            {
-                *settings_open = !*settings_open;
-            }
-            resource_open = show_resource_popover_button(ui, "import-resources", resources, 28.0);
-        });
-    });
-
-    if *settings_open {
-        resource_open = true;
-        let max_w = ui.available_width().min(420.0);
-        ui.horizontal(|ui| {
-            let pad = (ui.available_width() - max_w).max(0.0);
-            if pad > 0.0 {
-                ui.add_space(pad);
-            }
-            card_frame(&pal).show(ui, |ui| {
-                ui.set_width((max_w - 26.0).max(200.0));
-                section_heading(ui, "Memory");
-                ui.add_space(4.0);
-                if show_memory_controls(
-                    ui,
-                    &mut config.budgets,
-                    &mut config.auto_memory,
-                    resources.detected_vram,
-                ) {
-                    config.save();
-                }
-                ui.add_space(6.0);
-                show_resource_usage_block(ui, resources);
-            });
-        });
-        ui.add_space(8.0);
-    }
 
     let stage_w = ui.available_width().min(760.0);
     let side_pad = ((ui.available_width() - stage_w) * 0.5).max(0.0);
@@ -248,7 +187,7 @@ pub fn show_import_wizard(
             });
         });
 
-    (action, resource_open, channel_drop_rects)
+    (action, channel_drop_rects)
 }
 
 fn show_destination_card(

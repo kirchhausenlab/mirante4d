@@ -357,21 +357,51 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
     let e488_idle = app.find_accessible("Hide 488").expect("Hide 488 eye");
     let e560_idle = app.find_accessible("Hide 560").expect("Hide 560 eye");
     let slices_idle = app.find_exact_text("Slices").expect("Slices LOD heading");
-    let vol3d_idle = app.find_exact_text("3D").expect("3D LOD heading");
+    let row1_3d = |a: &E2eApp, row_y: f32| -> (egui::Rect, egui::Rect) {
+        let mut hits: Vec<egui::Rect> = a
+            .last_texts
+            .iter()
+            .filter(|(t, r)| t == "3D" && (r.center().y - row_y).abs() < 16.0)
+            .map(|(_, r)| *r)
+            .collect();
+        hits.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            hits.len() >= 2,
+            "expected both LOD 3D heading and layout 3D button in Row 1, got {hits:?}"
+        );
+        (hits[0], *hits.last().unwrap())
+    };
+    let (vol3d_lod_idle, vol3d_btn_idle) = row1_3d(&app, slices_idle.center().y);
+    let xy_btn_idle = app.find_exact_text("XY").expect("XY layout button");
+    assert!(
+        vol3d_lod_idle.left() > slices_idle.right()
+            && vol3d_lod_idle.right() < vol3d_btn_idle.left(),
+        "LOD 3D heading must sit between Slices and 3D layout button: slices={slices_idle:?} lod={vol3d_lod_idle:?} btn={vol3d_btn_idle:?}"
+    );
+    assert!(vol3d_btn_idle.right() < xy_btn_idle.left());
+    let mouse_idle = app.find_exact_text("Mouse").expect("Mouse readout heading");
 
     let help_rect = app.find_exact_text("Help").expect("Help menu");
-    let enter_vr_rect = app.find_exact_text("Enter VR").expect("Enter VR button");
     let summary_rect = app
         .last_texts
         .iter()
-        .filter(|(t, _)| t == "Multi2Lod")
-        .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
-        .expect("Dataset summary button")
-        .1;
+        .filter(|(t, r)| t == "Multi2Lod" && (r.center().y - help_rect.center().y).abs() < 16.0)
+        .map(|(_, r)| *r)
+        .next()
+        .expect("Dataset summary button in Row 1");
     assert!(
-        summary_rect.left() > help_rect.right() + 40.0
-            && summary_rect.right() < enter_vr_rect.left() - 40.0,
-        "dataset summary must be centered between Help and Enter VR: help={help_rect:?} summary={summary_rect:?} vr={enter_vr_rect:?}"
+        summary_rect.left() > help_rect.right() && summary_rect.right() < r488_idle.left(),
+        "dataset name button must sit between Help and 488 channel tab: help={help_rect:?} summary={summary_rect:?} ch488={r488_idle:?}"
+    );
+    let row1_texts: Vec<&str> = app
+        .last_texts
+        .iter()
+        .filter(|(_, r)| (r.center().y - help_rect.center().y).abs() < 16.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        !row1_texts.contains(&"X") && !row1_texts.contains(&"Y") && !row1_texts.contains(&"Z"),
+        "inline X/Y/Z dimensions must not appear in Row 1: {row1_texts:?}"
     );
 
     let xy_rect = app.panel_rect(PanelKind::Xy);
@@ -397,8 +427,11 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
         assert_eq!(app.find_accessible("Hide 560"), Some(e560_idle));
         let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
         assert!((slices_cur.left() - slices_idle.left()).abs() < 0.5);
-        let vol3d_cur = app.find_exact_text("3D").expect("3D heading");
-        assert!((vol3d_cur.left() - vol3d_idle.left()).abs() < 0.5);
+        let (vol3d_lod_cur, vol3d_btn_cur) = row1_3d(&app, slices_idle.center().y);
+        assert!((vol3d_lod_cur.left() - vol3d_lod_idle.left()).abs() < 0.5);
+        assert!((vol3d_btn_cur.left() - vol3d_btn_idle.left()).abs() < 0.5);
+        let mouse_cur = app.find_exact_text("Mouse").expect("Mouse heading");
+        assert!((mouse_cur.left() - mouse_idle.left()).abs() < 0.5);
     }
 
     for unit in [
@@ -415,7 +448,14 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
         let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
         assert!(
             (slices_cur.left() - slices_idle.left()).abs() < 0.5,
-            "switching physical unit to {unit:?} must not shift readouts layout"
+            "switching physical unit to {unit:?} must not shift Row 1 layout"
+        );
+        let mouse_cur = app.find_exact_text("Mouse").expect("Mouse heading");
+        assert!(
+            (mouse_cur.left() - mouse_idle.left()).abs() < 0.5,
+            "switching physical unit to {unit:?} must not shift Mouse readout: {} -> {}",
+            mouse_idle.left(),
+            mouse_cur.left()
         );
     }
 
@@ -441,16 +481,35 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
     assert_eq!(app.app.session().unwrap().state().active_channel, 1);
     assert_eq!(app.find_accessible("560"), Some(r560_idle));
 
-    assert!(app.find_exact_text("Ideal").is_some());
-    assert!(app.find_exact_text("Resident").is_some());
-    assert!(app.find_exact_text("Shown").is_some());
+    assert!(app.find_exact_text("Slices").is_some());
+    assert!(app.find_exact_text("/").is_some());
+    assert!(app.find_exact_text("L0").is_some() || app.find_exact_text("L1").is_some());
+    assert!(app.find_exact_text("Ideal").is_none());
+    assert!(app.find_exact_text("Resident").is_none());
+    assert!(app.find_exact_text("Shown").is_none());
 
     app.click_accessible("Hide 488");
     app.click_accessible("Hide 560");
     app.step();
-    assert!(app.find_exact_text("LOD").is_some());
+    let row1_dashes = app
+        .last_texts
+        .iter()
+        .filter(|(t, r)| t == "—" && (r.center().y - slices_idle.center().y).abs() < 16.0)
+        .count();
+    assert!(
+        row1_dashes >= 5,
+        "hiding all channels must show em-dash placeholders in compact LODs, got {row1_dashes}"
+    );
     app.click_accessible("Show 488");
     app.click_accessible("Show 560");
+    app.step();
+
+    app.click_exact_text("File");
+    app.step();
+    assert!(app.find_exact_text("New tab").is_none());
+    assert!(app.find_exact_text("Open another dataset...").is_none());
+    assert!(app.find_exact_text("Close tab").is_none());
+    app.key_tap(egui::Key::Escape, egui::Modifiers::NONE);
     app.step();
 
     app.click_pos(summary_rect.center());

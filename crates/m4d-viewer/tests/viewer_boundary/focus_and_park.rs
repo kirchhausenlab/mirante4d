@@ -287,29 +287,38 @@ fn issue14_focus_roi_cleanup_command_validation_and_track_pulse_wait() {
         min_norm: [0.2, 0.2, 0.2],
         max_norm: [0.8, 0.8, 0.8],
     };
-    session.dispatch(ViewerCommand::SetFocusRoiEditing(true));
+    session.dispatch(ViewerCommand::SetActiveTool(
+        m4d_viewer::ActiveTool::FocusBox,
+    ));
     session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(draft));
-    assert!(session.state().focus_roi.editing);
+    assert_eq!(
+        session.state().active_tool,
+        m4d_viewer::ActiveTool::FocusBox
+    );
     assert_eq!(session.state().focus_roi.draft_bounds, Some(draft));
 
-    session.dispatch(ViewerCommand::ToggleMeasurement);
-    assert!(session.state().measurement.active);
-    assert!(!session.state().focus_roi.editing);
-    assert!(
-        session.state().focus_roi.draft_bounds.is_none(),
-        "ToggleMeasurement must commit/clear focus_roi.draft_bounds"
+    session.dispatch(ViewerCommand::SetActiveTool(m4d_viewer::ActiveTool::Roi(
+        m4d_viewer::RoiToolKind::Line,
+    )));
+    assert_eq!(
+        session.state().active_tool,
+        m4d_viewer::ActiveTool::Roi(m4d_viewer::RoiToolKind::Line)
     );
+    assert!(session.state().focus_roi.draft_bounds.is_none());
     assert_eq!(session.state().focus_roi.bounds, draft);
+    assert!(session.state().focus_roi.has_box);
 
     session.dispatch(ViewerCommand::SetFocusRoiActive(true));
-    session.dispatch(ViewerCommand::SetFocusRoiEditing(true));
+    session.dispatch(ViewerCommand::SetActiveTool(
+        m4d_viewer::ActiveTool::FocusBox,
+    ));
     session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(ClipBounds {
         min_norm: [0.3, 0.3, 0.3],
         max_norm: [0.7, 0.7, 0.7],
     }));
     session.dispatch(ViewerCommand::SetFocusRoiActive(false));
     assert!(!session.state().focus_roi.active);
-    assert!(!session.state().focus_roi.editing);
+    assert_eq!(session.state().active_tool, m4d_viewer::ActiveTool::Hand);
     assert!(session.state().focus_roi.draft_bounds.is_none());
 
     let prev_sel = session.state().selection;

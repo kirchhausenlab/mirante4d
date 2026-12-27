@@ -1,9 +1,25 @@
-use crate::input::active_annotation_color_srgb;
+use crate::authoring_hover::{
+    build_authoring_hover, find_nearest_editable_track, resolve_fill_source_channel,
+    voxel_f64_to_u32, world_to_voxel_f64,
+};
+use crate::authoring_roi::{
+    VrRoiDragState, VrRoiDrawState, VrRoiHandle, hit_test_vr_roi_handle, pick_saved_roi_3d,
+    roi_tool_to_draw_kind,
+};
+use crate::authoring_roi_drag::{
+    VrPendingRoiP0, VrSliceSig, project_point_onto_basis, snap_tip_to_vr_slice,
+    step_active_roi_drag, step_active_roi_draw,
+};
 use crate::lan::protocol::{BTN_GRIP, BTN_TRIGGER, ControllerSample};
 use crate::rig::{DatasetRig, grip_contact_point};
+use crate::slice::VrSliceMode;
 use glam::DVec3;
-use m4d_render::{HoverAid, RenderMode};
-use m4d_viewer::{ChannelSelection, FillSeedRequest, SegTool, TrackTool, ViewerSession};
+use m4d_annotations::ActiveRoi;
+use m4d_render::{HoverAid, RenderMode, SlicePlane};
+use m4d_viewer::{
+    ActiveTool, FillSeedRequest, RoiPlaneBasis, SegToolKind, TrackToolKind, ViewerSession,
+    build_roi_shape_from_points,
+};
 use std::sync::Arc;
 
 pub fn is_shown_frame_synchronized(
@@ -22,6 +38,9 @@ pub struct VrAuthoringStepInput<'a> {
     pub shown_timepoint: Option<u32>,
     pub shown_placement_seq: u32,
     pub volume_lod: u32,
+    pub rig_cancel_latched: bool,
+    pub head_fwd_ds: DVec3,
+    pub vr_slice: Option<(VrSliceMode, SlicePlane)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,26 +53,62 @@ pub struct VrAuthoringOutcome {
 #[derive(Debug, Default)]
 pub struct VrAuthoringState {
     prev_right_trigger: bool,
+    press_armed: bool,
+    right_trigger_tainted: bool,
+    left_grip_consumed: bool,
+    last_tool_epoch: u64,
+    last_timepoint: Option<u32>,
+    last_vr_slice_sig: Option<VrSliceSig>,
     seg_stroke_active: bool,
     seg_stroke_timepoint: Option<u32>,
     seg_cancel_latched: bool,
     active_track_drag: Option<(u32, u32)>,
     track_cancel_latched: bool,
+    active_roi_drag: Option<VrRoiDragState>,
+    active_roi_draw: Option<VrRoiDrawState>,
+    pending_p0: Option<VrPendingRoiP0>,
+    hovered_roi_ring: Option<usize>,
     active_placement_seq: u32,
 }
 
 impl VrAuthoringState {
     pub fn is_editing(&self) -> bool {
-        self.seg_stroke_active || self.active_track_drag.is_some()
+        self.seg_stroke_active
+            || self.active_track_drag.is_some()
+            || self.active_roi_drag.is_some()
+            || self.active_roi_draw.is_some()
+    }
+
+    pub fn is_drawing_roi(&self) -> bool {
+        self.active_roi_draw.is_some()
+    }
+
+    pub fn active_drag_ring(&self) -> Option<usize> {
+        match self.active_roi_drag.as_ref().map(|d| d.handle) {
+            Some(VrRoiHandle::Rotate { axis }) => Some(axis),
+            _ => None,
+        }
+    }
+
+    pub fn hovered_roi_ring(&self) -> Option<usize> {
+        self.hovered_roi_ring
+    }
+
+    pub fn pending_p0(&self) -> Option<DVec3> {
+        self.pending_p0.as_ref().map(|p| p.p0)
     }
 
     pub fn reset_input_state(&mut self) {
         self.prev_right_trigger = false;
+        self.press_armed = false;
+        self.right_trigger_tainted = false;
+        self.left_grip_consumed = false;
         self.seg_cancel_latched = false;
         self.track_cancel_latched = false;
+        self.hovered_roi_ring = None;
     }
 
-    pub fn cancel_active(&mut self, session: &mut ViewerSession) -> bool {
+    pub fn cancel_active_preserving_pin(&mut self, session: &mut ViewerSession) -> bool {
         let mut changed = false;
         if self.seg_stroke_active {
             let _ = session.annotations_mut().finish_seg_stroke(true);
@@ -65,7 +120,33 @@ impl VrAuthoringState {
             session.annotations_mut().drag_track_override = None;
             changed = true;
         }
+        if let Some(drag) = self.active_roi_drag.take() {
+            if let Some(store) = session.annotations_mut().rois_mut() {
+                store.set_active_roi_live(Some(drag.start_roi));
+            }
+            changed = true;
+        }
+        if let Some(draw) = self.active_roi_draw.take() {
+            if let Some(store) = session.annotations_mut().rois_mut() {
+                store.set_active_roi_live(draw.prev_active);
+            }
+            changed = true;
+        }
+        self.press_armed = false;
+        self.hovered_roi_ring = None;
+        if self.prev_right_trigger {
+            self.right_trigger_tainted = true;
+        }
         if changed {
+            session.mark_all_dirty();
+        }
+        changed
+    }
+
+    pub fn cancel_all(&mut self, session: &mut ViewerSession) -> bool {
+        let mut changed = self.cancel_active_preserving_pin(session);
+        if self.pending_p0.take().is_some() {
+            changed = true;
             session.mark_all_dirty();
         }
         changed
@@ -81,14 +162,53 @@ impl VrAuthoringState {
         let right_trigger = right.connected && right.button(BTN_TRIGGER);
         let left_grip = left.connected && left.button(BTN_GRIP);
         let trigger_rising = right_trigger && !self.prev_right_trigger;
+        let trigger_falling = !right_trigger && self.prev_right_trigger;
         self.prev_right_trigger = right_trigger;
 
-        if !right_trigger {
-            self.seg_cancel_latched = false;
-            self.track_cancel_latched = false;
+        if left_grip && input.rig_cancel_latched {
+            self.left_grip_consumed = true;
+        } else if !left_grip {
+            self.left_grip_consumed = false;
         }
 
         let current_t = session.state().timepoint;
+        let cur_epoch = session.state().tool_epoch;
+        let dims = session.manifest().dimensions_xyz;
+        let sp = session.manifest().effective_spacing_micrometers();
+        let mut mutated = false;
+        if cur_epoch != self.last_tool_epoch || self.last_timepoint.is_some_and(|t| t != current_t)
+        {
+            mutated |= self.cancel_all(session);
+            self.last_tool_epoch = cur_epoch;
+            self.last_timepoint = Some(current_t);
+        } else if self.last_timepoint.is_none() {
+            self.last_timepoint = Some(current_t);
+        }
+
+        let cur_slice_sig = VrSliceSig::from_input(input.vr_slice);
+        let slice_changed = match (self.last_vr_slice_sig, cur_slice_sig) {
+            (Some(a), Some(b)) => a.differs_from(b, sp),
+            (None, None) => false,
+            _ => true,
+        };
+        if slice_changed {
+            if matches!(
+                self.pending_p0.as_ref().map(|p| p.plane_basis),
+                Some(RoiPlaneBasis::SlicePlane { .. })
+            ) {
+                self.pending_p0 = None;
+                session.mark_all_dirty();
+                mutated = true;
+            }
+            self.last_vr_slice_sig = cur_slice_sig;
+        }
+
+        if left_grip && !self.left_grip_consumed && !input.rig_cancel_latched {
+            mutated |= self.cancel_all(session);
+            self.seg_cancel_latched = right_trigger;
+            self.track_cancel_latched = right_trigger;
+        }
+
         let cur_placement = input.rig.placement_seq();
         let tip_room = grip_contact_point(right);
         let tip_finite = tip_room.is_finite();
@@ -101,9 +221,51 @@ impl VrAuthoringState {
         let inside =
             right.connected && tip_valid && input.rig.distance_to_dataset_m(tip_room) <= 1e-4;
         let voxel_f64 = world_to_voxel_f64(session.manifest(), tip_ds);
-        let voxel_u32 = voxel_f64_to_u32(session.manifest().dimensions_xyz, voxel_f64);
+        let voxel_u32 = voxel_f64_to_u32(dims, voxel_f64);
+        let synchronized = is_shown_frame_synchronized(
+            input.shown_timepoint,
+            input.shown_placement_seq,
+            current_t,
+            cur_placement,
+        );
 
-        let mut mutated = false;
+        let active_tool = session.state().active_tool;
+        let slice_snap =
+            if matches!(active_tool, ActiveTool::Roi(_)) && right.connected && tip_valid {
+                snap_tip_to_vr_slice(tip_ds, input.rig, input.vr_slice)
+            } else {
+                None
+            };
+        let is_slice_only_roi = matches!(active_tool, ActiveTool::Roi(_))
+            && matches!(input.vr_slice, Some((VrSliceMode::SliceOnly, _)));
+        let snapped_inside_proj = slice_snap.as_ref().filter(|s| s.inside).map(|s| s.point_ds);
+        let draw_tip_ds = slice_snap.as_ref().map_or(tip_ds, |s| s.point_ds);
+        let draw_basis = slice_snap
+            .as_ref()
+            .map_or(RoiPlaneBasis::Free3D, |s| s.basis);
+        let inside_for_draw = if is_slice_only_roi {
+            right.connected && tip_valid && slice_snap.as_ref().is_some_and(|s| s.inside)
+        } else {
+            inside
+        };
+
+        if trigger_rising
+            && input.allow_authoring
+            && synchronized
+            && matches!(active_tool, ActiveTool::Hand | ActiveTool::Roi(_))
+        {
+            self.press_armed = true;
+            self.right_trigger_tainted = false;
+        }
+        if right_trigger
+            && (input.rig.is_grabbing()
+                || left_grip
+                || !input.allow_authoring
+                || self.active_roi_drag.is_some()
+                || self.active_roi_draw.is_some())
+        {
+            self.right_trigger_tainted = true;
+        }
 
         if self.seg_stroke_active {
             let invalid_context = left_grip
@@ -168,41 +330,216 @@ impl VrAuthoringState {
             }
         }
 
-        let synchronized = is_shown_frame_synchronized(
-            input.shown_timepoint,
-            input.shown_placement_seq,
-            current_t,
-            cur_placement,
-        );
+        if let Some(drag) = self.active_roi_drag.take() {
+            let invalid = left_grip
+                || !input.allow_authoring
+                || !right.connected
+                || !tip_valid
+                || self.active_placement_seq != cur_placement;
+            self.active_roi_drag = step_active_roi_drag(
+                drag,
+                invalid,
+                right_trigger,
+                tip_ds,
+                input.rig,
+                dims,
+                sp,
+                session,
+            );
+            mutated = true;
+        }
 
-        let hover = if input.allow_authoring && inside {
-            build_authoring_hover(session, input.rig, tip_ds, synchronized)
+        if let Some(draw) = self.active_roi_draw.take() {
+            let invalid = left_grip
+                || !input.allow_authoring
+                || !right.connected
+                || !tip_valid
+                || self.active_placement_seq != cur_placement;
+            let (next_draw, draw_mut) = step_active_roi_draw(
+                draw,
+                invalid,
+                right_trigger,
+                tip_ds,
+                input.rig,
+                dims,
+                sp,
+                session,
+                &mut self.pending_p0,
+            );
+            self.active_roi_draw = next_draw;
+            mutated |= draw_mut;
+        }
+
+        let pending_roi_click2 =
+            self.pending_p0.is_some() && matches!(active_tool, ActiveTool::Roi(_));
+        let roi_handle_hover = if input.allow_authoring
+            && right.connected
+            && tip_valid
+            && !pending_roi_click2
+            && matches!(active_tool, ActiveTool::Hand | ActiveTool::Roi(_))
+        {
+            hit_test_vr_roi_handle(
+                session,
+                input.rig,
+                tip_ds,
+                input.head_fwd_ds,
+                self.active_roi_draw.is_none(),
+            )
+        } else {
+            None
+        };
+        self.hovered_roi_ring = match roi_handle_hover {
+            Some((VrRoiHandle::Rotate { axis }, _)) => Some(axis),
+            _ => None,
+        };
+
+        let hover_visible = if is_slice_only_roi {
+            roi_handle_hover.is_some() || snapped_inside_proj.is_some()
+        } else {
+            inside || roi_handle_hover.is_some()
+        };
+        let hover_tip = if roi_handle_hover.is_some() {
+            tip_ds
+        } else {
+            snapped_inside_proj.unwrap_or(tip_ds)
+        };
+        let hover = if input.allow_authoring && hover_visible {
+            build_authoring_hover(
+                session,
+                input.rig,
+                hover_tip,
+                synchronized,
+                roi_handle_hover.is_some(),
+            )
         } else {
             None
         };
 
         if input.allow_authoring
-            && inside
             && synchronized
             && trigger_rising
-            && !self.seg_stroke_active
-            && self.active_track_drag.is_none()
+            && !left_grip
+            && !self.is_editing()
             && !self.seg_cancel_latched
             && !self.track_cancel_latched
         {
-            match session.state().selection {
-                ChannelSelection::Segmentation(_) => {
-                    if self.handle_seg_trigger(session, current_t, voxel_f64, voxel_u32, input) {
-                        mutated = true;
+            if let Some((handle, pos)) = roi_handle_hover
+                && let Some(start_roi) = session.annotations().active_roi().cloned()
+            {
+                let (radial_dir, start_thickness) = match start_roi.shape {
+                    m4d_annotations::RoiShape::Line {
+                        p0,
+                        p1,
+                        thickness_voxels,
+                    } => (
+                        m4d_viewer::line_radial_dir_3d(
+                            DVec3::from_array(p0),
+                            DVec3::from_array(p1),
+                            input.head_fwd_ds,
+                        ),
+                        thickness_voxels,
+                    ),
+                    _ => (DVec3::X, 1),
+                };
+                let rot_axis = match handle {
+                    VrRoiHandle::Rotate { axis } => start_roi.shape.local_axes()[axis],
+                    _ => DVec3::Z,
+                };
+                self.active_roi_drag = Some(VrRoiDragState {
+                    handle,
+                    start_roi,
+                    start_tip_ds: pos,
+                    start_world: pos,
+                    rot_axis,
+                    last_delta_rad: 0.0,
+                    radial_dir,
+                    start_thickness,
+                });
+                self.active_placement_seq = cur_placement;
+                self.right_trigger_tainted = true;
+            } else if inside_for_draw {
+                match active_tool {
+                    ActiveTool::Seg(seg_tool) => {
+                        if self.handle_seg_trigger(
+                            session, seg_tool, current_t, voxel_f64, voxel_u32, input,
+                        ) {
+                            mutated = true;
+                        }
                     }
-                }
-                ChannelSelection::Tracks(ch_id) => {
-                    if self.handle_track_trigger(session, ch_id, current_t, tip_ds, input.rig) {
-                        mutated = true;
+                    ActiveTool::Track(tr_tool) => {
+                        if let Some(ch_id) = session.annotations().active_track_channel
+                            && self.handle_track_trigger(
+                                session, tr_tool, ch_id, current_t, tip_ds, input.rig,
+                            )
+                        {
+                            mutated = true;
+                        }
                     }
+                    ActiveTool::Roi(roi_tool) => {
+                        let kind = roi_tool_to_draw_kind(roi_tool);
+                        if self.pending_p0.is_none() {
+                            let prev_active = session.annotations().active_roi().cloned();
+                            self.active_roi_draw = Some(VrRoiDrawState {
+                                kind,
+                                start_tip_ds: tip_ds,
+                                p0: draw_tip_ds,
+                                plane_basis: draw_basis,
+                                prev_active,
+                            });
+                            self.active_placement_seq = cur_placement;
+                            self.right_trigger_tainted = true;
+                        }
+                    }
+                    ActiveTool::Hand | ActiveTool::FocusBox => {}
                 }
-                ChannelSelection::Intensity(_) => {}
             }
+        }
+
+        if trigger_falling
+            && self.press_armed
+            && !self.right_trigger_tainted
+            && input.allow_authoring
+            && synchronized
+            && !left_grip
+            && right.connected
+            && tip_valid
+        {
+            if let Some(pending) = self.pending_p0.take()
+                && let ActiveTool::Roi(roi_tool) = active_tool
+            {
+                let kind = roi_tool_to_draw_kind(roi_tool);
+                let p1 = project_point_onto_basis(tip_ds, pending.plane_basis);
+                if let Some(shape) =
+                    build_roi_shape_from_points(kind, pending.p0, p1, pending.plane_basis, dims, sp)
+                {
+                    session.annotations_mut().commit_active_roi_edit(
+                        pending.prev_active,
+                        Some(ActiveRoi {
+                            shape,
+                            timepoint: None,
+                            linked_saved_id: None,
+                        }),
+                    );
+                    session.mark_all_dirty();
+                    mutated = true;
+                }
+            } else if matches!(active_tool, ActiveTool::Hand | ActiveTool::Roi(_)) {
+                if let Some(rid) = pick_saved_roi_3d(session, input.rig, tip_ds) {
+                    session.select_saved_roi(rid, false);
+                    mutated = true;
+                } else if session.annotations().active_roi().is_some() {
+                    session.annotations_mut().dismiss_active_roi();
+                    session.mark_all_dirty();
+                    mutated = true;
+                }
+            }
+        }
+
+        if !right_trigger {
+            self.seg_cancel_latched = false;
+            self.track_cancel_latched = false;
+            self.press_armed = false;
+            self.right_trigger_tainted = false;
         }
 
         VrAuthoringOutcome {
@@ -215,15 +552,15 @@ impl VrAuthoringState {
     fn handle_seg_trigger(
         &mut self,
         session: &mut ViewerSession,
+        tool: SegToolKind,
         t: u32,
         voxel_f64: [f64; 3],
         voxel_u32: [u32; 3],
         input: &VrAuthoringStepInput<'_>,
     ) -> bool {
-        let tool = session.annotations().seg_tool;
         match tool {
-            SegTool::PaintBrush | SegTool::EraseBrush => {
-                let erase = tool == SegTool::EraseBrush;
+            SegToolKind::PaintBrush | SegToolKind::EraseBrush => {
+                let erase = tool == SegToolKind::EraseBrush;
                 if session
                     .annotations_mut()
                     .begin_seg_stroke_3d_sphere(t, voxel_f64, erase)
@@ -238,7 +575,7 @@ impl VrAuthoringState {
                 }
                 false
             }
-            SegTool::PaintFill => {
+            SegToolKind::PaintFill => {
                 let source_channel = resolve_fill_source_channel(session);
                 let iso_range = session
                     .state()
@@ -258,7 +595,7 @@ impl VrAuthoringState {
                 };
                 session.annotations_mut().start_fill_at(reader, &req)
             }
-            SegTool::EraseFill => {
+            SegToolKind::EraseFill => {
                 let erased = session
                     .annotations_mut()
                     .erase_component_at(t, voxel_u32)
@@ -270,28 +607,28 @@ impl VrAuthoringState {
                     false
                 }
             }
-            SegTool::PickLabel => {
+            SegToolKind::PickLabel => {
                 let picked = session
                     .annotations_mut()
                     .pick_label_at(t, voxel_u32)
                     .unwrap_or(0);
                 picked != 0
             }
-            SegTool::Hand | SegTool::ExpandShrink => false,
+            SegToolKind::ExpandShrink => false,
         }
     }
 
     fn handle_track_trigger(
         &mut self,
         session: &mut ViewerSession,
+        tool: TrackToolKind,
         ch_id: u32,
         t: u32,
         tip_ds: DVec3,
         rig: &DatasetRig,
     ) -> bool {
-        let tool = session.annotations().track_tool;
         match tool {
-            TrackTool::Place => {
+            TrackToolKind::Place => {
                 let ann = session.annotations_mut();
                 let current_active = ann.active_track_id;
                 let Some(tracks) = ann.tracks_mut() else {
@@ -321,7 +658,7 @@ impl VrAuthoringState {
                     false
                 }
             }
-            TrackTool::Edit => {
+            TrackToolKind::Edit => {
                 let Some(tid) = find_nearest_editable_track(session, ch_id, t, tip_ds, rig) else {
                     return false;
                 };
@@ -333,7 +670,7 @@ impl VrAuthoringState {
                 session.mark_all_dirty();
                 true
             }
-            TrackTool::Erase => {
+            TrackToolKind::Erase => {
                 let Some(tid) = find_nearest_editable_track(session, ch_id, t, tip_ds, rig) else {
                     return false;
                 };
@@ -346,165 +683,6 @@ impl VrAuthoringState {
                 }
                 ok
             }
-            TrackTool::Hand => false,
         }
-    }
-}
-
-fn world_to_voxel_f64(manifest: &m4d_format::Manifest, world_um: DVec3) -> [f64; 3] {
-    let sp = manifest.effective_spacing_micrometers();
-    [
-        world_um.x / sp[0].max(1e-9),
-        world_um.y / sp[1].max(1e-9),
-        world_um.z / sp[2].max(1e-9),
-    ]
-}
-
-fn voxel_f64_to_u32(dims: [u32; 3], voxel: [f64; 3]) -> [u32; 3] {
-    let clamp_axis = |v: f64, dim: u32| -> u32 {
-        let hi = dim.saturating_sub(1) as f64;
-        v.floor().clamp(0.0, hi) as u32
-    };
-    [
-        clamp_axis(voxel[0], dims[0]),
-        clamp_axis(voxel[1], dims[1]),
-        clamp_axis(voxel[2], dims[2]),
-    ]
-}
-
-fn resolve_fill_source_channel(session: &ViewerSession) -> u32 {
-    if let Some(ch) = session.annotations().fill_source_channel
-        && ch < session.state().channels.len()
-    {
-        return ch as u32;
-    }
-    session
-        .state()
-        .channels
-        .iter()
-        .position(|c| c.visible)
-        .unwrap_or(0) as u32
-}
-
-fn find_nearest_editable_track(
-    session: &ViewerSession,
-    ch_id: u32,
-    t: u32,
-    tip_ds: DVec3,
-    rig: &DatasetRig,
-) -> Option<u32> {
-    let ann = session.annotations();
-    let tracks = ann.tracks()?;
-    let ch = tracks
-        .list_channels()
-        .ok()?
-        .into_iter()
-        .find(|c| c.id == ch_id)?;
-    let threshold = (f64::from(ch.point_radius.max(0.5)) * 2.5).max(0.04 * rig.um_per_meter());
-    let track_list = tracks.list_tracks(ch_id).ok()?;
-    let points = tracks.points_for_channel(ch_id).ok()?;
-
-    let mut best: Option<(u32, f64)> = None;
-    for p in points {
-        if p.t != t {
-            continue;
-        }
-        let Some(tr) = track_list.iter().find(|tr| tr.id == p.track_id) else {
-            continue;
-        };
-        if !tr.visible || tr.locked {
-            continue;
-        }
-        let d = DVec3::new(p.x, p.y, p.z).distance(tip_ds);
-        if d <= threshold && best.is_none_or(|(_, bd)| d < bd) {
-            best = Some((p.track_id, d));
-        }
-    }
-    best.map(|(tid, _)| tid)
-}
-
-fn build_authoring_hover(
-    session: &ViewerSession,
-    rig: &DatasetRig,
-    tip_ds: DVec3,
-    synchronized: bool,
-) -> Option<HoverAid> {
-    let ann = session.annotations();
-    let sp = session.manifest().effective_spacing_micrometers();
-    let min_sp = sp[0].min(sp[1]).min(sp[2]).max(1e-6);
-    let dim_scale = if synchronized { 1.0 } else { 0.4 };
-
-    match session.state().selection {
-        ChannelSelection::Segmentation(_) => {
-            let (radius_world, base_col) = match ann.seg_tool {
-                SegTool::PaintBrush => {
-                    let r = if ann.brush_physical {
-                        ann.brush_radius
-                    } else {
-                        ann.brush_radius * min_sp
-                    };
-                    let col = active_annotation_color_srgb(session).unwrap_or([0.2, 0.95, 0.45]);
-                    (r.max(min_sp * 0.5), col)
-                }
-                SegTool::EraseBrush => {
-                    let r = if ann.brush_physical {
-                        ann.brush_radius
-                    } else {
-                        ann.brush_radius * min_sp
-                    };
-                    (r.max(min_sp * 0.5), [1.0, 0.35, 0.30])
-                }
-                SegTool::PaintFill => {
-                    let r = (2.0 * min_sp).max(0.008 * rig.um_per_meter());
-                    let col = active_annotation_color_srgb(session).unwrap_or([0.2, 0.95, 0.45]);
-                    (r, col)
-                }
-                SegTool::EraseFill => {
-                    let r = (2.0 * min_sp).max(0.008 * rig.um_per_meter());
-                    (r, [1.0, 0.35, 0.30])
-                }
-                SegTool::PickLabel => {
-                    let r = (1.5 * min_sp).max(0.007 * rig.um_per_meter());
-                    (r, [0.35, 0.85, 1.0])
-                }
-                SegTool::Hand | SegTool::ExpandShrink => return None,
-            };
-            Some(HoverAid {
-                world_pos: tip_ds,
-                radius_world,
-                color_srgb: [
-                    base_col[0] * dim_scale,
-                    base_col[1] * dim_scale,
-                    base_col[2] * dim_scale,
-                ],
-                tangent_normal: None,
-            })
-        }
-        ChannelSelection::Tracks(ch_id) => {
-            let base_col = match ann.track_tool {
-                TrackTool::Place | TrackTool::Edit => {
-                    active_annotation_color_srgb(session).unwrap_or([1.0, 0.85, 0.25])
-                }
-                TrackTool::Erase => [1.0, 0.35, 0.30],
-                TrackTool::Hand => return None,
-            };
-            let point_radius = ann
-                .tracks()
-                .and_then(|t| t.list_channels().ok())
-                .and_then(|list| list.into_iter().find(|c| c.id == ch_id))
-                .map(|c| f64::from(c.point_radius.max(0.5)))
-                .unwrap_or(1.5);
-            Some(HoverAid {
-                world_pos: tip_ds,
-                radius_world: point_radius,
-                color_srgb: [
-                    base_col[0] * dim_scale,
-                    base_col[1] * dim_scale,
-                    base_col[2] * dim_scale,
-                ],
-                tangent_normal: None,
-            })
-        }
-        ChannelSelection::Intensity(_) => None,
     }
 }

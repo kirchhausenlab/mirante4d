@@ -1,6 +1,8 @@
-use crate::theme::{UiPalette, section_heading, semibold_text};
+use crate::controls_modal::show_controls_window;
+use crate::set_measurements_modal::show_set_measurements_modal;
+use crate::theme::{UiPalette, semibold_text};
 use crate::widgets::segmented_button;
-use egui::{CornerRadius, RichText, Stroke};
+use egui::RichText;
 use m4d_annotations::TiffExportLayout;
 use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
 use std::collections::HashSet;
@@ -32,10 +34,12 @@ pub struct CopySegModal {
     pub new_name: String,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
     ClearAllSeg(u32),
     ClearAllTracks(u32),
+    ClearAllRois,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +54,7 @@ pub struct ModalState {
     pub show_controls: bool,
     pub controls_tab: ControlsTab,
     pub show_about: bool,
+    pub set_measurements_open: bool,
     pub copy_seg: Option<CopySegModal>,
     pub export_tiff: Option<ExportTiffModal>,
     pub import_from_seg: Option<ImportFromSegModal>,
@@ -62,9 +67,10 @@ impl ModalState {
             || self.export_tiff.is_some()
             || self.import_from_seg.is_some()
             || self.confirm.is_some()
+            || self.set_measurements_open
     }
 
-    pub fn dismiss_on_escape(&mut self, ctx: &egui::Context) -> bool {
+    pub fn dismiss_blocking_on_escape(&mut self, ctx: &egui::Context) -> bool {
         if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return false;
         }
@@ -72,12 +78,17 @@ impl ModalState {
             || self.copy_seg.take().is_some()
             || self.import_from_seg.take().is_some()
             || self.confirm.take().is_some()
-            || self.show_controls
-            || self.show_about;
+            || self.set_measurements_open;
         if dismissed {
-            self.show_controls = false;
-            self.show_about = false;
+            self.set_measurements_open = false;
         }
+        dismissed
+    }
+
+    pub fn dismiss_non_blocking_on_escape(&mut self) -> bool {
+        let dismissed = self.show_controls || self.show_about;
+        self.show_controls = false;
+        self.show_about = false;
         dismissed
     }
 }
@@ -104,127 +115,22 @@ pub fn show_modals(
 ) -> Option<ModalOutput> {
     let mut output = None;
 
+    let blocking = modals.has_blocking_modal();
     if modals.show_controls {
-        let mut open = modals.show_controls;
-        egui::Window::new("Controls")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(440.0)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .show(ctx, |ui| {
-                let pal = UiPalette::from_visuals(ui.visuals());
-                let half_w = ((ui.available_width() - 4.0) * 0.5).max(100.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if segmented_button(
-                        ui,
-                        "Desktop",
-                        modals.controls_tab == ControlsTab::Desktop,
-                        half_w,
-                    )
-                    .clicked()
-                    {
-                        modals.controls_tab = ControlsTab::Desktop;
-                    }
-                    if segmented_button(
-                        ui,
-                        "Virtual Reality",
-                        modals.controls_tab == ControlsTab::VirtualReality,
-                        half_w,
-                    )
-                    .clicked()
-                    {
-                        modals.controls_tab = ControlsTab::VirtualReality;
-                    }
-                });
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(440.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| match modals.controls_tab {
-                        ControlsTab::Desktop => {
-                            let sections: [(&str, &[(&str, &str)]); 4] = [
-                                (
-                                    "3D Panel",
-                                    &[
-                                        ("Left-drag", "Rotate volume"),
-                                        ("Shift + Left-drag", "Pan volume"),
-                                        ("Wheel", "Zoom in / out"),
-                                        ("Right-click", "Center on point"),
-                                        ("W / S, A / D, Q / E", "Move camera"),
-                                        ("Z / C", "Roll camera"),
-                                    ],
-                                ),
-                                (
-                                    "Slice Panels",
-                                    &[
-                                        ("Left-drag", "Pan slices"),
-                                        ("Shift + Left-drag", "Oblique rotate slices"),
-                                        ("Wheel / Shift + Wheel", "Step slice ±1 / ±10"),
-                                        ("Ctrl + Wheel", "Zoom around pointer"),
-                                        ("Right-click", "Center slices on point"),
-                                    ],
-                                ),
-                                (
-                                    "Annotations",
-                                    &[
-                                        ("Left-click", "Pick track"),
-                                        ("Ctrl + Left-click / drag", "Apply active tool"),
-                                        ("PageUp / PageDown", "Previous / next label or object"),
-                                        ("Ctrl + Z / Ctrl + Shift + Z", "Undo / Redo"),
-                                        ("Esc", "Cancel edit / switch to Hand tool"),
-                                    ],
-                                ),
-                                (
-                                    "General",
-                                    &[
-                                        ("Space", "Play / Stop"),
-                                        ("← / →", "Previous / next timepoint"),
-                                        ("1 – 8", "Select channel"),
-                                        ("Ctrl + T / Ctrl + W", "New / close tab"),
-                                    ],
-                                ),
-                            ];
-                            draw_controls_sections(ui, &pal, "desktop-controls", &sections);
-                        }
-                        ControlsTab::VirtualReality => {
-                            let sections: [(&str, &[(&str, &str)]); 3] = [
-                                (
-                                    "Volume & Slice",
-                                    &[
-                                        ("Hold Trigger", "Grab and rotate dataset"),
-                                        ("Both Triggers", "Scale dataset"),
-                                        ("Right Stick", "Move and turn"),
-                                    ],
-                                ),
-                                (
-                                    "Annotations",
-                                    &[(
-                                        "Trigger (tool active)",
-                                        "Paint, erase, fill, pick, or place",
-                                    )],
-                                ),
-                                (
-                                    "Menu",
-                                    &[
-                                        ("Menu / Left Wrist", "Toggle in-headset menu"),
-                                        ("Point + Trigger", "Interact with controls"),
-                                    ],
-                                ),
-                            ];
-                            draw_controls_sections(ui, &pal, "vr-controls", &sections);
-                        }
-                    });
-            });
-        modals.show_controls = open;
+        show_controls_window(
+            ctx,
+            &mut modals.show_controls,
+            &mut modals.controls_tab,
+            !blocking,
+        );
     }
 
     if modals.show_about {
         let mut open = modals.show_about;
         egui::Window::new("About Mirante4D")
             .open(&mut open)
+            .order(egui::Order::Middle)
+            .enabled(!blocking)
             .collapsible(false)
             .resizable(false)
             .pivot(egui::Align2::CENTER_CENTER)
@@ -269,9 +175,16 @@ pub fn show_modals(
         modals.show_about = open;
     }
 
+    if modals.set_measurements_open {
+        let mut cfg = session.annotations().measure_config.clone();
+        show_set_measurements_modal(ctx, &mut modals.set_measurements_open, &mut cfg);
+        session.annotations_mut().measure_config = cfg;
+    }
+
     if let Some(mut modal) = modals.copy_seg.take() {
         let mut keep = true;
         egui::Window::new("Copy segmentation")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -315,6 +228,7 @@ pub fn show_modals(
         let t_count = session.manifest().timepoint_count;
         let cur_t = session.state().timepoint;
         egui::Window::new("Export segmentation TIFF")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -427,6 +341,7 @@ pub fn show_modals(
         let mut keep = true;
         let seg_channels = session.annotations().seg_channels();
         egui::Window::new("Import from segmentation")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -559,8 +474,14 @@ pub fn show_modals(
                 "Delete all objects and points in this channel?",
                 "Clear all",
             ),
+            ConfirmAction::ClearAllRois => (
+                "Clear all ROIs",
+                "Delete all unlocked ROIs from ROI Manager?",
+                "Clear all",
+            ),
         };
         egui::Window::new(title)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -599,6 +520,16 @@ pub fn show_modals(
                                     }
                                 }
                             }
+                            ConfirmAction::ClearAllRois => {
+                                if let Some(store) = session.annotations_mut().rois_mut() {
+                                    if let Err(err) = store.clear_unlocked() {
+                                        *status_error =
+                                            Some(format!("Failed to clear ROIs: {err}"));
+                                    } else {
+                                        session.mark_all_dirty();
+                                    }
+                                }
+                            }
                         }
                         close = true;
                     }
@@ -613,38 +544,4 @@ pub fn show_modals(
     }
 
     output
-}
-
-fn draw_controls_sections(
-    ui: &mut egui::Ui,
-    pal: &UiPalette,
-    id_prefix: &str,
-    sections: &[(&str, &[(&str, &str)])],
-) {
-    for (idx, (heading, rows)) in sections.iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
-        section_heading(ui, heading);
-        ui.add_space(4.0);
-        egui::Grid::new((id_prefix, idx))
-            .num_columns(2)
-            .spacing([16.0, 5.0])
-            .show(ui, |ui| {
-                for (k, v) in *rows {
-                    egui::Frame::new()
-                        .fill(pal.control)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(semibold_text(*k, 11.5).color(pal.text_primary));
-                        });
-                    ui.label(RichText::new(*v).size(12.5).color(pal.text_secondary));
-                    ui.end_row();
-                }
-            });
-    }
 }

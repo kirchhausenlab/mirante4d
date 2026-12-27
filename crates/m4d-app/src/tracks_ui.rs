@@ -6,7 +6,7 @@ use crate::widgets::{
 };
 use egui::RichText;
 use m4d_annotations::TrackRecord;
-use m4d_viewer::{ChannelSelection, TrackTool, ViewerCommand, ViewerSession};
+use m4d_viewer::{ActiveTool, TrackToolKind, ViewerCommand, ViewerSession};
 
 pub enum TracksUiAction {
     OpenImportFromSegModal,
@@ -26,11 +26,8 @@ pub fn show_tracks_panel(
     let channels = session.annotations().track_channels();
     let Some(active_ch_id) = session.annotations().active_track_channel else {
         ui.horizontal(|ui| {
-            if ui.button("Add tracks channel").clicked()
-                && let Ok(ch) = session.annotations_mut().create_track_channel("Tracks 1")
-            {
-                session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Tracks(ch.id)));
-                session.mark_all_dirty();
+            if ui.button("Add tracks channel").clicked() {
+                let _ = session.create_track_channel("Tracks 1");
             }
             if surface == UiSurface::Desktop && ui.button("Import CSV").clicked() {
                 action = Some(TracksUiAction::ImportCsv);
@@ -62,9 +59,7 @@ pub fn show_tracks_panel(
                 session.mark_all_dirty();
             }
             if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
-                let _ = session.annotations_mut().delete_track_channel(ch.id);
-                session.reconcile_selection();
-                session.mark_all_dirty();
+                let _ = session.delete_track_channel(ch.id);
             }
         });
     });
@@ -230,8 +225,11 @@ pub fn show_tracks_panel(
     ui.add_space(6.0);
     ui.separator();
     section_heading(ui, "Tools");
-    let tool = session.annotations().track_tool;
-    let is_place_edit = matches!(tool, TrackTool::Place | TrackTool::Edit);
+    let active_tool = session.state().active_tool;
+    let is_place_edit = matches!(
+        active_tool,
+        ActiveTool::Track(TrackToolKind::Place | TrackToolKind::Edit)
+    );
     let drag_active = session.annotations().drag_track_override.is_some();
     let (can_undo, can_redo) = session
         .annotations()
@@ -245,13 +243,13 @@ pub fn show_tracks_panel(
             ui,
             Icon::Hand,
             30.0,
-            tool == TrackTool::Hand,
+            active_tool == ActiveTool::Hand,
             true,
             "Hand (navigate)",
         )
         .clicked()
         {
-            session.annotations_mut().track_tool = TrackTool::Hand;
+            session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Hand));
         }
         if toolbar_icon_button(
             ui,
@@ -264,19 +262,23 @@ pub fn show_tracks_panel(
         .clicked()
             && !is_place_edit
         {
-            session.annotations_mut().track_tool = TrackTool::Place;
+            session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+                TrackToolKind::Place,
+            )));
         }
         if toolbar_icon_button(
             ui,
             Icon::Eraser,
             30.0,
-            tool == TrackTool::Erase,
+            active_tool == ActiveTool::Track(TrackToolKind::Erase),
             true,
             "Erase point (Ctrl+Left)",
         )
         .clicked()
         {
-            session.annotations_mut().track_tool = TrackTool::Erase;
+            session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+                TrackToolKind::Erase,
+            )));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -300,16 +302,37 @@ pub fn show_tracks_panel(
         });
     });
 
-    let tool = session.annotations().track_tool;
-    if matches!(tool, TrackTool::Place | TrackTool::Edit) {
+    let active_tool = session.state().active_tool;
+    if matches!(
+        active_tool,
+        ActiveTool::Track(TrackToolKind::Place | TrackToolKind::Edit)
+    ) {
         let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if segmented_button(ui, "Place", tool == TrackTool::Place, half_w).clicked() {
-                session.annotations_mut().track_tool = TrackTool::Place;
+            if segmented_button(
+                ui,
+                "Place",
+                active_tool == ActiveTool::Track(TrackToolKind::Place),
+                half_w,
+            )
+            .clicked()
+            {
+                session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+                    TrackToolKind::Place,
+                )));
             }
-            if segmented_button(ui, "Edit", tool == TrackTool::Edit, half_w).clicked() {
-                session.annotations_mut().track_tool = TrackTool::Edit;
+            if segmented_button(
+                ui,
+                "Edit",
+                active_tool == ActiveTool::Track(TrackToolKind::Edit),
+                half_w,
+            )
+            .clicked()
+            {
+                session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+                    TrackToolKind::Edit,
+                )));
             }
         });
     }

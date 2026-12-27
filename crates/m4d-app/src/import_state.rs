@@ -576,7 +576,6 @@ pub enum ImportUiAction {
     PickChannelFolder(u64),
     PickDestinationDir,
     OpenPackaged(FinishedImport),
-    ToggleTheme,
     Close,
 }
 

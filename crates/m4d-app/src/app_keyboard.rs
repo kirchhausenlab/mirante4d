@@ -1,13 +1,14 @@
 use crate::app::{AppUi, SidebarTab};
 use glam::DVec3;
-use m4d_viewer::{ChannelSelection, PanelKind, SegTool, TrackTool, ViewerCommand};
+use m4d_annotations::RoiShape;
+use m4d_viewer::{ActiveTool, ChannelSelection, PanelKind, ViewerCommand};
 use std::time::Instant;
 
 impl AppUi {
     pub(crate) fn handle_keyboard(&mut self, ctx: &egui::Context, now: Instant, dt: f64) -> bool {
-        let Some(session) = self.session.as_mut() else {
+        if self.session.is_none() {
             return false;
-        };
+        }
         if ctx.egui_wants_keyboard_input() {
             return false;
         }
@@ -23,11 +24,18 @@ impl AppUi {
             enter,
             undo,
             redo,
+            key_t,
+            key_m,
+            key_k,
             digit_pressed,
             move_xyz,
             roll_dir,
+            primary_down,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let alt = i.modifiers.alt;
+            let shift = i.modifiers.shift;
+            let plain = !cmd && !alt && !shift;
             let z = i.key_pressed(egui::Key::Z);
             let y = i.key_pressed(egui::Key::Y);
             let digits = [
@@ -61,8 +69,11 @@ impl AppUi {
                 i.key_pressed(egui::Key::PageDown),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Enter),
-                cmd && z && !i.modifiers.shift,
-                (cmd && z && i.modifiers.shift) || (cmd && y),
+                cmd && z && !shift,
+                (cmd && z && shift) || (cmd && y),
+                plain && i.key_pressed(egui::Key::T),
+                plain && i.key_pressed(egui::Key::M),
+                plain && i.key_pressed(egui::Key::K),
                 digit,
                 if cmd {
                     DVec3::ZERO
@@ -70,68 +81,122 @@ impl AppUi {
                     DVec3::new(mx, my, mz)
                 },
                 roll,
+                i.pointer.primary_down(),
             )
         });
 
-        if esc {
-            if session.annotations().has_active_seg_stroke() {
-                let _ = session.annotations_mut().finish_seg_stroke(true);
-                session.mark_all_dirty();
-            }
-            session.annotations_mut().seg_tool = SegTool::Hand;
-            session.annotations_mut().track_tool = TrackTool::Hand;
-            if session
-                .annotations_mut()
-                .drag_track_override
-                .take()
-                .is_some()
-            {
-                session.mark_all_dirty();
-            }
-            if session.state().focus_roi.editing {
-                session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
-            }
-        }
-        let stroke_active = session.annotations().has_active_seg_stroke();
-        if enter
-            && !stroke_active
-            && session.state().focus_roi.editing
-            && session.state().focus_roi.has_box
+        let mut open_profile = false;
+        let mut active_drag_or_stroke = self.is_active_drag_or_stroke();
         {
-            session.dispatch(ViewerCommand::SetFocusRoiActive(true));
-        }
-        if !stroke_active
-            && let Some(d) = digit_pressed
-            && d < session.state().channels.len()
-        {
-            session.dispatch(ViewerCommand::SelectChannel(d));
-            if self.sidebar_tab == SidebarTab::Render
-                && session.state().focus_roi.draft_bounds.is_some()
-            {
-                session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+            let Some(session) = self.session.as_mut() else {
+                return false;
+            };
+            if esc {
+                let mut stage1_canceled = false;
+                if self.roi_interact.cancel_all(session) {
+                    stage1_canceled = true;
+                }
+                if session.annotations().has_active_seg_stroke() {
+                    let _ = session.annotations_mut().finish_seg_stroke(true);
+                    session.mark_all_dirty();
+                    stage1_canceled = true;
+                }
+                if session
+                    .annotations_mut()
+                    .drag_track_override
+                    .take()
+                    .is_some()
+                {
+                    session.mark_all_dirty();
+                    stage1_canceled = true;
+                }
+                if session.state().focus_roi.draft_bounds.is_some() {
+                    session.dispatch(ViewerCommand::CancelFocusRoiDraft);
+                    stage1_canceled = true;
+                }
+                if stage1_canceled {
+                    if primary_down {
+                        self.roi_interact.esc_canceled_press = true;
+                    }
+                } else if !self.modals.dismiss_non_blocking_on_escape() {
+                    if session.state().active_tool != ActiveTool::Hand {
+                        session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Hand));
+                    } else if session.annotations().active_roi().is_some() {
+                        session.annotations_mut().dismiss_active_roi();
+                        session.mark_all_dirty();
+                    }
+                }
+                active_drag_or_stroke = self.roi_interact.is_dragging()
+                    || session.annotations().has_active_seg_stroke()
+                    || session.annotations().drag_track_override.is_some();
             }
-            self.sidebar_tab = SidebarTab::Dynamic;
-        }
-        if !stroke_active {
+            if active_drag_or_stroke {
+                return false;
+            }
+            if enter
+                && session.state().active_tool == ActiveTool::FocusBox
+                && session.state().focus_roi.has_box
+            {
+                session.dispatch(ViewerCommand::SetFocusRoiActive(true));
+            }
+            if let Some(d) = digit_pressed
+                && d < session.state().channels.len()
+            {
+                session.dispatch(ViewerCommand::SelectChannel(d));
+                if self.sidebar_tab == SidebarTab::Render
+                    && session.state().focus_roi.draft_bounds.is_some()
+                {
+                    session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                }
+                self.sidebar_tab = SidebarTab::Dynamic;
+            }
             if undo {
-                let res = match session.state().selection {
-                    ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks(),
-                    _ => session.annotations_mut().undo_seg(),
-                };
-                match res {
+                match session.annotations_mut().undo_any() {
                     Ok(true) => session.mark_all_dirty(),
                     Ok(false) => {}
                     Err(err) => self.status_error = Some(err.to_string()),
                 }
             } else if redo {
-                let res = match session.state().selection {
-                    ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks(),
-                    _ => session.annotations_mut().redo_seg(),
-                };
-                match res {
+                match session.annotations_mut().redo_any() {
                     Ok(true) => session.mark_all_dirty(),
                     Ok(false) => {}
                     Err(err) => self.status_error = Some(err.to_string()),
+                }
+            } else if key_t {
+                if session.annotations().active_roi().is_some() {
+                    match session.annotations_mut().add_active_roi_to_manager() {
+                        Ok(Some(_)) => {
+                            self.roi_manager_open = true;
+                            session.mark_all_dirty();
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.status_error = Some(err.to_string()),
+                    }
+                }
+            } else if key_m {
+                let has_active_roi = session.annotations().active_roi().is_some();
+                let active_tool = session.state().active_tool;
+                let is_seg = matches!(session.state().selection, ChannelSelection::Segmentation(_));
+                let has_saved = !session.annotations().roi_records().is_empty();
+                let started = if has_active_roi {
+                    session.start_measure_active_roi(false)
+                } else if is_seg && !matches!(active_tool, ActiveTool::Roi(_)) {
+                    session.start_measure_seg_labels(false, false)
+                } else if has_saved {
+                    session.start_measure_all_rois(false, true)
+                } else {
+                    session.start_measure_seg_labels(false, false)
+                };
+                if started {
+                    self.roi_results_open = true;
+                    self.needs_repaint = true;
+                }
+            } else if key_k {
+                if matches!(
+                    session.annotations().active_roi().map(|a| a.shape),
+                    Some(RoiShape::Line { .. })
+                ) {
+                    open_profile = true;
                 }
             } else if space {
                 session.toggle_playback(now);
@@ -141,60 +206,76 @@ impl AppUi {
                 session.dispatch(ViewerCommand::StepTimepoint(1));
             } else if pg_up || pg_dn {
                 let delta = if pg_up { -1i32 } else { 1i32 };
-                match session.state().selection {
-                    ChannelSelection::Segmentation(ch_id) => {
-                        if let Some(seg) = session.annotations().seg()
-                            && let Ok(labels) = seg.list_labels(ch_id)
-                            && !labels.is_empty()
-                        {
-                            let cur = session.annotations().active_label_id;
-                            let pos = labels.iter().position(|l| l.label_id == cur).unwrap_or(0);
-                            let next =
-                                (pos as i32 + delta).rem_euclid(labels.len() as i32) as usize;
-                            session.annotations_mut().active_label_id = labels[next].label_id;
+                let tool = session.state().active_tool;
+                let sel = session.state().selection;
+                let has_active_roi = session.annotations().active_roi().is_some();
+                let has_saved_rois = !session.annotations().roi_records().is_empty();
+                let cycle_rois = matches!(tool, ActiveTool::Roi(_))
+                    || (!matches!(tool, ActiveTool::Seg(_) | ActiveTool::Track(_))
+                        && (matches!(sel, ChannelSelection::Intensity(_))
+                            || (has_active_roi && has_saved_rois)));
+                if cycle_rois {
+                    session.cycle_saved_roi(delta);
+                } else {
+                    match sel {
+                        ChannelSelection::Segmentation(ch_id) => {
+                            if let Some(seg) = session.annotations().seg()
+                                && let Ok(labels) = seg.list_labels(ch_id)
+                                && !labels.is_empty()
+                            {
+                                let cur = session.annotations().active_label_id;
+                                let pos =
+                                    labels.iter().position(|l| l.label_id == cur).unwrap_or(0);
+                                let next =
+                                    (pos as i32 + delta).rem_euclid(labels.len() as i32) as usize;
+                                session.annotations_mut().active_label_id = labels[next].label_id;
+                            }
                         }
-                    }
-                    ChannelSelection::Tracks(ch_id) => {
-                        if session.annotations().drag_track_override.is_none()
-                            && let Some(tracks) = session.annotations().tracks()
-                            && let Ok(list) = tracks.list_tracks(ch_id)
-                            && !list.is_empty()
-                        {
-                            let cur = session.annotations().active_track_id;
-                            let pos = cur
-                                .and_then(|id| list.iter().position(|t| t.id == id))
-                                .unwrap_or(0);
-                            let next = (pos as i32 + delta).rem_euclid(list.len() as i32) as usize;
-                            session.annotations_mut().active_track_id = Some(list[next].id);
-                            session.mark_all_dirty();
+                        ChannelSelection::Tracks(ch_id) => {
+                            if let Some(tracks) = session.annotations().tracks()
+                                && let Ok(list) = tracks.list_tracks(ch_id)
+                                && !list.is_empty()
+                            {
+                                let cur = session.annotations().active_track_id;
+                                let pos = cur
+                                    .and_then(|id| list.iter().position(|t| t.id == id))
+                                    .unwrap_or(0);
+                                let next =
+                                    (pos as i32 + delta).rem_euclid(list.len() as i32) as usize;
+                                session.annotations_mut().active_track_id = Some(list[next].id);
+                                session.mark_all_dirty();
+                            }
                         }
+                        ChannelSelection::Intensity(_) => {}
                     }
-                    ChannelSelection::Intensity(_) => {}
                 }
             }
-        }
 
-        let active_panel = session.state().active_panel;
-        if move_xyz.length_squared() > 0.0 {
-            if active_panel == PanelKind::Volume3D {
-                session.dispatch(ViewerCommand::MoveCameraLocal {
-                    local_xyz: move_xyz,
-                    dt,
-                });
-            } else {
-                session.dispatch(ViewerCommand::MoveSliceLocal {
-                    kind: active_panel,
-                    local_xyz: move_xyz,
-                    dt,
-                });
+            let active_panel = session.state().active_panel;
+            if move_xyz.length_squared() > 0.0 {
+                if active_panel == PanelKind::Volume3D {
+                    session.dispatch(ViewerCommand::MoveCameraLocal {
+                        local_xyz: move_xyz,
+                        dt,
+                    });
+                } else {
+                    session.dispatch(ViewerCommand::MoveSliceLocal {
+                        kind: active_panel,
+                        local_xyz: move_xyz,
+                        dt,
+                    });
+                }
+                continuous = true;
             }
-            continuous = true;
+            if roll_dir.abs() > 0.0 && active_panel == PanelKind::Volume3D {
+                session.dispatch(ViewerCommand::Roll3D(
+                    roll_dir * std::f64::consts::FRAC_PI_2 * dt,
+                ));
+                continuous = true;
+            }
         }
-        if roll_dir.abs() > 0.0 && active_panel == PanelKind::Volume3D {
-            session.dispatch(ViewerCommand::Roll3D(
-                roll_dir * std::f64::consts::FRAC_PI_2 * dt,
-            ));
-            continuous = true;
+        if open_profile {
+            self.open_line_profile_window();
         }
         continuous
     }

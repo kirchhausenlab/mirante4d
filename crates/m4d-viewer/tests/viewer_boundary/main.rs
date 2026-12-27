@@ -5,6 +5,7 @@ mod pacing_and_hardswap;
 mod packaged_seg;
 mod residency;
 mod residency_hardening;
+mod roi_and_jobs;
 mod segmentation;
 
 use m4d_render::{ENTRY_EMPTY, GpuContext, VolumeRenderer};

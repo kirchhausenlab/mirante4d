@@ -1,4 +1,5 @@
-use crate::annotations::{AnnotationBridge, ParkedAnnotations};
+use crate::annotations::AnnotationBridge;
+use crate::annotations_park::ParkedAnnotations;
 use crate::compile::PlanBrickCache;
 use crate::focus::{FocusEstimateCache, FocusRoiEstimate, default_focus_half_extent_norm};
 use crate::playback::{ParkedPlayback, PlaybackController};
@@ -34,6 +35,9 @@ impl ParkedSession {
 
     pub fn has_unsaved_tracks(&self) -> bool {
         self.annotations.has_unsaved_tracks()
+    }
+    pub fn has_unsaved_rois(&self) -> bool {
+        self.annotations.has_unsaved_rois()
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
@@ -167,6 +171,7 @@ impl ViewerSession {
             wakeup,
         } = self;
 
+        annotations.stop_all_roi_workers_and_join();
         drop(residency);
         drop(reader);
 
@@ -315,6 +320,7 @@ impl ViewerSession {
         let mut new_residency =
             ResidencyManager::new(Arc::clone(&new_reader), self.state.budgets.ram_bytes);
         new_residency.set_wakeup(self.wakeup.clone());
+        self.annotations.stop_all_roi_workers_and_join();
         self.residency = new_residency;
         self.reader = new_reader;
         self.path = new_path.clone();

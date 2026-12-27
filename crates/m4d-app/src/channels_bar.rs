@@ -4,15 +4,21 @@ use crate::theme::{UiPalette, UiSurface, semibold_family};
 use crate::viewer_bar::{TopBarAction, measure_text_width, truncate_to_width};
 use crate::widgets::srgb_to_color32;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind,
+    UiBuilder, Vec2,
 };
-use m4d_viewer::{ChannelSelection, LayoutMode, PanelKind, ViewerCommand, ViewerSession};
+use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
+use std::time::Duration;
 
-const TAB_HEIGHT: f32 = 28.0;
 const EYE_WIDTH: f32 = 26.0;
 const SWATCH_SIZE: f32 = 10.0;
 const MIN_LABEL_W: f32 = 24.0;
 const MAX_LABEL_W: f32 = 140.0;
+const TAB_GAP: f32 = 5.0;
+const SCROLL_BTN_W: f32 = 20.0;
+const SCROLL_GAP: f32 = 3.0;
+const HOVER_SCROLL_SPEED: f32 = 220.0;
+const CLICK_NUDGE_PX: f32 = 120.0;
 
 #[derive(Clone, Copy)]
 enum ChannelTabKind {
@@ -30,26 +36,35 @@ struct ChannelTabSpec {
     selected: bool,
     visible: bool,
     value_slot: Option<(String, f32, bool)>,
-    fixed_chrome_w: f32,
-    natural_label_w: f32,
-    assigned_label_w: f32,
+    label_w: f32,
+    total_w: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChannelStripScrollState {
+    scroll_x: f32,
+    last_selection: Option<ChannelSelection>,
 }
 
 pub fn show_channels_bar(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     surface: UiSurface,
+    tab_id: u64,
 ) -> Option<TopBarAction> {
+    let strip_avail_w = ui.available_width();
+    if surface == UiSurface::Desktop && strip_avail_w < 1.0 {
+        return None;
+    }
+
     let mut action = None;
     let pal = UiPalette::from_visuals(ui.visuals());
-
-    let avail_w = ui.available_width().max(120.0);
-    let right_controls_w = if surface == UiSurface::Desktop {
-        142.0
+    let tab_h = if surface == UiSurface::Desktop {
+        26.0
     } else {
-        0.0
+        28.0
     };
-    let strip_w = (avail_w - right_controls_w).max(120.0);
+    let plus_w = tab_h;
 
     let label_font = FontId::new(12.0, semibold_family());
     let val_font = FontId::monospace(11.5);
@@ -96,8 +111,9 @@ pub fn show_channels_bar(
             + value_slot.as_ref().map_or(0.0, |(_, w, _)| 6.0 + *w)
             + 4.0
             + EYE_WIDTH;
-        let natural_label_w = measure_text_width(painter, &ch_info.label, &label_font)
+        let label_w = measure_text_width(painter, &ch_info.label, &label_font)
             .clamp(MIN_LABEL_W, MAX_LABEL_W);
+        let total_w = (fixed_chrome_w + label_w).ceil();
         specs.push(ChannelTabSpec {
             kind: ChannelTabKind::Intensity(idx),
             id_tag: (0, idx as u32),
@@ -107,270 +123,414 @@ pub fn show_channels_bar(
             selected: is_sel,
             visible: app.visible,
             value_slot,
-            fixed_chrome_w,
-            natural_label_w,
-            assigned_label_w: natural_label_w,
+            label_w,
+            total_w,
         });
     }
 
     let seg_channels = session.annotations().seg_channels();
     for sc in &seg_channels {
-        let is_sel = sel == ChannelSelection::Segmentation(sc.id);
         let dirty = session
             .annotations()
             .seg()
             .is_some_and(|s| s.is_channel_dirty(sc.id));
-        let title = if dirty {
-            format!("{}*", sc.name)
-        } else {
-            sc.name.clone()
-        };
-        let fixed_chrome_w = 8.0 + 4.0 + EYE_WIDTH;
-        let natural_label_w =
-            measure_text_width(painter, &title, &label_font).clamp(MIN_LABEL_W, MAX_LABEL_W);
-        specs.push(ChannelTabSpec {
-            kind: ChannelTabKind::Segmentation(sc.id),
-            id_tag: (1, sc.id),
-            swatch: None,
-            full_label: sc.name.clone(),
-            display_title: title,
-            selected: is_sel,
-            visible: sc.visible,
-            value_slot: None,
-            fixed_chrome_w,
-            natural_label_w,
-            assigned_label_w: natural_label_w,
-        });
+        specs.push(build_annotation_spec(
+            painter,
+            &label_font,
+            ChannelTabKind::Segmentation(sc.id),
+            (1, sc.id),
+            &sc.name,
+            sel == ChannelSelection::Segmentation(sc.id),
+            sc.visible,
+            dirty,
+        ));
     }
 
     let tr_channels = session.annotations().track_channels();
     for tc in &tr_channels {
-        let is_sel = sel == ChannelSelection::Tracks(tc.id);
         let dirty = session
             .annotations()
             .tracks()
             .is_some_and(|t| t.is_channel_dirty(tc.id));
-        let title = if dirty {
-            format!("{}*", tc.name)
-        } else {
-            tc.name.clone()
-        };
-        let fixed_chrome_w = 8.0 + 4.0 + EYE_WIDTH;
-        let natural_label_w =
-            measure_text_width(painter, &title, &label_font).clamp(MIN_LABEL_W, MAX_LABEL_W);
-        specs.push(ChannelTabSpec {
-            kind: ChannelTabKind::Tracks(tc.id),
-            id_tag: (2, tc.id),
-            swatch: None,
-            full_label: tc.name.clone(),
-            display_title: title,
-            selected: is_sel,
-            visible: tc.visible,
-            value_slot: None,
-            fixed_chrome_w,
-            natural_label_w,
-            assigned_label_w: natural_label_w,
-        });
+        specs.push(build_annotation_spec(
+            painter,
+            &label_font,
+            ChannelTabKind::Tracks(tc.id),
+            (2, tc.id),
+            &tc.name,
+            sel == ChannelSelection::Tracks(tc.id),
+            tc.visible,
+            dirty,
+        ));
     }
-
-    assign_label_widths(&mut specs, strip_w, 5.0, TAB_HEIGHT);
 
     let seg_busy = session.annotations().is_seg_job_running();
 
-    ui.horizontal(|ui| {
-        ui.set_height(30.0);
-        ui.spacing_mut().item_spacing.x = 5.0;
+    if surface == UiSurface::Vr {
+        egui::ScrollArea::horizontal()
+            .id_salt("channels-strip-vr")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(tab_h);
+                    ui.spacing_mut().item_spacing.x = TAB_GAP;
+                    draw_channel_tabs_and_plus(
+                        ui,
+                        session,
+                        &pal,
+                        &specs,
+                        &seg_channels,
+                        &tr_channels,
+                        &label_font,
+                        &val_font,
+                        tab_h,
+                        seg_busy,
+                        false,
+                        &mut action,
+                    );
+                });
+            });
+        return action;
+    }
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(strip_w, 30.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("channels-strip")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_height(TAB_HEIGHT);
-                            ui.spacing_mut().item_spacing.x = 5.0;
+    let total_content_w: f32 =
+        specs.iter().map(|s| s.total_w).sum::<f32>() + TAB_GAP * (specs.len() as f32) + plus_w;
 
-                            for spec in &specs {
-                                let (body_clicked, eye_clicked) =
-                                    draw_channel_tab(ui, &pal, spec, &label_font, &val_font);
-                                if body_clicked {
-                                    select_channel_tab(session, spec.kind);
-                                    action = Some(TopBarAction::SelectDynamicTab);
-                                }
-                                if eye_clicked {
-                                    let now_visible = !spec.visible;
-                                    toggle_channel_tab_visibility(
-                                        session,
-                                        spec.kind,
-                                        now_visible,
-                                        &seg_channels,
-                                        &tr_channels,
-                                    );
-                                    if now_visible {
-                                        select_channel_tab(session, spec.kind);
-                                        action = Some(TopBarAction::SelectDynamicTab);
-                                    }
-                                }
-                            }
+    let row_h = ui.available_height().max(tab_h);
+    let (_, strip_rect) = ui.allocate_space(Vec2::new(strip_avail_w, row_h));
+    let item_top = strip_rect.center().y - tab_h * 0.5;
 
-                            let popup_id = ui.make_persistent_id("add-annotation-menu");
-                            let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-                            let plus_resp = toolbar_icon_button(
-                                ui,
-                                Icon::Plus,
-                                TAB_HEIGHT,
-                                popup_open,
-                                !seg_busy,
-                                "Add annotation channel",
-                            );
-                            egui::Popup::menu(&plus_resp).id(popup_id).show(|ui| {
-                                ui.set_min_width(188.0);
-                                if ui
-                                    .add_enabled(
-                                        !seg_busy,
-                                        egui::Button::new("Add segmentation channel"),
-                                    )
-                                    .on_hover_text("Create an empty segmentation channel")
-                                    .clicked()
-                                {
-                                    let n = session.annotations().seg_channels().len() + 1;
-                                    if let Ok(ch) = session
-                                        .annotations_mut()
-                                        .create_seg_channel(&format!("Segmentation {n}"))
-                                    {
-                                        session.dispatch(ViewerCommand::SetSelection(
-                                            ChannelSelection::Segmentation(ch.id),
-                                        ));
-                                        session.mark_all_dirty();
-                                        action = Some(TopBarAction::SelectDynamicTab);
-                                    }
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(!seg_busy, egui::Button::new("Add tracks channel"))
-                                    .on_hover_text("Create an empty tracks channel")
-                                    .clicked()
-                                {
-                                    let n = session.annotations().track_channels().len() + 1;
-                                    if let Ok(ch) = session
-                                        .annotations_mut()
-                                        .create_track_channel(&format!("Tracks {n}"))
-                                    {
-                                        session.dispatch(ViewerCommand::SetSelection(
-                                            ChannelSelection::Tracks(ch.id),
-                                        ));
-                                        session.mark_all_dirty();
-                                        action = Some(TopBarAction::SelectDynamicTab);
-                                    }
-                                    ui.close();
-                                }
-                                let ro_segs: Vec<_> =
-                                    seg_channels.iter().filter(|s| s.read_only).collect();
-                                if !ro_segs.is_empty() {
-                                    ui.separator();
-                                    for sc in ro_segs {
-                                        if ui
-                                            .add_enabled(
-                                                !seg_busy,
-                                                egui::Button::new(format!("Copy {}", sc.name)),
-                                            )
-                                            .on_hover_text(format!(
-                                                "Create an editable copy of {}",
-                                                sc.name
-                                            ))
-                                            .clicked()
-                                        {
-                                            action = Some(TopBarAction::OpenCopySegModal(sc.id));
-                                            ui.close();
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                    });
-            },
+    let overflows = total_content_w > strip_avail_w + 0.5;
+    let show_scroll_btns = overflows && strip_avail_w >= 64.0;
+    let left_btn_rect = Rect::from_min_size(
+        Pos2::new(strip_rect.left(), item_top),
+        Vec2::new(SCROLL_BTN_W, tab_h),
+    );
+    let right_btn_rect = Rect::from_min_size(
+        Pos2::new(strip_rect.right() - SCROLL_BTN_W, item_top),
+        Vec2::new(SCROLL_BTN_W, tab_h),
+    );
+    let viewport_rect = if show_scroll_btns {
+        let vl = left_btn_rect.right() + SCROLL_GAP;
+        let vr = (right_btn_rect.left() - SCROLL_GAP).max(vl);
+        Rect::from_min_max(Pos2::new(vl, item_top), Pos2::new(vr, item_top + tab_h))
+    } else {
+        Rect::from_min_size(
+            Pos2::new(strip_rect.left(), item_top),
+            Vec2::new(strip_avail_w, tab_h),
+        )
+    };
+
+    let state_id = egui::Id::unique(("channels-scroll", tab_id));
+    let mut scroll_state: ChannelStripScrollState = ui
+        .ctx()
+        .data_mut(|d| d.get_temp(state_id))
+        .unwrap_or_default();
+    let max_scroll = (total_content_w - viewport_rect.width()).max(0.0);
+
+    if scroll_state.last_selection != Some(sel) {
+        let mut cursor = 0.0f32;
+        for spec in &specs {
+            let x0 = cursor;
+            let x1 = cursor + spec.total_w;
+            if spec.selected {
+                let vw = viewport_rect.width();
+                if x0 < scroll_state.scroll_x {
+                    scroll_state.scroll_x = x0;
+                } else if x1 > scroll_state.scroll_x + vw {
+                    scroll_state.scroll_x = (x1 - vw).max(0.0);
+                }
+                break;
+            }
+            cursor = x1 + TAB_GAP;
+        }
+        scroll_state.last_selection = Some(sel);
+    }
+    scroll_state.scroll_x = scroll_state.scroll_x.clamp(0.0, max_scroll);
+
+    if ui.is_enabled()
+        && overflows
+        && ui.rect_contains_pointer(viewport_rect)
+        && ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+    {
+        let wheel = ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y);
+        if wheel.abs() > 1e-3 {
+            scroll_state.scroll_x = (scroll_state.scroll_x - wheel).clamp(0.0, max_scroll);
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        }
+    }
+
+    if show_scroll_btns {
+        let left_sense = if ui.is_enabled() && scroll_state.scroll_x > 0.5 {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let right_sense = if ui.is_enabled() && scroll_state.scroll_x < max_scroll - 0.5 {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let left_resp = ui.interact(
+            left_btn_rect,
+            ui.scope_id().with("channels-scroll-left"),
+            left_sense,
+        );
+        let right_resp = ui.interact(
+            right_btn_rect,
+            ui.scope_id().with("channels-scroll-right"),
+            right_sense,
         );
 
-        if surface == UiSurface::Desktop {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let layout = session.state().layout;
-                for (mode, kind, lbl) in [
-                    (LayoutMode::Yz, PanelKind::Yz, "YZ"),
-                    (LayoutMode::Xz, PanelKind::Xz, "XZ"),
-                    (LayoutMode::Xy, PanelKind::Xy, "XY"),
-                    (LayoutMode::Volume3D, PanelKind::Volume3D, "3D"),
-                ] {
-                    let active = layout == mode;
-                    let tip = if active {
-                        "Restore multi-panel layout".to_string()
-                    } else {
-                        format!("Show {lbl} alone")
-                    };
-                    let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
-                        pal.text_primary
-                    } else {
-                        pal.text_secondary
-                    }))
-                    .fill(if active { pal.highlight } else { pal.control })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { pal.indicator } else { pal.border },
-                    ))
-                    .min_size(Vec2::new(30.0, TAB_HEIGHT));
-                    if ui.add(btn).on_hover_text(tip).clicked() {
-                        if active {
-                            session.dispatch(ViewerCommand::ToggleMaximizePanel(kind));
-                        } else {
-                            session.dispatch(ViewerCommand::SetLayout(mode));
-                        }
-                    }
-                }
-            });
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        if ui.is_enabled() {
+            if left_resp.clicked() && scroll_state.scroll_x > 0.5 {
+                scroll_state.scroll_x = (scroll_state.scroll_x - CLICK_NUDGE_PX).max(0.0);
+            } else if left_resp.hovered() && scroll_state.scroll_x > 0.5 {
+                scroll_state.scroll_x = (scroll_state.scroll_x - HOVER_SCROLL_SPEED * dt).max(0.0);
+            }
+            if right_resp.clicked() && scroll_state.scroll_x < max_scroll - 0.5 {
+                scroll_state.scroll_x = (scroll_state.scroll_x + CLICK_NUDGE_PX).min(max_scroll);
+            } else if right_resp.hovered() && scroll_state.scroll_x < max_scroll - 0.5 {
+                scroll_state.scroll_x =
+                    (scroll_state.scroll_x + HOVER_SCROLL_SPEED * dt).min(max_scroll);
+            }
         }
-    });
+
+        let can_left = scroll_state.scroll_x > 0.5;
+        let can_right = scroll_state.scroll_x < max_scroll - 0.5;
+        if ui.is_enabled()
+            && ((left_resp.hovered() && can_left) || (right_resp.hovered() && can_right))
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+
+        paint_scroll_chevron_button(
+            ui,
+            left_btn_rect,
+            &left_resp,
+            Icon::ChevronLeft,
+            ui.is_enabled() && can_left,
+            "Scroll channels left",
+            &pal,
+        );
+        paint_scroll_chevron_button(
+            ui,
+            right_btn_rect,
+            &right_resp,
+            Icon::ChevronRight,
+            ui.is_enabled() && can_right,
+            "Scroll channels right",
+            &pal,
+        );
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, scroll_state));
+
+    let content_rect = Rect::from_min_size(
+        Pos2::new(
+            viewport_rect.left() - scroll_state.scroll_x,
+            viewport_rect.top(),
+        ),
+        Vec2::new(total_content_w + 4.0, tab_h),
+    );
+    let mut content_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("channels-viewport")
+            .max_rect(content_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    content_ui.set_clip_rect(viewport_rect.intersect(ui.clip_rect()));
+    content_ui.spacing_mut().item_spacing.x = TAB_GAP;
+
+    draw_channel_tabs_and_plus(
+        &mut content_ui,
+        session,
+        &pal,
+        &specs,
+        &seg_channels,
+        &tr_channels,
+        &label_font,
+        &val_font,
+        tab_h,
+        seg_busy,
+        true,
+        &mut action,
+    );
 
     action
 }
 
-fn assign_label_widths(specs: &mut [ChannelTabSpec], strip_w: f32, gap: f32, plus_w: f32) {
-    if specs.is_empty() {
-        return;
+#[allow(clippy::too_many_arguments)]
+fn build_annotation_spec(
+    painter: &egui::Painter,
+    label_font: &FontId,
+    kind: ChannelTabKind,
+    id_tag: (u8, u32),
+    name: &str,
+    selected: bool,
+    visible: bool,
+    dirty: bool,
+) -> ChannelTabSpec {
+    let display_title = if dirty {
+        format!("{name}*")
+    } else {
+        name.to_string()
+    };
+    let reserve = format!("{name}*");
+    let fixed_chrome_w = 8.0 + 4.0 + EYE_WIDTH;
+    let label_w = measure_text_width(painter, &reserve, label_font).clamp(MIN_LABEL_W, MAX_LABEL_W);
+    let total_w = (fixed_chrome_w + label_w).ceil();
+    ChannelTabSpec {
+        kind,
+        id_tag,
+        swatch: None,
+        full_label: name.to_string(),
+        display_title,
+        selected,
+        visible,
+        value_slot: None,
+        label_w,
+        total_w,
     }
-    let fixed_total: f32 =
-        specs.iter().map(|s| s.fixed_chrome_w).sum::<f32>() + gap * (specs.len() as f32) + plus_w;
-    let natural_total: f32 = specs.iter().map(|s| s.natural_label_w).sum();
-    let budget = (strip_w - fixed_total).max(0.0);
-    if natural_total <= budget {
-        for s in specs {
-            s.assigned_label_w = s.natural_label_w;
-        }
-        return;
-    }
-    let min_total = MIN_LABEL_W * (specs.len() as f32);
-    if budget <= min_total {
-        for s in specs {
-            s.assigned_label_w = MIN_LABEL_W;
-        }
-        return;
-    }
-    let mut lo = MIN_LABEL_W;
-    let mut hi = MAX_LABEL_W;
-    for _ in 0..16 {
-        let mid = (lo + hi) * 0.5;
-        let used: f32 = specs.iter().map(|s| s.natural_label_w.min(mid)).sum();
-        if used <= budget {
-            lo = mid;
+}
+
+fn paint_scroll_chevron_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    icon: Icon,
+    enabled: bool,
+    tooltip: &str,
+    pal: &UiPalette,
+) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+    if ui.is_rect_visible(rect) {
+        let bg = if enabled && resp.hovered() {
+            pal.control_hover
         } else {
-            hi = mid;
+            pal.control
+        };
+        let border = if enabled && resp.hovered() {
+            pal.border_strong
+        } else {
+            pal.border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(3),
+            bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        let fg = if !enabled {
+            pal.text_muted.gamma_multiply(0.45)
+        } else if resp.hovered() {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
+        paint_icon(ui.painter(), icon_rect, icon, fg);
+    }
+    resp.clone().on_hover_text(tooltip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_channel_tabs_and_plus(
+    ui: &mut egui::Ui,
+    session: &mut ViewerSession,
+    pal: &UiPalette,
+    specs: &[ChannelTabSpec],
+    seg_channels: &[m4d_annotations::SegmentationChannel],
+    tr_channels: &[m4d_annotations::TrackChannel],
+    label_font: &FontId,
+    val_font: &FontId,
+    tab_h: f32,
+    seg_busy: bool,
+    guard_offscreen_popup: bool,
+    action: &mut Option<TopBarAction>,
+) {
+    for spec in specs {
+        let (body_clicked, eye_clicked) =
+            draw_channel_tab(ui, pal, spec, label_font, val_font, tab_h);
+        if body_clicked {
+            select_channel_tab(session, spec.kind);
+            *action = Some(TopBarAction::SelectDynamicTab);
+        }
+        if eye_clicked {
+            let now_visible = !spec.visible;
+            toggle_channel_tab_visibility(
+                session,
+                spec.kind,
+                now_visible,
+                seg_channels,
+                tr_channels,
+            );
+            if now_visible {
+                select_channel_tab(session, spec.kind);
+                *action = Some(TopBarAction::SelectDynamicTab);
+            }
         }
     }
-    for s in specs {
-        s.assigned_label_w = s.natural_label_w.min(lo).max(MIN_LABEL_W);
+
+    let popup_id = ui.make_persistent_id("add-annotation-menu");
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let plus_resp = toolbar_icon_button(
+        ui,
+        Icon::Plus,
+        tab_h,
+        popup_open,
+        !seg_busy,
+        "Add annotation channel",
+    );
+    if guard_offscreen_popup && !plus_resp.interact_rect.is_positive() {
+        egui::Popup::close_id(ui.ctx(), popup_id);
     }
+    egui::Popup::menu(&plus_resp).id(popup_id).show(|ui| {
+        ui.set_min_width(188.0);
+        if ui
+            .add_enabled(!seg_busy, egui::Button::new("Add segmentation channel"))
+            .on_hover_text("Create an empty segmentation channel")
+            .clicked()
+        {
+            let n = session.annotations().seg_channels().len() + 1;
+            if session
+                .create_seg_channel(&format!("Segmentation {n}"))
+                .is_ok()
+            {
+                *action = Some(TopBarAction::SelectDynamicTab);
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(!seg_busy, egui::Button::new("Add tracks channel"))
+            .on_hover_text("Create an empty tracks channel")
+            .clicked()
+        {
+            let n = session.annotations().track_channels().len() + 1;
+            if session.create_track_channel(&format!("Tracks {n}")).is_ok() {
+                *action = Some(TopBarAction::SelectDynamicTab);
+            }
+            ui.close();
+        }
+        let ro_segs: Vec<_> = seg_channels.iter().filter(|s| s.read_only).collect();
+        if !ro_segs.is_empty() {
+            ui.separator();
+            for sc in ro_segs {
+                if ui
+                    .add_enabled(!seg_busy, egui::Button::new(format!("Copy {}", sc.name)))
+                    .on_hover_text(format!("Create an editable copy of {}", sc.name))
+                    .clicked()
+                {
+                    *action = Some(TopBarAction::OpenCopySegModal(sc.id));
+                    ui.close();
+                }
+            }
+        }
+    });
 }
 
 fn draw_channel_tab(
@@ -379,9 +539,9 @@ fn draw_channel_tab(
     spec: &ChannelTabSpec,
     label_font: &FontId,
     val_font: &FontId,
+    tab_h: f32,
 ) -> (bool, bool) {
-    let total_w = spec.fixed_chrome_w + spec.assigned_label_w;
-    let (_, tab_rect) = ui.allocate_space(Vec2::new(total_w, TAB_HEIGHT));
+    let (_, tab_rect) = ui.allocate_space(Vec2::new(spec.total_w, tab_h));
     let id = ui.scope_id().with(("channel-tab", spec.id_tag));
 
     let eye_rect = Rect::from_min_max(
@@ -469,15 +629,11 @@ fn draw_channel_tab(
             cursor_x += SWATCH_SIZE + 6.0;
         }
 
-        let (shown_label, _) = truncate_to_width(
-            painter,
-            &spec.display_title,
-            label_font,
-            spec.assigned_label_w,
-        );
+        let (shown_label, _) =
+            truncate_to_width(painter, &spec.display_title, label_font, spec.label_w);
         let label_rect = Rect::from_min_max(
             Pos2::new(cursor_x, tab_rect.top()),
-            Pos2::new(cursor_x + spec.assigned_label_w + 1.0, tab_rect.bottom()),
+            Pos2::new(cursor_x + spec.label_w + 1.0, tab_rect.bottom()),
         );
         ui.painter_at(label_rect).text(
             Pos2::new(label_rect.left(), cy),
@@ -486,7 +642,7 @@ fn draw_channel_tab(
             label_font.clone(),
             pal.text_primary,
         );
-        cursor_x += spec.assigned_label_w;
+        cursor_x += spec.label_w;
 
         if let Some((ref val_txt, val_w, is_live)) = spec.value_slot {
             cursor_x += 6.0;

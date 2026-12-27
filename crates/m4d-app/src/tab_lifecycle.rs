@@ -85,6 +85,7 @@ impl AppUi {
         session.dispatch(ViewerCommand::SetInteractiveResScale(
             self.config.interactive_motion_scale,
         ));
+        session.annotations_mut().measure_config = self.config.measure_config.clone();
         self.vol3d_showing_interactive = false;
         let renderer = match VolumeRenderer::new(
             gpu,
@@ -141,8 +142,11 @@ impl AppUi {
         self.dialog_ch = DialogChannel::default();
         self.status_error = init_error.map(|e| format!("Annotation session error: {e}"));
         self.duplicate_notice = None;
+        self.tab_confirm = None;
         self.sidebar_tab = SidebarTab::Dynamic;
         self.modals = ModalState::default();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         if !is_temp {
             self.config.record_recent(path);
         }
@@ -178,13 +182,14 @@ impl AppUi {
         self.duplicate_notice = None;
         self.tab_confirm = None;
         self.modals = ModalState::default();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         self.vol3d_showing_interactive = false;
         self.needs_repaint = true;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.content = TabContent::Start {
                 open_dataset: None,
                 import_wizard: Box::default(),
-                settings_open: false,
             };
         }
     }
@@ -211,6 +216,8 @@ impl AppUi {
         self.duplicate_notice = None;
         self.tab_confirm = None;
         self.modals = ModalState::default();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         self.vol3d_showing_interactive = false;
         self.needs_repaint = true;
     }
@@ -225,6 +232,7 @@ impl AppUi {
         }
         if let Some(session) = self.session.as_mut() {
             session.annotations_mut().cancel_pending_seg_job_and_wait();
+            session.annotations_mut().stop_all_roi_workers_and_join();
         }
     }
 
@@ -238,6 +246,7 @@ impl AppUi {
         }
         if let Some(session) = self.session.as_mut() {
             session.annotations_mut().cancel_pending_seg_job_and_wait();
+            session.annotations_mut().stop_all_roi_workers_and_join();
         }
     }
 
@@ -251,8 +260,11 @@ impl AppUi {
 
     fn unload_active_runtime(&mut self, gpu: &GpuContext) {
         self.exit_vr();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         let had_gpu = self.renderer.is_some();
         if let Some(mut session) = self.session.take() {
+            session.annotations_mut().stop_all_roi_workers_and_join();
             session.close_clean();
         }
         self.renderer = None;
@@ -263,14 +275,21 @@ impl AppUi {
 
     pub(crate) fn park_active_tab(&mut self, gpu: &GpuContext) {
         self.exit_vr();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         let had_gpu = self.renderer.is_some();
-        let parked_session = self.session.take().map(ViewerSession::park);
+        let parked_session = self.session.take().map(|mut s| {
+            s.annotations_mut().stop_all_roi_workers_and_join();
+            s.park()
+        });
         self.renderer = None;
         if had_gpu {
             gpu.wait_idle();
         }
         self.dialog_ch = DialogChannel::default();
         self.modals = ModalState::default();
+        self.roi_interact.clear_all();
+        self.roi_plot.reset();
         self.vol3d_showing_interactive = false;
         if let Some(parked) = parked_session
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -407,7 +426,6 @@ impl AppUi {
             TabContent::Start {
                 open_dataset: None,
                 import_wizard: Box::default(),
-                settings_open: false,
             },
         );
         let TabContent::DormantDataset {

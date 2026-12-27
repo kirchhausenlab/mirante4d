@@ -2,7 +2,9 @@ use crate::{AcceptAnyCert, hand_with_tip_at, shared_gpu};
 use glam::DVec3;
 use m4d_render::VolumeRenderer;
 use m4d_testkit::packages::build_vr_2t_pkg;
-use m4d_viewer::{ChannelSelection, MemoryBudgets, SegTool, ViewerCommand, ViewerSession};
+use m4d_viewer::{
+    ActiveTool, ChannelSelection, MemoryBudgets, SegToolKind, ViewerCommand, ViewerSession,
+};
 use m4d_vr::lan::protocol::{
     ClientMessage, ServerMessage, decode_server_message, encode_client_message,
 };
@@ -33,7 +35,9 @@ fn vr_controller_suspended_passthrough_slice_confirm_drag_return_and_disconnect(
     session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
         seg_ch.id,
     )));
-    session.annotations_mut().seg_tool = SegTool::PaintBrush;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::PaintBrush,
+    )));
     session.annotations_mut().brush_radius = 2.0;
 
     let mut vr = VrController::new(VrPreferences {

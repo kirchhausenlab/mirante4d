@@ -3,6 +3,8 @@ use crate::label_io::{alloc_monotonic_u32_tx, seed_tracks_store_meta};
 use crate::labels::deterministic_label_color;
 use crate::sqlite_util::save_sqlite_atomic;
 use crate::tracks_io::{insert_track_row, row_to_track, update_track_row};
+use crate::tracks_undo::{TrackUndoEntry, TrackUndoOp};
+use crate::undo::{DEFAULT_MAX_UNDO_STEPS, UndoClock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -44,48 +46,21 @@ pub struct TrackPoint {
     pub z: f64,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum TrackUndoOp {
-    CreateTrack(TrackRecord),
-    DeleteTrack {
-        track: TrackRecord,
-        points: Vec<TrackPoint>,
-        cleared_children: Vec<u32>,
-    },
-    SetPoint {
-        channel_id: u32,
-        track_id: u32,
-        t: u32,
-        before: Option<[f64; 3]>,
-        after: Option<[f64; 3]>,
-    },
-    UpdateTrackMeta {
-        before: TrackRecord,
-        after: TrackRecord,
-    },
-}
-
-impl TrackUndoOp {
-    pub(crate) fn channel_id(&self) -> u32 {
-        match self {
-            Self::CreateTrack(tr) => tr.channel_id,
-            Self::DeleteTrack { track, .. } => track.channel_id,
-            Self::SetPoint { channel_id, .. } => *channel_id,
-            Self::UpdateTrackMeta { before, .. } => before.channel_id,
-        }
-    }
-}
-
 pub struct TracksStore {
     pub(crate) conn: Connection,
-    pub(crate) undo: VecDeque<TrackUndoOp>,
-    pub(crate) redo: Vec<TrackUndoOp>,
+    pub(crate) undo: VecDeque<TrackUndoEntry>,
+    pub(crate) redo: Vec<TrackUndoEntry>,
     pub(crate) max_undo: usize,
     pub(crate) dirty_channels: HashSet<u32>,
+    pub(crate) clock: UndoClock,
 }
 
 impl TracksStore {
     pub fn open(db_path: &Path) -> Result<Self, AnnotationError> {
+        Self::open_with_clock(db_path, UndoClock::new())
+    }
+
+    pub fn open_with_clock(db_path: &Path, clock: UndoClock) -> Result<Self, AnnotationError> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         }
@@ -94,6 +69,7 @@ impl TracksStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS store_meta (
                  key TEXT PRIMARY KEY,
                  value INTEGER NOT NULL
@@ -139,8 +115,9 @@ impl TracksStore {
             conn,
             undo: VecDeque::new(),
             redo: Vec::new(),
-            max_undo: 50,
+            max_undo: DEFAULT_MAX_UNDO_STEPS,
             dirty_channels: HashSet::new(),
+            clock,
         })
     }
 
@@ -158,10 +135,6 @@ impl TracksStore {
 
     pub fn set_dirty_channels(&mut self, dirty: HashSet<u32>) {
         self.dirty_channels = dirty;
-    }
-
-    pub fn has_undo_or_redo(&self) -> bool {
-        !self.undo.is_empty() || !self.redo.is_empty()
     }
 
     pub fn mark_channel_clean(&mut self, channel_id: u32) {
@@ -666,20 +639,7 @@ impl TracksStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
     pub fn save_atomic(&self, destination: &Path) -> Result<(), AnnotationError> {
         save_sqlite_atomic(&self.conn, destination)
-    }
-
-    fn purge_undo_for_channel(&mut self, channel_id: u32) {
-        self.undo.retain(|op| op.channel_id() != channel_id);
-        self.redo.retain(|op| op.channel_id() != channel_id);
     }
 }

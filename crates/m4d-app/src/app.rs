@@ -5,19 +5,19 @@ use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
 use crate::modals::ModalState;
-use crate::resource_ui::ResourceViewData;
-use crate::tabs::{
-    DuplicateNotice, TabBarAction, TabConfirmModal, TabConfirmReason, TabContent, TabEntry,
-    show_duplicate_notice, show_tab_bar, show_tab_confirm_modal,
-};
+use crate::resource_ui::{ResourceViewData, memory_popup_id, resources_popup_id};
+use crate::roi_interact_state::RoiInteractState;
+use crate::roi_plot_ui::RoiPlotState;
+use crate::tab_modals::{show_duplicate_notice, show_tab_confirm_modal};
+use crate::tabs::{DuplicateNotice, TabConfirmModal, TabConfirmReason, TabContent, TabEntry};
 use crate::temp_save::{RunningDatasetSave, SaveDatasetModal};
 use crate::theme::{UiPalette, apply_theme, install_fonts};
-use crate::vr_ui::{VrDesktopAction, draw_vr_desktop_screen, draw_vr_in_headset_menu};
+use crate::vr_ui::{VrDesktopAction, VrMenuTab, draw_vr_desktop_screen, draw_vr_in_headset_menu};
 use egui::Rect;
 use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::{
-    FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerCommand, ViewerSession,
+    ActiveTool, FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerCommand, ViewerSession,
 };
 use m4d_vr::{VrController, VrPreferences, WakeupCallback};
 use std::path::Path;
@@ -53,6 +53,11 @@ pub struct AppUi {
     pub(crate) last_report: FrameReport,
     pub(crate) status_error: Option<String>,
     pub(crate) sidebar_tab: SidebarTab,
+    pub(crate) vr_menu_tab: VrMenuTab,
+    pub(crate) roi_interact: RoiInteractState,
+    pub(crate) roi_manager_open: bool,
+    pub(crate) roi_results_open: bool,
+    pub(crate) roi_plot: RoiPlotState,
     pub(crate) modals: ModalState,
     fonts_installed: bool,
     theme_applied: Option<ThemeMode>,
@@ -109,6 +114,11 @@ impl AppUi {
             last_report: FrameReport::default(),
             status_error: None,
             sidebar_tab: SidebarTab::Dynamic,
+            vr_menu_tab: VrMenuTab::Channel,
+            roi_interact: RoiInteractState::default(),
+            roi_manager_open: false,
+            roi_results_open: false,
+            roi_plot: RoiPlotState::default(),
             modals: ModalState::default(),
             fonts_installed: false,
             theme_applied: None,
@@ -229,9 +239,10 @@ impl AppUi {
         self.dialog_ch = DialogChannel::default();
         self.modals = ModalState::default();
         self.duplicate_notice = None;
+        self.roi_interact.clear_all();
         if let Some(session) = self.session.as_mut() {
-            if session.state().focus_roi.editing {
-                session.dispatch(ViewerCommand::SetFocusRoiEditing(false));
+            if session.state().active_tool == ActiveTool::FocusBox {
+                session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Hand));
             } else if session.state().focus_roi.draft_bounds.is_some() {
                 session.dispatch(ViewerCommand::CommitFocusRoiBounds);
             }
@@ -261,11 +272,11 @@ impl AppUi {
             return true;
         };
         let config = &mut self.config;
-        let sidebar_tab = &mut self.sidebar_tab;
+        let vr_menu_tab = &mut self.vr_menu_tab;
         let outcome = self
             .vr
             .tick_with_ui(gpu, session, renderer, now, |ui, sess, actions| {
-                draw_vr_in_headset_menu(ui, sess, config, sidebar_tab, actions, now);
+                draw_vr_in_headset_menu(ui, sess, config, vr_menu_tab, actions, now);
             });
         if outcome.return_to_desktop_requested {
             self.exit_vr();
@@ -309,6 +320,13 @@ impl AppUi {
             .as_ref()
             .is_some_and(|s| s.annotations().is_seg_job_running())
             .then_some(Duration::from_millis(33));
+        let roi_job_wait = self
+            .session
+            .as_ref()
+            .is_some_and(|s| {
+                s.annotations().is_measure_running() || s.annotations().is_live_profile_pending()
+            })
+            .then_some(Duration::from_millis(33));
         let import_wait = self
             .active_tab_is_preprocessing()
             .then_some(Duration::from_millis(33));
@@ -331,6 +349,7 @@ impl AppUi {
             track_pulse_wait,
             residency_wait,
             seg_job_wait,
+            roi_job_wait,
             import_wait,
             save_wait,
             telemetry_wait,
@@ -372,6 +391,7 @@ impl AppUi {
             ThemeMode::Light => ThemeMode::Dark,
         };
         self.config.save();
+        self.needs_repaint = true;
     }
 
     pub(crate) fn set_sidebar_tab(&mut self, next: SidebarTab) {
@@ -423,10 +443,13 @@ impl AppUi {
             .session
             .as_ref()
             .is_some_and(|s| s.annotations().is_seg_job_running());
-        if let Some(session) = self.session.as_mut()
-            && session.annotations_mut().poll_pending_seg_job()
-        {
-            session.mark_all_dirty();
+        if let Some(session) = self.session.as_mut() {
+            if session.annotations_mut().poll_pending_seg_job() {
+                session.mark_all_dirty();
+            }
+            if session.poll_pending_measure_job() {
+                self.needs_repaint = true;
+            }
         }
         let job_finished = job_was_running
             && self
@@ -492,24 +515,21 @@ impl AppUi {
         }
         let viewer_modal_dismissed_esc =
             if !save_overlay_active && !tab_modal_dismissed_esc && !self.vr.is_active() {
-                self.modals.dismiss_on_escape(&ctx)
+                self.modals.dismiss_blocking_on_escape(&ctx)
             } else {
                 false
             };
-        let modal_dismissed_esc =
+        let mut modal_dismissed_esc =
             save_overlay_active || tab_modal_dismissed_esc || viewer_modal_dismissed_esc;
         if modal_dismissed_esc {
             self.needs_repaint = true;
         }
         let blocking_overlay = self.has_blocking_overlay();
 
-        let stroke_active = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.annotations().has_active_seg_stroke());
+        let active_drag_or_stroke = self.is_active_drag_or_stroke();
         if !self.vr.is_active()
             && !blocking_overlay
-            && !stroke_active
+            && !active_drag_or_stroke
             && !ctx.egui_wants_keyboard_input()
         {
             let (new_tab_key, close_tab_key) = ctx.input(|i| {
@@ -526,33 +546,26 @@ impl AppUi {
             }
         }
 
-        if !self.vr.is_active() && (self.tabs.len() > 1 || self.session.is_some()) {
-            let mut tab_action = None;
-            let tab_frame = egui::Frame::new()
-                .fill(pal.background)
-                .inner_margin(egui::Margin::symmetric(8, 2));
-            egui::Panel::top("dataset-tabs")
-                .frame(tab_frame)
-                .show_separator_line(true)
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(!blocking_overlay, |ui| {
-                        tab_action = show_tab_bar(
-                            ui,
-                            &self.tabs,
-                            self.active_tab,
-                            self.session.as_ref(),
-                            &pal,
-                        );
-                    });
-                });
-            if let Some(act) = tab_action {
-                match act {
-                    TabBarAction::Select(idx) => self.request_switch_tab(gpu, idx),
-                    TabBarAction::Close(idx) => self.request_close_tab(gpu, idx),
-                    TabBarAction::NewTab => self.request_new_tab(gpu),
-                }
-            }
+        let blocking_overlay = self.has_blocking_overlay();
+        if self.vr.is_active() || blocking_overlay {
+            egui::Popup::close_id(&ctx, resources_popup_id());
+            egui::Popup::close_id(&ctx, memory_popup_id());
         }
+
+        let (mut telemetry_open, pending_toggle_theme) = if !self.vr.is_active() {
+            self.draw_dataset_tab_bar(ui, gpu, blocking_overlay, &pal, &mut modal_dismissed_esc)
+        } else {
+            (false, false)
+        };
+
+        let blocking_overlay = self.has_blocking_overlay();
+        if blocking_overlay {
+            egui::Popup::close_id(&ctx, resources_popup_id());
+            egui::Popup::close_id(&ctx, memory_popup_id());
+            telemetry_open = false;
+        }
+        self.telemetry_visible = telemetry_open;
+        self.telemetry.set_active(telemetry_open);
 
         if !blocking_overlay
             && let Some(switch_id) = show_duplicate_notice(&ctx, &mut self.duplicate_notice, &pal)
@@ -563,30 +576,7 @@ impl AppUi {
 
         if self.session.is_none() {
             self.draw_start_or_import(ui, &ctx, gpu, import_finished);
-            return;
-        }
-
-        let blocking_overlay = self.has_blocking_overlay();
-        let viewer_drop_allowed = !self.vr.is_active() && !blocking_overlay;
-        if viewer_drop_allowed {
-            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-                paint_viewer_drop_overlay(&ctx, &pal);
-            }
-            match read_single_drop(&ctx) {
-                SingleDrop::None => {}
-                SingleDrop::Multiple => {
-                    self.status_error = Some("Drop one .m4d dataset at a time".to_string());
-                }
-                SingleDrop::Path(dropped) if is_m4d_dir(&dropped) => {
-                    self.request_open_in_new_tab(gpu, &dropped);
-                }
-                SingleDrop::Path(_) => {}
-            }
-        }
-
-        if self.vr.is_active() {
-            self.telemetry_visible = false;
-            self.telemetry.set_active(false);
+        } else if self.vr.is_active() {
             let pal = UiPalette::for_mode(self.config.theme);
             let status = self.vr.status();
             let prefs = self.vr.preferences();
@@ -604,20 +594,49 @@ impl AppUi {
                     self.needs_repaint = true;
                 }
             }
-            return;
+        } else {
+            let blocking_overlay = self.has_blocking_overlay();
+            let viewer_drop_allowed = !self.vr.is_active() && !blocking_overlay;
+            if viewer_drop_allowed {
+                if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    paint_viewer_drop_overlay(&ctx, &pal);
+                }
+                match read_single_drop(&ctx) {
+                    SingleDrop::None => {}
+                    SingleDrop::Multiple => {
+                        self.status_error = Some("Drop one .m4d dataset at a time".to_string());
+                    }
+                    SingleDrop::Path(dropped) if is_m4d_dir(&dropped) => {
+                        self.request_open_in_new_tab(gpu, &dropped);
+                    }
+                    SingleDrop::Path(_) => {}
+                }
+            }
+
+            self.draw_viewer_workspace(
+                ui,
+                &ctx,
+                gpu,
+                egui_renderer,
+                ViewerFrameParams {
+                    now,
+                    dt,
+                    blocking_overlay,
+                    modal_dismissed_esc,
+                },
+            );
         }
 
-        self.draw_viewer_workspace(
-            ui,
-            &ctx,
-            gpu,
-            egui_renderer,
-            ViewerFrameParams {
-                now,
-                dt,
-                blocking_overlay,
-                modal_dismissed_esc,
-            },
-        );
+        if pending_toggle_theme {
+            self.toggle_theme();
+        }
+    }
+
+    pub(crate) fn is_active_drag_or_stroke(&self) -> bool {
+        self.roi_interact.is_dragging()
+            || self.session.as_ref().is_some_and(|s| {
+                s.annotations().has_active_seg_stroke()
+                    || s.annotations().drag_track_override.is_some()
+            })
     }
 }

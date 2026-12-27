@@ -1,14 +1,14 @@
 use crate::common::{E2eApp, shared_fixtures};
 use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use m4d_app::{
-    AppConfig, SidebarTab, draw_vr_in_headset_menu, intensity_window::format_compact_number,
+    AppConfig, VrMenuTab, draw_vr_in_headset_menu, intensity_window::format_compact_number,
 };
 use m4d_format::{
     BRICK_CORE_DIM, BRICK_HALO, BRICK_PAYLOAD_VOXELS, BrickKey, ChannelInfo, FORMAT_VERSION,
     IntensityType, LevelInfo, Manifest, PackageWriter, PhysicalUnit,
 };
 use m4d_render::{ClipBounds, Filtering};
-use m4d_viewer::{LayoutMode, PanelKind, TrackTool, ViewerCommand};
+use m4d_viewer::{ActiveTool, LayoutMode, PanelKind, TrackToolKind, ViewerCommand};
 use m4d_vr::{VrMenuActions, VrPreferences, VrSliceMode};
 use std::path::PathBuf;
 use tempfile::tempdir;
@@ -113,7 +113,12 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
         .annotations()
         .active_track_id
         .unwrap();
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Place;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Place,
+        )));
     app.step();
 
     let xy_c = app.panel_center(PanelKind::Xy);
@@ -130,7 +135,12 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
         .points_for_channel(ch_id)
         .unwrap()[0];
 
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Edit;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Edit,
+        )));
     app.step();
     app.ctrl_drag(&[xy_c, Pos2::new(xy_c.x + 40.0, xy_c.y - 25.0)]);
     app.settle(5);
@@ -190,7 +200,12 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
             .is_none()
     );
 
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Edit;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Edit,
+        )));
     let tid_b = app
         .app
         .session_mut()
@@ -427,29 +442,33 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
             min_norm: [0.2, 0.2, 0.2],
             max_norm: [0.8, 0.8, 0.8],
         }));
-        s.dispatch(ViewerCommand::SetFocusRoiEditing(true));
+        s.dispatch(ViewerCommand::SetActiveTool(ActiveTool::FocusBox));
     }
     app.settle(10);
 
     let xy_rect = app.panel_rect(PanelKind::Xy);
     let xy_start = xy_rect.center();
     let xy_chrome_btn = Pos2::new(xy_rect.right() - 18.0, xy_rect.top() + 18.0);
-    app.step_events(vec![Event::PointerMoved(xy_start)], Modifiers::NONE);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    app.step_events(vec![Event::PointerMoved(xy_start)], ctrl);
     app.step_events(
         vec![Event::PointerButton {
             pos: xy_start,
             button: PointerButton::Primary,
             pressed: true,
-            modifiers: Modifiers::NONE,
+            modifiers: ctrl,
         }],
-        Modifiers::NONE,
+        ctrl,
     );
     app.step_events(
         vec![Event::PointerMoved(Pos2::new(
             xy_start.x + 12.0,
             xy_start.y + 8.0,
         ))],
-        Modifiers::NONE,
+        ctrl,
     );
     assert_eq!(app.last_cursor_icon, CursorIcon::Grabbing);
     app.step_events(
@@ -476,22 +495,22 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
     let vol_rect = app.panel_rect(PanelKind::Volume3D);
     let vol_start = vol_rect.center();
     let vol_chrome_btn = Pos2::new(vol_rect.right() - 18.0, vol_rect.top() + 18.0);
-    app.step_events(vec![Event::PointerMoved(vol_start)], Modifiers::NONE);
+    app.step_events(vec![Event::PointerMoved(vol_start)], ctrl);
     app.step_events(
         vec![Event::PointerButton {
             pos: vol_start,
             button: PointerButton::Primary,
             pressed: true,
-            modifiers: Modifiers::NONE,
+            modifiers: ctrl,
         }],
-        Modifiers::NONE,
+        ctrl,
     );
     app.step_events(
         vec![Event::PointerMoved(Pos2::new(
             vol_start.x + 14.0,
             vol_start.y - 10.0,
         ))],
-        Modifiers::NONE,
+        ctrl,
     );
     assert_eq!(app.last_cursor_icon, CursorIcon::Grabbing);
     app.step_events(
@@ -541,7 +560,7 @@ fn seg_brush_physical_unit_uses_package_unit_and_vr_menu_timepoint_is_one_based(
     app.open_package(&fx.series_4d_4);
     assert_eq!(app.app.session().unwrap().state().timepoint, 0);
     let ctx = egui::Context::default();
-    let mut tab = SidebarTab::Dynamic;
+    let mut tab = VrMenuTab::Channel;
     let mut actions = VrMenuActions {
         prefs: VrPreferences::default(),
         supports_ar: true,

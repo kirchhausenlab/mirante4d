@@ -1,5 +1,6 @@
 mod authoring_hardening;
 mod morphology_hardening;
+mod rois_and_measure;
 mod segmentation;
 mod session;
 mod store_integrity;

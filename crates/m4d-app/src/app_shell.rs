@@ -4,6 +4,7 @@ use crate::drop_zone::{SingleDrop, is_m4d_dir, read_dropped_paths};
 use crate::icons::{Icon, icon_button};
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
+use crate::resource_ui::{memory_popup_id, resources_popup_id};
 use crate::start_ui::{OpenDatasetState, OpenPreviewState, StartAction, show_start_screen};
 use crate::tabs::TabContent;
 use crate::theme::UiPalette;
@@ -75,14 +76,12 @@ impl AppUi {
             Vec::new()
         };
         let pal = UiPalette::for_mode(self.config.theme);
-        let resources = self.resource_view_data(gpu);
         let is_import_open = matches!(
             self.tabs.get(self.active_tab).map(|t| &t.content),
             Some(TabContent::Start { import_wizard, .. }) if import_wizard.open
         );
         if is_import_open {
             let mut import_act = None;
-            let mut res_open = false;
             let mut still_running = false;
             let mut has_pending_warnings = false;
             let mut drop_rects: Vec<(usize, Rect)> = Vec::new();
@@ -100,31 +99,19 @@ impl AppUi {
                 )
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!overlay_blocking, |ui| {
-                        if let Some(TabContent::Start {
-                            import_wizard,
-                            settings_open,
-                            ..
-                        }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                        if let Some(TabContent::Start { import_wizard, .. }) =
+                            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                         {
                             import_wizard.set_wakeup(self.bg_wakeup.clone());
-                            let (act, ro, rects) = show_import_wizard(
-                                ui,
-                                import_wizard,
-                                &mut self.config,
-                                settings_open,
-                                &resources,
-                                dest_open_in_tab,
-                            );
+                            let (act, rects) =
+                                show_import_wizard(ui, import_wizard, dest_open_in_tab);
                             import_act = act;
-                            res_open = ro;
                             still_running = import_wizard.running.is_some();
                             has_pending_warnings = import_wizard.pending_warnings.is_some();
                             drop_rects = rects;
                         }
                     });
                 });
-            self.telemetry_visible = res_open;
-            self.telemetry.set_active(res_open);
             let wizard_busy = still_running || has_pending_warnings;
             let mut drop_handled = false;
             if !dropped_paths.is_empty() {
@@ -212,9 +199,6 @@ impl AppUi {
                         {
                             self.status_error = Some(err);
                         }
-                    }
-                    ImportUiAction::ToggleTheme => {
-                        self.toggle_theme();
                     }
                     ImportUiAction::Close => {
                         if let Some(TabContent::Start { import_wizard, .. }) =
@@ -311,7 +295,6 @@ impl AppUi {
             gpu.capabilities.adapter_name, gpu.capabilities.backend
         );
         let mut action = None;
-        let mut res_open = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -320,28 +303,19 @@ impl AppUi {
             )
             .show(ui, |ui| {
                 ui.add_enabled_ui(!overlay_blocking, |ui| {
-                    if let Some(TabContent::Start {
-                        open_dataset,
-                        settings_open,
-                        ..
-                    }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+                    if let Some(TabContent::Start { open_dataset, .. }) =
+                        self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
-                        let (act, ro) = show_start_screen(
+                        action = show_start_screen(
                             ui,
-                            &mut self.config,
+                            &self.config,
                             open_dataset.as_ref(),
-                            settings_open,
                             &gpu_label,
                             self.status_error.as_deref(),
-                            &resources,
                         );
-                        action = act;
-                        res_open = ro;
                     }
                 });
             });
-        self.telemetry_visible = res_open;
-        self.telemetry.set_active(res_open);
         let act_ran = action.is_some();
         if let Some(act) = action {
             match act {
@@ -415,21 +389,16 @@ impl AppUi {
                     if let Some(TabContent::Start {
                         open_dataset,
                         import_wizard,
-                        settings_open,
-                        ..
                     }) = self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                     {
                         *open_dataset = None;
-                        *settings_open = false;
                         import_wizard.open = true;
                     }
-                    egui::Popup::close_all(ctx);
+                    egui::Popup::close_id(ctx, resources_popup_id());
+                    egui::Popup::close_id(ctx, memory_popup_id());
                     self.dialog_ch = DialogChannel::default();
                     self.status_error = None;
                     self.duplicate_notice = None;
-                }
-                StartAction::ToggleTheme => {
-                    self.toggle_theme();
                 }
             }
         }
@@ -518,13 +487,23 @@ pub(crate) fn draw_recovery_modal(
         return;
     }
     egui::Window::new("Recover Unsaved Session")
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                let n = session.annotations().recoverable_sessions().len();
-                ui.label(format!("{n} unsaved annotation session(s) found"));
+                let recs = session.annotations().recoverable_sessions();
+                let n = recs.len();
+                let has_rois = recs.iter().any(|r| r.has_rois);
+                let msg = if has_rois {
+                    format!(
+                        "{n} unsaved annotation session(s) found (segmentation / tracks / ROIs)"
+                    )
+                } else {
+                    format!("{n} unsaved annotation session(s) found")
+                };
+                ui.label(msg);
                 ui.horizontal(|ui| {
                     if ui.button("Recover Latest").clicked() {
                         match session.annotations_mut().recover_session(0) {

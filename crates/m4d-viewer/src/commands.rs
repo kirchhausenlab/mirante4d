@@ -1,8 +1,8 @@
 use crate::commands_params::apply_param_command;
 use crate::state::{
-    AxisSnap, BackgroundPreset, ChannelSelection, LayoutMode, PanelKind, ViewerState,
+    ActiveTool, AxisSnap, BackgroundPreset, ChannelSelection, LayoutMode, PanelKind, ViewerState,
 };
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use m4d_format::{Manifest, PhysicalUnit, dataset_physical_extent};
 use m4d_render::{ClipBounds, Colormap, Filtering, JitterMode, LightingParams, RenderMode};
 
@@ -67,6 +67,10 @@ pub enum ViewerCommand {
         dt: f64,
     },
     CenterSlicesOn(DVec3),
+    AlignSlicesToFrame {
+        center_world: DVec3,
+        rotation: DQuat,
+    },
     SetSliceCursor(DVec3),
     ResetSlices,
     SelectChannel(usize),
@@ -121,11 +125,12 @@ pub enum ViewerCommand {
     SetFocusRoiBounds(ClipBounds),
     SetFocusRoiDraftBounds(ClipBounds),
     CommitFocusRoiBounds,
+    CancelFocusRoiDraft,
     PlaceFocusRoiAt {
         center_world: DVec3,
         half_extent_norm: [f64; 3],
     },
-    SetFocusRoiEditing(bool),
+    SetActiveTool(ActiveTool),
     SetFocusRoiActive(bool),
     SetFocusRoiShowBox(bool),
     CopyClipToFocusRoi,
@@ -152,9 +157,6 @@ pub enum ViewerCommand {
     SetRescaleSliders(bool),
     SetPhysicalUnit(Option<PhysicalUnit>),
     SetInteracting(bool),
-    ToggleMeasurement,
-    SetMeasurementPoint(DVec3),
-    ClearMeasurement,
     SetBudgets {
         ram_bytes: u64,
         vram_bytes: u64,
@@ -457,6 +459,17 @@ pub fn apply_command(
             state.camera.center_on(state.slices.cursor_world);
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_all_dirty();
+        }
+        ViewerCommand::AlignSlicesToFrame {
+            center_world,
+            rotation,
+        } => {
+            state.slices.center_on(center_world, manifest);
+            state.slices.rotation = rotation.normalize();
+            state.camera.target_world = state.slices.cursor_world;
+            state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
+            state.mark_slices_dirty();
+            state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::SetSliceCursor(world) => {
             state.slices.set_cursor_world(world, manifest);

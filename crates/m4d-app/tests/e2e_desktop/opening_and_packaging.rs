@@ -56,8 +56,7 @@ fn dataset_opening_preview_dialog_drop_cancel_guard_and_dirty_close_discard() {
         "Series4D"
     );
 
-    app.click_exact_text("File");
-    app.click_exact_text("Close tab");
+    app.click_accessible("Close Series4D");
     app.settle(20);
     assert_eq!(app.app.tab_count(), 1);
     assert_eq!(
@@ -68,8 +67,7 @@ fn dataset_opening_preview_dialog_drop_cancel_guard_and_dirty_close_discard() {
     app.click_accessible("Add annotation channel");
     app.click_exact_text("Add segmentation channel");
     app.step();
-    app.click_exact_text("File");
-    app.click_exact_text("Close tab");
+    app.click_accessible("Close Multi2Lod");
     app.step();
     app.click_exact_text("Discard");
     app.step();
@@ -205,7 +203,7 @@ fn live_memory_budgets_and_automatic_restore() {
         }
     );
 
-    app.click_exact_text("Settings");
+    app.click_accessible("Memory settings");
     app.step();
     app.click_exact_text("Automatic");
     app.settle(10);

@@ -7,15 +7,16 @@ pub(crate) struct TabUnsavedFlags {
     pub is_temp: bool,
     pub seg_dirty: bool,
     pub tracks_dirty: bool,
+    pub rois_dirty: bool,
 }
 
 impl TabUnsavedFlags {
     pub(crate) fn any(self) -> bool {
-        self.is_temp || self.seg_dirty || self.tracks_dirty
+        self.is_temp || self.seg_dirty || self.tracks_dirty || self.rois_dirty
     }
 
     pub(crate) fn any_annotations(self) -> bool {
-        self.seg_dirty || self.tracks_dirty
+        self.seg_dirty || self.tracks_dirty || self.rois_dirty
     }
 }
 
@@ -32,6 +33,7 @@ pub(crate) enum UnsavedModalAction {
     SaveTempDataset(u64),
     SaveActiveSeg,
     SaveActiveTracks,
+    SaveActiveRois,
     SwitchToTab(u64),
     DiscardAndProceed,
     Cancel,
@@ -68,6 +70,7 @@ pub(crate) fn show_unsaved_work_modal(
 
     let mut action = None;
     egui::Window::new(title)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .min_width(360.0)
@@ -173,6 +176,20 @@ fn show_summary_rows(
                 if s.is_active {
                     if ui.button("Save tracks...").clicked() {
                         *action = Some(UnsavedModalAction::SaveActiveTracks);
+                    }
+                } else if ui.button("Go to tab").clicked() {
+                    *action = Some(UnsavedModalAction::SwitchToTab(s.tab_id));
+                }
+            });
+        });
+    }
+    if s.flags.rois_dirty {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("• Unsaved ROIs").color(pal.text_primary));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if s.is_active {
+                    if ui.button("Save ROIs...").clicked() {
+                        *action = Some(UnsavedModalAction::SaveActiveRois);
                     }
                 } else if ui.button("Go to tab").clicked() {
                     *action = Some(UnsavedModalAction::SwitchToTab(s.tab_id));

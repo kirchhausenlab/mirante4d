@@ -2,7 +2,7 @@ use crate::common::{E2eApp, shared_fixtures, shared_gpu};
 use egui::{Key, Modifiers};
 use m4d_annotations::LabelChunkKey;
 use m4d_testkit::sources::write_synthetic_ome_tiff;
-use m4d_viewer::{ChannelSelection, SegTool, ViewerCommand};
+use m4d_viewer::{ActiveTool, ChannelSelection, SegToolKind, ViewerCommand};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -358,7 +358,9 @@ fn blocking_modals_isolate_viewer_vr_escape_channel_binding_and_import_seg_refre
         s.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
             a.id,
         )));
-        s.annotations_mut().seg_tool = SegTool::PaintBrush;
+        s.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+            SegToolKind::PaintBrush,
+        )));
         (a.id, b.id, lbl_b)
     };
     app.step();
@@ -381,8 +383,8 @@ fn blocking_modals_isolate_viewer_vr_escape_channel_binding_and_import_seg_refre
     app.key_tap(Key::Escape, Modifiers::NONE);
     assert!(app.find_exact_text("Clear all labels").is_none());
     assert_eq!(
-        app.app.session().unwrap().annotations().seg_tool,
-        SegTool::PaintBrush,
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::Seg(SegToolKind::PaintBrush),
         "Escape dismissing a modal must not double-consume into viewer tool reset"
     );
 
@@ -529,12 +531,16 @@ fn blocking_modals_isolate_viewer_vr_escape_channel_binding_and_import_seg_refre
     app.app
         .session_mut()
         .unwrap()
-        .dispatch(ViewerCommand::SetFocusRoiEditing(true));
-    assert!(app.app.session().unwrap().state().focus_roi.editing);
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::FocusBox));
+    assert_eq!(
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::FocusBox
+    );
     app.app.enter_vr(shared_gpu()).unwrap();
     assert!(app.app.is_vr_active());
-    assert!(
-        !app.app.session().unwrap().state().focus_roi.editing,
+    assert_ne!(
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::FocusBox,
         "enter_vr must exit focus_roi editing"
     );
     app.app.exit_vr();

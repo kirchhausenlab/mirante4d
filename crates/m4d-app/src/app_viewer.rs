@@ -3,10 +3,12 @@ use crate::app_shell::{
     draw_hairline, draw_recovery_modal, draw_sidebar_tabs, draw_status_error_toast,
 };
 use crate::channel_ui::show_channel_panel;
-use crate::channels_bar::show_channels_bar;
 use crate::modals::show_modals;
 use crate::readouts_bar::show_readouts_bar;
 use crate::render_ui::{show_render_tab, show_settings_tab};
+use crate::roi_manager_ui::{RoiManagerAction, show_roi_manager_window};
+use crate::roi_plot_ui::{RoiPlotAction, show_roi_plot_window};
+use crate::roi_results_ui::{RoiResultsAction, show_roi_results_window};
 use crate::seg_ui::show_seg_panel;
 use crate::theme::{UiPalette, UiSurface};
 use crate::tracks_ui::show_tracks_panel;
@@ -46,7 +48,6 @@ impl AppUi {
         };
 
         let mut top_action = None;
-        let mut settings_action = None;
         let mut seg_action = None;
         let mut tracks_action = None;
 
@@ -61,19 +62,53 @@ impl AppUi {
             },
         ];
         let pal = UiPalette::for_mode(self.config.theme);
-        let theme_mode = self.config.theme;
-        let resources = self.resource_view_data(gpu);
         let atlas_slot_capacity = self
             .renderer
             .as_ref()
             .map(|r| r.atlas().layout().capacity())
             .unwrap_or(1024);
-        let mut resource_ui_visible = self.sidebar_tab == SidebarTab::Settings;
 
+        let active_tab_id = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
+        let active_drag_or_stroke = self.is_active_drag_or_stroke();
         let layout_before = self.session.as_ref().map(|s| s.state().layout);
         let non_recovery_blocking = self.has_blocking_overlay_excluding_recovery();
         let active_is_temp = self.active_tab_is_temporary();
+        let mut roi_mgr_action = None;
+        let mut roi_res_action = None;
+        let mut roi_plot_action = None;
         if let Some(session) = self.session.as_mut() {
+            self.roi_interact
+                .sync_epoch(active_tab_id, session.state().tool_epoch, session);
+            let window_lost_focus = ctx.input(|i| {
+                !i.focused
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
+            if blocking_overlay || window_lost_focus {
+                self.roi_interact.cancel_all(session);
+                if session.annotations().has_active_seg_stroke() {
+                    let _ = session.annotations_mut().finish_seg_stroke(true);
+                    session.mark_all_dirty();
+                }
+                if session
+                    .annotations_mut()
+                    .drag_track_override
+                    .take()
+                    .is_some()
+                {
+                    session.mark_all_dirty();
+                }
+                if session.state().focus_roi.draft_bounds.is_some() {
+                    session.dispatch(ViewerCommand::CancelFocusRoiDraft);
+                }
+                if session.state().is_interacting {
+                    session.dispatch(ViewerCommand::SetInteracting(false));
+                }
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    self.roi_interact.esc_canceled_press = true;
+                }
+            }
             draw_recovery_modal(ctx, session, &mut self.status_error, !non_recovery_blocking);
 
             let top_frame = egui::Frame::new()
@@ -84,10 +119,13 @@ impl AppUi {
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!blocking_overlay, |ui| {
-                        let (act, res_open) =
-                            show_menu_bar(ui, session, theme_mode, &resources, active_is_temp);
-                        top_action = act;
-                        resource_ui_visible |= res_open;
+                        top_action = show_menu_bar(
+                            ui,
+                            session,
+                            &self.last_report,
+                            active_tab_id,
+                            active_is_temp,
+                        );
                     });
                 });
 
@@ -127,7 +165,11 @@ impl AppUi {
                                                 show_channel_panel(ui, session)
                                             }
                                             ChannelSelection::Segmentation(_) => {
-                                                seg_action = show_seg_panel(ui, session);
+                                                seg_action = show_seg_panel(
+                                                    ui,
+                                                    session,
+                                                    active_drag_or_stroke,
+                                                );
                                             }
                                             ChannelSelection::Tracks(_) => {
                                                 tracks_action = show_tracks_panel(
@@ -145,13 +187,12 @@ impl AppUi {
                                             atlas_slot_capacity,
                                         ),
                                         SidebarTab::Settings => {
-                                            settings_action = show_settings_tab(
+                                            show_settings_tab(
                                                 ui,
                                                 session,
                                                 &mut self.config,
                                                 now,
                                                 UiSurface::Desktop,
-                                                Some(&resources),
                                             );
                                         }
                                     });
@@ -183,26 +224,14 @@ impl AppUi {
                             });
                         draw_hairline(ui, pal.border);
 
-                        egui::Frame::new()
-                            .fill(pal.surface)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                if let Some(ch_act) =
-                                    show_channels_bar(ui, session, UiSurface::Desktop)
-                                {
-                                    top_action = Some(ch_act);
-                                }
-                            });
-                        draw_hairline(ui, pal.border);
-
                         let res = show_viewports(
                             ui,
                             session,
+                            &mut self.roi_interact,
                             tex_ids,
                             atlas_slot_capacity,
                             gpu.capabilities.max_texture_dimension_2d.max(1),
                             now,
-                            modal_dismissed_esc,
                         );
                         self.viewports = res.viewports;
                         self.panel_rects = res.panel_rects;
@@ -212,20 +241,43 @@ impl AppUi {
                         }
                     });
                 });
-        }
-        self.telemetry_visible = resource_ui_visible;
-        self.telemetry.set_active(resource_ui_visible);
 
+            roi_mgr_action = show_roi_manager_window(
+                ctx,
+                &mut self.roi_manager_open,
+                session,
+                !blocking_overlay,
+            );
+            roi_res_action = show_roi_results_window(
+                ctx,
+                &mut self.roi_results_open,
+                session,
+                !blocking_overlay,
+            );
+            roi_plot_action =
+                show_roi_plot_window(ctx, &mut self.roi_plot, session, !blocking_overlay);
+            if self.roi_interact.plot_hover_world != self.roi_plot.hovered_line_world {
+                self.roi_interact.plot_hover_world = self.roi_plot.hovered_line_world;
+                self.needs_repaint = true;
+            }
+        }
         draw_status_error_toast(ctx, &pal, &mut self.status_error);
 
-        self.apply_ui_actions(gpu, top_action, seg_action, tracks_action, settings_action);
+        self.apply_roi_window_actions(roi_mgr_action, roi_res_action, roi_plot_action);
+        self.apply_ui_actions(gpu, top_action, seg_action, tracks_action);
 
         if self.vr.is_active() {
             return;
         }
 
         let modal_output = if let Some(session) = self.session.as_mut() {
-            show_modals(ctx, &mut self.modals, session, &mut self.status_error)
+            let prev_cfg = session.annotations().measure_config.clone();
+            let out = show_modals(ctx, &mut self.modals, session, &mut self.status_error);
+            if session.annotations().measure_config != prev_cfg {
+                self.config.measure_config = session.annotations().measure_config.clone();
+                self.config.save();
+            }
+            out
         } else {
             return;
         };
@@ -334,6 +386,110 @@ impl AppUi {
                 || continuous_keys
                 || layout_changed;
             self.last_report = report;
+        }
+    }
+
+    fn apply_roi_window_actions(
+        &mut self,
+        mgr: Option<RoiManagerAction>,
+        res: Option<RoiResultsAction>,
+        plot: Option<RoiPlotAction>,
+    ) {
+        if let Some(a) = mgr {
+            match a {
+                RoiManagerAction::ConfirmClearAll => {
+                    self.modals.confirm = Some(crate::modals::ConfirmAction::ClearAllRois);
+                }
+                RoiManagerAction::MeasureActive => {
+                    if let Some(s) = self.session.as_mut()
+                        && s.start_measure_active_roi(false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                RoiManagerAction::MultiMeasure => {
+                    if let Some(s) = self.session.as_mut()
+                        && s.start_measure_all_rois(true, true)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                RoiManagerAction::OpenPlotProfile => {
+                    self.open_line_profile_window();
+                }
+                RoiManagerAction::Error(err) => self.status_error = Some(err),
+            }
+            self.needs_repaint = true;
+        }
+        if let Some(a) = res {
+            match a {
+                RoiResultsAction::ExportCsv => {
+                    let ds = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.manifest().dataset_name.clone())
+                        .unwrap_or_else(|| "mirante4d".to_string());
+                    self.dialogs.save_file_as(
+                        "Export Results CSV",
+                        &["csv"],
+                        self.config.last_directory.as_deref(),
+                        &format!("{ds}_results.csv"),
+                        self.dialog_ch.tx.clone(),
+                        Box::new(crate::dialogs::DialogResult::ExportResultsCsv),
+                    );
+                }
+                RoiResultsAction::PlotOverT => {
+                    if let Some(s) = self.session.as_mut() {
+                        self.roi_plot.mode = crate::roi_plot_ui::RoiPlotMode::TimeSeries;
+                        self.roi_plot.time_series = s.build_time_series_plot(self.roi_plot.metric);
+                        self.roi_plot.open = true;
+                    }
+                }
+                RoiResultsAction::OpenSetMeasurements => {
+                    self.modals.set_measurements_open = true;
+                }
+            }
+            self.needs_repaint = true;
+        }
+        if let Some(plot) = plot {
+            match plot {
+                RoiPlotAction::ExportCsv => {
+                    let ds = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.manifest().dataset_name.clone())
+                        .unwrap_or_else(|| "mirante4d".to_string());
+                    self.dialogs.save_file_as(
+                        "Export Plot CSV",
+                        &["csv"],
+                        self.config.last_directory.as_deref(),
+                        &format!("{ds}_plot.csv"),
+                        self.dialog_ch.tx.clone(),
+                        Box::new(crate::dialogs::DialogResult::ExportPlotCsv),
+                    );
+                }
+            }
+            self.needs_repaint = true;
+        }
+    }
+
+    pub(crate) fn open_line_profile_window(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && matches!(
+                s.annotations().active_roi().map(|a| a.shape),
+                Some(m4d_annotations::RoiShape::Line { .. })
+            )
+        {
+            self.roi_plot.mode = crate::roi_plot_ui::RoiPlotMode::LineProfile;
+            self.roi_plot.open = true;
+            if s.request_active_line_profile() {
+                self.roi_plot.last_live_shape = s.annotations().active_roi().map(|a| a.shape);
+                self.roi_plot.last_live_t = Some(s.displayed_timepoint());
+                self.roi_plot.last_live_ch = Some(s.state().active_channel);
+                self.roi_plot.last_live_all_ch =
+                    s.annotations().measure_config.measure_all_channels;
+            }
+            self.needs_repaint = true;
         }
     }
 }

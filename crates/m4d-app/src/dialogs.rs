@@ -43,6 +43,12 @@ pub enum DialogResult {
         path: Option<PathBuf>,
     },
     SaveTracksSqlite(Option<PathBuf>),
+    LoadRoisSqlite(Option<PathBuf>),
+    SaveRoisSqlite(Option<PathBuf>),
+    ImportFijiRois(Option<PathBuf>),
+    ExportFijiRois(Option<PathBuf>),
+    ExportResultsCsv(Option<PathBuf>),
+    ExportPlotCsv(Option<PathBuf>),
 }
 
 pub trait DialogProvider: Send + Sync {
@@ -65,7 +71,7 @@ pub trait DialogProvider: Send + Sync {
     fn save_file_as(
         &self,
         title: &str,
-        ext: &str,
+        exts: &[&str],
         start_dir: Option<&Path>,
         default_name: &str,
         tx: Sender<DialogResult>,
@@ -74,7 +80,7 @@ pub trait DialogProvider: Send + Sync {
     fn open_file_as(
         &self,
         title: &str,
-        ext: &str,
+        exts: &[&str],
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
         map: DialogMapFn,
@@ -203,21 +209,23 @@ impl DialogProvider for NativeDialogProvider {
     fn save_file_as(
         &self,
         title: &str,
-        ext: &str,
+        exts: &[&str],
         start_dir: Option<&Path>,
         default_name: &str,
         tx: Sender<DialogResult>,
         map: DialogMapFn,
     ) {
         let title = title.to_string();
-        let ext = ext.to_string();
+        let exts: Vec<String> = exts.iter().map(|s| s.to_string()).collect();
+        let label = exts.join("/");
         let dir = start_dir.map(Path::to_path_buf);
         let name = default_name.to_string();
         let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
+            let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
             let mut dialog = rfd::FileDialog::new()
                 .set_title(&title)
-                .add_filter(&ext, &[ext.as_str()])
+                .add_filter(&label, &ext_refs)
                 .set_file_name(&name);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
@@ -230,19 +238,21 @@ impl DialogProvider for NativeDialogProvider {
     fn open_file_as(
         &self,
         title: &str,
-        ext: &str,
+        exts: &[&str],
         start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
         map: DialogMapFn,
     ) {
         let title = title.to_string();
-        let ext = ext.to_string();
+        let exts: Vec<String> = exts.iter().map(|s| s.to_string()).collect();
+        let label = exts.join("/");
         let dir = start_dir.map(Path::to_path_buf);
         let wakeup = self.clone_wakeup();
         std::thread::spawn(move || {
+            let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
             let mut dialog = rfd::FileDialog::new()
                 .set_title(&title)
-                .add_filter(&ext, &[ext.as_str()]);
+                .add_filter(&label, &ext_refs);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }

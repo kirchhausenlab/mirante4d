@@ -1,9 +1,10 @@
 use crate::app::AppUi;
 use crate::close_modal::{UnsavedModalAction, UnsavedTabSummary};
 use crate::tabs::{
-    DuplicateNotice, PendingTabOp, TabConfirmModal, TabConfirmReason, TabContent, TabEntry,
-    canonical_or_raw,
+    DuplicateNotice, PendingTabOp, TabBarAction, TabConfirmModal, TabConfirmReason, TabContent,
+    TabEntry, canonical_or_raw, show_tab_bar,
 };
+use crate::theme::UiPalette;
 use m4d_format::PackageReader;
 use m4d_render::GpuContext;
 use std::path::Path;
@@ -326,6 +327,82 @@ impl AppUi {
         self.close_tab_unchecked(gpu, idx);
     }
 
+    pub fn reorder_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len()
+            || to >= self.tabs.len()
+            || from == to
+            || self.vr.is_active()
+            || self.has_blocking_overlay()
+        {
+            return;
+        }
+        let active_id = self.tabs[self.active_tab].id;
+        let entry = self.tabs.remove(from);
+        self.tabs.insert(to, entry);
+        self.active_tab = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
+        self.needs_repaint = true;
+    }
+
+    pub(crate) fn draw_dataset_tab_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        gpu: &GpuContext,
+        blocking_overlay: bool,
+        pal: &UiPalette,
+        modal_dismissed_esc: &mut bool,
+    ) -> (bool, bool) {
+        let resources = self.resource_view_data(gpu);
+        let theme = self.config.theme;
+        let auto_memory = self.config.auto_memory;
+        let mut tab_out = None;
+        let tab_frame = egui::Frame::new()
+            .fill(pal.background)
+            .inner_margin(egui::Margin::symmetric(8, 2));
+        egui::Panel::top("dataset-tabs")
+            .frame(tab_frame)
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!blocking_overlay, |ui| {
+                    tab_out = Some(show_tab_bar(
+                        ui,
+                        &self.tabs,
+                        self.active_tab,
+                        self.session.as_ref(),
+                        theme,
+                        auto_memory,
+                        &resources,
+                        pal,
+                    ));
+                });
+            });
+        let Some(out) = tab_out else {
+            return (false, false);
+        };
+        if out.popup_state_changed {
+            self.needs_repaint = true;
+        }
+        if out.esc_consumed {
+            *modal_dismissed_esc = true;
+            self.needs_repaint = true;
+        }
+        if let Some((budgets, auto)) = out.updated_budgets {
+            self.apply_memory_budgets(gpu, budgets, auto);
+        }
+        if let Some(act) = out.action {
+            match act {
+                TabBarAction::Select(idx) => self.request_switch_tab(gpu, idx),
+                TabBarAction::Close(idx) => self.request_close_tab(gpu, idx),
+                TabBarAction::NewTab => self.request_new_tab(gpu),
+                TabBarAction::Reorder { from, to } => self.reorder_tab(from, to),
+            }
+        }
+        (out.telemetry_open, out.toggle_theme)
+    }
+
     pub fn request_quit(&mut self) {
         if self.running_dataset_save.is_some() {
             self.needs_repaint = true;
@@ -364,6 +441,13 @@ impl AppUi {
                     self.exit_vr();
                 }
                 self.trigger_save_tracks_sqlite();
+                self.prune_stale_tab_confirm(gpu);
+            }
+            UnsavedModalAction::SaveActiveRois => {
+                if self.vr.is_active() {
+                    self.exit_vr();
+                }
+                self.trigger_save_rois_sqlite();
                 self.prune_stale_tab_confirm(gpu);
             }
             UnsavedModalAction::SwitchToTab(tab_id) => {

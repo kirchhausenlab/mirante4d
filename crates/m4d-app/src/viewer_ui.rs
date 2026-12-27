@@ -1,11 +1,14 @@
 use crate::focus_3d::{clear_focus_3d_drag, handle_focus_3d_input};
 use crate::focus_ui::{clear_focus_2d_drag, handle_focus_2d_input};
 use crate::icons::{Icon, overlay_icon_button};
+use crate::roi_interact_2d::handle_roi_2d_input;
+use crate::roi_interact_3d::handle_roi_3d_input;
+use crate::roi_interact_state::RoiInteractState;
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_input::handle_panel_input;
 use crate::viewer_overlays::draw_panel_overlays;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Vec2};
-use m4d_viewer::{LayoutMode, PanelKind, PanelViewports, ViewerCommand, ViewerSession};
+use m4d_viewer::{ActiveTool, LayoutMode, PanelKind, PanelViewports, ViewerCommand, ViewerSession};
 use std::time::Instant;
 
 pub struct ViewportResult {
@@ -15,14 +18,15 @@ pub struct ViewportResult {
     pub status_error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_viewports(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
+    roi_interact: &mut RoiInteractState,
     tex_ids: [TextureId; 4],
     atlas_slot_capacity: usize,
     max_tex_dim: u32,
     now: Instant,
-    modal_dismissed_esc: bool,
 ) -> ViewportResult {
     let ppp = ui.ctx().pixels_per_point().clamp(0.5, 8.0);
     let mut result = ViewportResult {
@@ -66,6 +70,7 @@ pub fn show_viewports(
                         any_hovered |= draw_panel(
                             ui,
                             session,
+                            roi_interact,
                             kind,
                             tex_ids[kind.index()],
                             [w, h],
@@ -88,6 +93,7 @@ pub fn show_viewports(
             any_hovered |= draw_panel(
                 ui,
                 session,
+                roi_interact,
                 kind,
                 tex_ids[kind.index()],
                 [avail.x.max(80.0), avail.y.max(80.0)],
@@ -111,6 +117,7 @@ pub fn show_viewports(
                     any_hovered |= draw_panel(
                         ui,
                         session,
+                        roi_interact,
                         kind,
                         tex_ids[kind.index()],
                         [w, h],
@@ -124,27 +131,11 @@ pub fn show_viewports(
         }
     }
 
-    let (primary_down, ctrl_held, escape_pressed) = ui.input(|i| {
-        (
-            i.pointer.primary_down(),
-            i.modifiers.ctrl || i.modifiers.command,
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    if session.annotations().active_seg_stroke_panel().is_some() {
-        if escape_pressed && !modal_dismissed_esc {
-            let _ = session.annotations_mut().finish_seg_stroke(true);
-            session.mark_all_dirty();
-        } else if !primary_down || !ctrl_held {
-            if let Err(err) = session.annotations_mut().finish_seg_stroke(false) {
-                result.status_error = Some(format!("Failed to commit stroke: {err}"));
-            }
-            session.mark_all_dirty();
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    if session.annotations().active_seg_stroke_panel().is_some() && !primary_down {
+        if let Err(err) = session.annotations_mut().finish_seg_stroke(false) {
+            result.status_error = Some(format!("Failed to commit stroke: {err}"));
         }
-    }
-    if escape_pressed && !modal_dismissed_esc && session.annotations().drag_track_override.is_some()
-    {
-        session.annotations_mut().drag_track_override = None;
         session.mark_all_dirty();
     }
     if !primary_down {
@@ -162,6 +153,7 @@ pub fn show_viewports(
             session.mark_all_dirty();
         }
     }
+    roi_interact.clear_latches_if_released(primary_down);
 
     if !any_hovered && session.annotations().active_seg_stroke_panel().is_none() {
         session.set_hover(None);
@@ -175,6 +167,7 @@ pub fn show_viewports(
 fn draw_panel(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
+    roi_interact: &mut RoiInteractState,
     kind: PanelKind,
     tex_id: TextureId,
     size: [f32; 2],
@@ -219,11 +212,24 @@ fn draw_panel(
 
     let overlay_consumed = draw_floating_panel_chrome(ui, session, kind, rect);
 
+    let (primary_pressed, ctrl_held) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.modifiers.ctrl || i.modifiers.command,
+        )
+    });
+    let panel_can_press =
+        !overlay_consumed && resp.hovered() && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
+    if panel_can_press && primary_pressed && ctrl_held {
+        roi_interact.ctrl_press_latched = true;
+    }
+
     let focus_consumed = if !overlay_consumed {
         if kind == PanelKind::Volume3D {
             handle_focus_3d_input(
                 ui,
                 session,
+                roi_interact,
                 rect,
                 &resp,
                 [full_w, full_h],
@@ -233,6 +239,7 @@ fn draw_panel(
             handle_focus_2d_input(
                 ui,
                 session,
+                roi_interact,
                 kind,
                 rect,
                 &resp,
@@ -241,20 +248,66 @@ fn draw_panel(
             )
         }
     } else {
-        if !ui.input(|i| i.pointer.primary_down()) || !session.state().focus_roi.editing {
+        if !ui.input(|i| i.pointer.primary_down())
+            || session.state().active_tool != ActiveTool::FocusBox
+        {
             if kind == PanelKind::Volume3D {
-                clear_focus_3d_drag(ui);
+                clear_focus_3d_drag(roi_interact);
             } else {
-                clear_focus_2d_drag(ui, kind);
+                clear_focus_2d_drag(roi_interact, kind);
             }
         }
         false
     };
 
-    if !overlay_consumed && !focus_consumed {
-        handle_panel_input(ui, session, kind, rect, &resp, [full_w, full_h], now);
+    let roi_consumed = if !overlay_consumed && !focus_consumed {
+        if kind == PanelKind::Volume3D {
+            handle_roi_3d_input(
+                ui,
+                session,
+                roi_interact,
+                rect,
+                &resp,
+                [full_w, full_h],
+                now,
+            )
+        } else {
+            handle_roi_2d_input(
+                ui,
+                session,
+                roi_interact,
+                kind,
+                rect,
+                &resp,
+                [full_w, full_h],
+            )
+        }
+    } else {
+        false
+    };
+
+    if !overlay_consumed && !focus_consumed && !roi_consumed {
+        handle_panel_input(
+            ui,
+            session,
+            roi_interact,
+            kind,
+            rect,
+            &resp,
+            [full_w, full_h],
+            now,
+        );
     }
-    draw_panel_overlays(ui, session, kind, rect, [full_w, full_h], &resp, now);
+    draw_panel_overlays(
+        ui,
+        session,
+        roi_interact,
+        kind,
+        rect,
+        [full_w, full_h],
+        &resp,
+        now,
+    );
 
     ui.painter()
         .rect_stroke(rect, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);

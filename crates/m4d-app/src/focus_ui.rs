@@ -1,37 +1,16 @@
 use crate::resource_ui::format_bytes;
+use crate::roi_interact_state::{FocusDrag2d, FocusHandle2d, RoiInteractState};
 use crate::theme::{UiPalette, section_heading};
 use crate::widgets::{segmented_button, show_dual_range_slider};
 use egui::{Color32, CursorIcon, Pos2, Rect, RichText, Stroke, Vec2};
 use glam::DVec3;
 use m4d_format::dataset_physical_extent;
 use m4d_render::{ClipBounds, SlicePlane};
-use m4d_viewer::{PanelKind, ViewerCommand, ViewerSession, project_world_to_slice};
+use m4d_viewer::{ActiveTool, PanelKind, ViewerCommand, ViewerSession, project_world_to_slice};
 
 pub(crate) const FOCUS_COLOR: Color32 = Color32::from_rgb(38, 230, 255);
 pub(crate) const FOCUS_HOVER_COLOR: Color32 = Color32::from_rgb(210, 252, 255);
 const FOCUS_GHOST_COLOR: Color32 = Color32::from_rgba_premultiplied(30, 175, 195, 115);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusHandle2d {
-    Corner { u_max: bool, v_max: bool },
-    EdgeU { is_max: bool },
-    EdgeV { is_max: bool },
-    Interior,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum FocusDrag2d {
-    Handle {
-        handle: FocusHandle2d,
-        start_bounds: ClipBounds,
-        anchor_world: DVec3,
-    },
-    DrawNew {
-        start_u_norm: f64,
-        start_v_norm: f64,
-        n_half: f64,
-    },
-}
 
 pub fn show_focus_section(
     ui: &mut egui::Ui,
@@ -42,12 +21,18 @@ pub fn show_focus_section(
     section_heading(ui, "Focus View");
 
     let focus = session.state().focus_roi;
+    let editing = session.state().active_tool == ActiveTool::FocusBox;
     let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if segmented_button(ui, "Edit ROI", focus.editing, half_w).clicked() {
-            session.dispatch(ViewerCommand::SetFocusRoiEditing(!focus.editing));
+        if segmented_button(ui, "Edit ROI", editing, half_w).clicked() {
+            let next = if editing {
+                ActiveTool::Hand
+            } else {
+                ActiveTool::FocusBox
+            };
+            session.dispatch(ViewerCommand::SetActiveTool(next));
         }
         let focus_lbl = if focus.active { "Exit Focus" } else { "Focus" };
         ui.add_enabled_ui(focus.has_box || focus.active, |ui| {
@@ -157,9 +142,11 @@ pub fn show_focus_section(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_focus_2d_input(
     ui: &egui::Ui,
     session: &mut ViewerSession,
+    roi_interact: &mut RoiInteractState,
     kind: PanelKind,
     rect: Rect,
     resp: &egui::Response,
@@ -167,18 +154,18 @@ pub fn handle_focus_2d_input(
     atlas_slot_capacity: usize,
 ) -> bool {
     let focus = session.state().focus_roi;
-    if !focus.editing || !is_axis_aligned_slice(session) {
-        let drag_id = ui.scope_id().with(("focus_drag_2d", kind));
-        ui.data_mut(|d| d.remove::<FocusDrag2d>(drag_id));
+    if session.state().active_tool != ActiveTool::FocusBox || !is_axis_aligned_slice(session) {
+        if matches!(roi_interact.focus_drag_2d, Some(FocusDrag2d::Handle { kind: k, .. } | FocusDrag2d::DrawNew { kind: k, .. }) if k == kind)
+        {
+            roi_interact.focus_drag_2d = None;
+        }
         return false;
     }
 
-    let drag_id = ui.scope_id().with(("focus_drag_2d", kind));
-    let (primary_down, primary_pressed, shift_held, ctrl_held, latest_pos) = ui.input(|i| {
+    let (primary_down, primary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
         (
             i.pointer.primary_down(),
             i.pointer.primary_pressed(),
-            i.modifiers.shift,
             i.modifiers.ctrl || i.modifiers.command,
             i.pointer.latest_pos(),
         )
@@ -197,13 +184,16 @@ pub fn handle_focus_2d_input(
         plane.pixel_to_world(px, py)
     };
 
-    let active_drag: Option<FocusDrag2d> = ui.data_mut(|d| d.get_temp(drag_id));
-    if let Some(drag) = active_drag {
+    if let Some(drag) = roi_interact.focus_drag_2d {
+        let drag_kind = match drag {
+            FocusDrag2d::Handle { kind: k, .. } | FocusDrag2d::DrawNew { kind: k, .. } => k,
+        };
+        if drag_kind != kind {
+            return false;
+        }
         if !primary_down {
-            ui.data_mut(|d| d.remove::<FocusDrag2d>(drag_id));
-            if focus.active {
-                session.dispatch(ViewerCommand::CommitFocusRoiBounds);
-            }
+            roi_interact.focus_drag_2d = None;
+            session.dispatch(ViewerCommand::CommitFocusRoiBounds);
             return true;
         }
         if let Some(pos) = latest_pos {
@@ -215,6 +205,7 @@ pub fn handle_focus_2d_input(
                     handle,
                     start_bounds,
                     anchor_world,
+                    ..
                 } => {
                     let u_n = (w_arr[u_ax] / ext_arr[u_ax]).clamp(0.0, 1.0);
                     let v_n = (w_arr[v_ax] / ext_arr[v_ax]).clamp(0.0, 1.0);
@@ -269,6 +260,7 @@ pub fn handle_focus_2d_input(
                     start_u_norm,
                     start_v_norm,
                     n_half,
+                    ..
                 } => {
                     let cur_u = (w_arr[u_ax] / ext_arr[u_ax]).clamp(0.0, 1.0);
                     let cur_v = (w_arr[v_ax] / ext_arr[v_ax]).clamp(0.0, 1.0);
@@ -290,20 +282,20 @@ pub fn handle_focus_2d_input(
                     next.max_norm[n_ax] = nhi;
                 }
             }
-            if focus.active {
-                session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(next));
-            } else {
-                session.dispatch(ViewerCommand::SetFocusRoiBounds(next));
-            }
+            session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(next));
         }
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         return true;
     }
 
-    if focus.has_box
-        && !ctrl_held
-        && slice_intersects_focus_box(session, kind, extent, display_bounds)
+    let can_press = !roi_interact.esc_canceled_press
         && resp.hovered()
+        && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
+
+    if focus.has_box
+        && slice_intersects_focus_box(session, kind, extent, display_bounds)
+        && can_press
+        && ctrl_held
         && let Some(pos) = resp.hover_pos()
     {
         let box_rect = focus_rect_on_2d_slice(&plane, rect, vp, extent, display_bounds, u_ax, v_ax);
@@ -314,27 +306,22 @@ pub fn handle_focus_2d_input(
                 FocusHandle2d::Corner { .. } => CursorIcon::ResizeNwSe,
                 FocusHandle2d::Interior => CursorIcon::Grab,
             });
-            if primary_pressed && !shift_held {
+            if primary_pressed {
                 let anchor_world = screen_to_world(pos);
-                ui.data_mut(|d| {
-                    d.insert_temp(
-                        drag_id,
-                        FocusDrag2d::Handle {
-                            handle,
-                            start_bounds: display_bounds,
-                            anchor_world,
-                        },
-                    )
+                roi_interact.focus_drag_2d = Some(FocusDrag2d::Handle {
+                    kind,
+                    handle,
+                    start_bounds: display_bounds,
+                    anchor_world,
                 });
                 return true;
             }
         }
     }
 
-    if (!focus.has_box || shift_held)
-        && !ctrl_held
+    if can_press
+        && ctrl_held
         && primary_pressed
-        && resp.hovered()
         && let Some(pos) = resp.hover_pos()
     {
         let world = screen_to_world(pos);
@@ -342,15 +329,11 @@ pub fn handle_focus_2d_input(
         let start_u_norm = (w_arr[u_ax] / ext_arr[u_ax]).clamp(0.0, 1.0);
         let start_v_norm = (w_arr[v_ax] / ext_arr[v_ax]).clamp(0.0, 1.0);
         let n_half = session.default_focus_half_extent_norm(atlas_slot_capacity)[n_ax];
-        ui.data_mut(|d| {
-            d.insert_temp(
-                drag_id,
-                FocusDrag2d::DrawNew {
-                    start_u_norm,
-                    start_v_norm,
-                    n_half,
-                },
-            )
+        roi_interact.focus_drag_2d = Some(FocusDrag2d::DrawNew {
+            kind,
+            start_u_norm,
+            start_v_norm,
+            n_half,
         });
         return true;
     }
@@ -370,7 +353,7 @@ pub fn draw_focus_2d_overlay(
         return;
     };
     let extent = dataset_physical_extent(session.manifest());
-    let editing = session.state().focus_roi.editing;
+    let editing = session.state().active_tool == ActiveTool::FocusBox;
 
     let stroke_w = if editing { 1.8 } else { 1.3 };
     if !is_axis_aligned_slice(session) {
@@ -638,9 +621,14 @@ fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-pub fn clear_focus_2d_drag(ui: &egui::Ui, kind: PanelKind) {
-    let drag_id = ui.scope_id().with(("focus_drag_2d", kind));
-    ui.data_mut(|d| d.remove::<FocusDrag2d>(drag_id));
+pub fn clear_focus_2d_drag(roi_interact: &mut RoiInteractState, kind: PanelKind) {
+    if matches!(
+        roi_interact.focus_drag_2d,
+        Some(FocusDrag2d::Handle { kind: k, .. } | FocusDrag2d::DrawNew { kind: k, .. })
+            if k == kind
+    ) {
+        roi_interact.focus_drag_2d = None;
+    }
 }
 
 pub(crate) fn shift_axis_bounds(bounds: &mut ClipBounds, axis: usize, delta: f64) {

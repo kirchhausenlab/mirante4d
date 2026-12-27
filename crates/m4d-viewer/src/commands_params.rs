@@ -152,13 +152,17 @@ pub(crate) fn apply_param_command(
         }
         ViewerCommand::SetFocusRoiDraftBounds(bounds) => {
             state.focus_roi.draft_bounds = Some(bounds.clamped());
-            state.focus_roi.has_box = true;
             state.mark_all_dirty();
         }
         ViewerCommand::CommitFocusRoiBounds => {
             if let Some(draft) = state.focus_roi.draft_bounds.take() {
                 state.focus_roi.bounds = draft.clamped();
                 state.focus_roi.has_box = true;
+                state.mark_all_dirty();
+            }
+        }
+        ViewerCommand::CancelFocusRoiDraft => {
+            if state.focus_roi.draft_bounds.take().is_some() {
                 state.mark_all_dirty();
             }
         }
@@ -189,14 +193,16 @@ pub(crate) fn apply_param_command(
             state.focus_roi.show_box = true;
             state.mark_all_dirty();
         }
-        ViewerCommand::SetFocusRoiEditing(editing) => {
-            if state.focus_roi.editing != editing {
-                state.focus_roi.editing = editing;
-                if editing {
-                    state.measurement.active = false;
-                } else if let Some(draft) = state.focus_roi.draft_bounds.take() {
+        ViewerCommand::SetActiveTool(tool) => {
+            if state.active_tool != tool {
+                if state.active_tool == crate::state::ActiveTool::FocusBox
+                    && let Some(draft) = state.focus_roi.draft_bounds.take()
+                {
                     state.focus_roi.bounds = draft.clamped();
+                    state.focus_roi.has_box = true;
                 }
+                state.active_tool = tool;
+                state.bump_tool_epoch();
                 state.mark_all_dirty();
             }
         }
@@ -206,7 +212,10 @@ pub(crate) fn apply_param_command(
                     state.focus_roi.bounds = draft.clamped();
                 }
                 state.focus_roi.active = true;
-                state.focus_roi.editing = false;
+                if state.active_tool == crate::state::ActiveTool::FocusBox {
+                    state.active_tool = crate::state::ActiveTool::Hand;
+                    state.bump_tool_epoch();
+                }
                 let fb = state.focus_roi.bounds.clamped();
                 let bmin = DVec3::new(
                     extent.x * fb.min_norm[0],
@@ -224,11 +233,14 @@ pub(crate) fn apply_param_command(
                 state.mark_all_dirty();
             } else if !active
                 && (state.focus_roi.active
-                    || state.focus_roi.editing
+                    || state.active_tool == crate::state::ActiveTool::FocusBox
                     || state.focus_roi.draft_bounds.is_some())
             {
                 state.focus_roi.active = false;
-                state.focus_roi.editing = false;
+                if state.active_tool == crate::state::ActiveTool::FocusBox {
+                    state.active_tool = crate::state::ActiveTool::Hand;
+                    state.bump_tool_epoch();
+                }
                 state.focus_roi.draft_bounds = None;
                 state.mark_all_dirty();
             }
@@ -249,7 +261,10 @@ pub(crate) fn apply_param_command(
         ViewerCommand::ClearFocusRoi => {
             state.focus_roi.has_box = false;
             state.focus_roi.active = false;
-            state.focus_roi.editing = false;
+            if state.active_tool == crate::state::ActiveTool::FocusBox {
+                state.active_tool = crate::state::ActiveTool::Hand;
+                state.bump_tool_epoch();
+            }
             state.focus_roi.draft_bounds = None;
             state.focus_roi.bounds = ClipBounds::default();
             state.mark_all_dirty();
@@ -353,33 +368,6 @@ pub(crate) fn apply_param_command(
                 state.is_interacting = interacting;
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
-        }
-        ViewerCommand::ToggleMeasurement => {
-            state.measurement.active = !state.measurement.active;
-            if state.measurement.active {
-                state.focus_roi.editing = false;
-                if let Some(draft) = state.focus_roi.draft_bounds.take() {
-                    state.focus_roi.bounds = draft.clamped();
-                }
-            }
-            state.mark_all_dirty();
-        }
-        ViewerCommand::SetMeasurementPoint(pt) => {
-            if !pt.is_finite() {
-                return;
-            }
-            if state.measurement.point_a.is_none() || state.measurement.point_b.is_some() {
-                state.measurement.point_a = Some(pt);
-                state.measurement.point_b = None;
-            } else {
-                state.measurement.point_b = Some(pt);
-            }
-            state.mark_all_dirty();
-        }
-        ViewerCommand::ClearMeasurement => {
-            state.measurement.point_a = None;
-            state.measurement.point_b = None;
-            state.mark_all_dirty();
         }
         ViewerCommand::SetBudgets {
             ram_bytes,

@@ -1,7 +1,7 @@
 use crate::common::{E2eApp, shared_fixtures, shared_gpu};
 use egui::{Key, Modifiers};
 use m4d_render::ClipBounds;
-use m4d_viewer::ViewerCommand;
+use m4d_viewer::{ActiveTool, ViewerCommand};
 use std::time::Duration;
 
 #[test]
@@ -189,7 +189,7 @@ fn issue14_focus_draft_sidebar_commit_dual_slider_start_popup_and_track_pulse_wa
     };
     {
         let s = app.app.session_mut().unwrap();
-        assert!(!s.state().focus_roi.editing);
+        assert_ne!(s.state().active_tool, ActiveTool::FocusBox);
         s.dispatch(ViewerCommand::SetFocusRoiDraftBounds(draft_d));
     }
     app.app.enter_vr(shared_gpu()).unwrap();

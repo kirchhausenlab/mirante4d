@@ -23,4 +23,5 @@ tempfile.workspace = true
 thiserror.workspace = true
 tiff.workspace = true
 uuid.workspace = true
+zip.workspace = true
 zstd.workspace = true

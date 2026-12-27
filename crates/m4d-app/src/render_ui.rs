@@ -1,23 +1,15 @@
 use crate::config::AppConfig;
 use crate::focus_ui::show_focus_section;
-use crate::resource_ui::{ResourceViewData, show_resource_usage_block};
 use crate::theme::{UiPalette, UiSurface, section_heading};
 use crate::widgets::{
     labeled_row, labeled_slider_f32, labeled_slider_u32, segmented_button, show_dual_range_slider,
-    show_iso_light_sphere, show_memory_controls,
+    show_iso_light_sphere,
 };
 use egui::RichText;
 use m4d_format::PhysicalUnit;
 use m4d_render::{Filtering, JitterMode};
 use m4d_viewer::{AxisSnap, BackgroundPreset, PlaybackPreference, ViewerCommand, ViewerSession};
 use std::time::Instant;
-
-pub enum SettingsAction {
-    ApplyBudgets {
-        budgets: m4d_viewer::MemoryBudgets,
-        auto_memory: bool,
-    },
-}
 
 pub fn show_render_tab(
     ui: &mut egui::Ui,
@@ -367,32 +359,6 @@ pub fn show_render_tab(
     if light_ch {
         session.dispatch(ViewerCommand::SetLighting(lighting));
     }
-
-    ui.add_space(6.0);
-    ui.separator();
-    section_heading(ui, "Ruler");
-    let meas = session.state().measurement;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if segmented_button(ui, "Measure", meas.active, half_w).clicked() {
-            session.dispatch(ViewerCommand::ToggleMeasurement);
-        }
-        if segmented_button(ui, "Clear", false, half_w).clicked() {
-            session.dispatch(ViewerCommand::ClearMeasurement);
-        }
-    });
-    if let Some(d_um) = meas.distance_world() {
-        let u = session
-            .state()
-            .effective_physical_unit(session.manifest())
-            .unwrap_or(PhysicalUnit::Micrometer);
-        let scaled = d_um / u.micrometers_per_unit();
-        ui.label(
-            RichText::new(format!("{scaled:.3} {}", u.symbol()))
-                .monospace()
-                .color(pal.text_primary),
-        );
-    }
 }
 
 pub fn show_settings_tab(
@@ -401,10 +367,7 @@ pub fn show_settings_tab(
     config: &mut AppConfig,
     now: Instant,
     surface: UiSurface,
-    resources: Option<&ResourceViewData>,
-) -> Option<SettingsAction> {
-    let mut action = None;
-
+) {
     section_heading(ui, "General");
     if session.manifest().voxel_spacing_micrometers.is_some() {
         let cur_unit = session
@@ -520,25 +483,4 @@ pub fn show_settings_tab(
             }
         });
     }
-
-    if surface == UiSurface::Desktop {
-        ui.add_space(6.0);
-        ui.separator();
-        section_heading(ui, "Memory");
-        let mut budgets = session.state().budgets;
-        let mut auto_memory = config.auto_memory;
-        let detected_vram = resources.and_then(|r| r.detected_vram);
-        if show_memory_controls(ui, &mut budgets, &mut auto_memory, detected_vram) {
-            action = Some(SettingsAction::ApplyBudgets {
-                budgets,
-                auto_memory,
-            });
-        }
-        if let Some(res) = resources {
-            ui.add_space(6.0);
-            show_resource_usage_block(ui, res);
-        }
-    }
-
-    action
 }

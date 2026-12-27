@@ -1,5 +1,4 @@
 pub use crate::camera_state::{OrbitCameraState, SliceGroupState};
-use glam::DVec3;
 use m4d_format::{
     Manifest, PhysicalUnit, auto_contrast_window, os::system_memory, telemetry::GpuMemoryInfo,
 };
@@ -166,16 +165,87 @@ impl BackgroundPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct MeasurementState {
-    pub active: bool,
-    pub point_a: Option<DVec3>,
-    pub point_b: Option<DVec3>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SegToolKind {
+    PaintBrush,
+    PaintFill,
+    ExpandShrink,
+    EraseBrush,
+    EraseFill,
+    PickLabel,
 }
 
-impl MeasurementState {
-    pub fn distance_world(&self) -> Option<f64> {
-        Some(self.point_a?.distance(self.point_b?))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackToolKind {
+    Place,
+    Edit,
+    Erase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoiToolKind {
+    Line,
+    Box,
+    Ellipsoid,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActiveTool {
+    #[default]
+    Hand,
+    Seg(SegToolKind),
+    Track(TrackToolKind),
+    Roi(RoiToolKind),
+    FocusBox,
+}
+
+impl ActiveTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hand => "Hand",
+            Self::Seg(SegToolKind::PaintBrush) => "Brush",
+            Self::Seg(SegToolKind::PaintFill) => "Fill",
+            Self::Seg(SegToolKind::ExpandShrink) => "Expand/Shrink",
+            Self::Seg(SegToolKind::EraseBrush) => "Erase",
+            Self::Seg(SegToolKind::EraseFill) => "Erase Comp",
+            Self::Seg(SegToolKind::PickLabel) => "Pick Label",
+            Self::Track(TrackToolKind::Place) => "Place Track",
+            Self::Track(TrackToolKind::Edit) => "Edit Track",
+            Self::Track(TrackToolKind::Erase) => "Erase Track",
+            Self::Roi(RoiToolKind::Line) => "Line",
+            Self::Roi(RoiToolKind::Box) => "Box",
+            Self::Roi(RoiToolKind::Ellipsoid) => "Ellipse",
+            Self::FocusBox => "Focus Box",
+        }
+    }
+
+    pub fn is_roi(self) -> bool {
+        matches!(self, Self::Roi(_))
+    }
+
+    pub fn is_seg_writable(self) -> bool {
+        matches!(
+            self,
+            Self::Seg(
+                SegToolKind::PaintBrush
+                    | SegToolKind::PaintFill
+                    | SegToolKind::ExpandShrink
+                    | SegToolKind::EraseBrush
+                    | SegToolKind::EraseFill
+            )
+        )
+    }
+
+    pub fn is_label_targeting(self) -> bool {
+        matches!(
+            self,
+            Self::Seg(
+                SegToolKind::EraseBrush
+                    | SegToolKind::EraseFill
+                    | SegToolKind::PickLabel
+                    | SegToolKind::ExpandShrink
+            )
+        )
     }
 }
 
@@ -185,7 +255,6 @@ pub struct FocusRoiState {
     #[serde(skip)]
     pub draft_bounds: Option<ClipBounds>,
     pub has_box: bool,
-    pub editing: bool,
     pub active: bool,
     pub show_box: bool,
 }
@@ -202,7 +271,6 @@ impl Default for FocusRoiState {
             bounds: ClipBounds::default(),
             draft_bounds: None,
             has_box: false,
-            editing: false,
             active: false,
             show_box: true,
         }
@@ -277,7 +345,8 @@ pub struct ViewerState {
     pub background: BackgroundPreset,
     pub camera: OrbitCameraState,
     pub slices: SliceGroupState,
-    pub measurement: MeasurementState,
+    pub active_tool: ActiveTool,
+    pub tool_epoch: u64,
     pub focus_roi: FocusRoiState,
     pub hover: Option<PickResult>,
     pub hover_panel: Option<PanelKind>,
@@ -371,7 +440,8 @@ impl ViewerState {
             background,
             camera: OrbitCameraState::for_manifest(manifest),
             slices,
-            measurement: MeasurementState::default(),
+            active_tool: ActiveTool::Hand,
+            tool_epoch: 0,
             focus_roi: FocusRoiState::default(),
             hover: None,
             hover_panel: None,
@@ -413,8 +483,13 @@ impl ViewerState {
     }
 
     pub fn visible_focus_box(&self) -> Option<ClipBounds> {
-        (self.focus_roi.has_box && (self.focus_roi.show_box || self.focus_roi.editing))
+        ((self.focus_roi.has_box || self.focus_roi.draft_bounds.is_some())
+            && (self.focus_roi.show_box || self.active_tool == ActiveTool::FocusBox))
             .then_some(self.focus_roi.display_bounds())
+    }
+
+    pub fn bump_tool_epoch(&mut self) {
+        self.tool_epoch = self.tool_epoch.wrapping_add(1);
     }
 
     pub fn mark_all_dirty(&mut self) {

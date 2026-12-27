@@ -1,16 +1,21 @@
 use crate::focus_3d::draw_focus_3d_handles;
 use crate::focus_ui::{draw_focus_2d_overlay, is_axis_aligned_slice};
+use crate::roi_interact_state::RoiInteractState;
+use crate::roi_overlay_3d::draw_roi_3d_overlays;
+use crate::roi_overlay_draw::draw_roi_2d_overlays;
 use crate::widgets::srgb_to_color32;
 use egui::{Color32, Pos2, Rect, Stroke};
 use glam::DVec3;
 use m4d_format::dataset_physical_extent;
 use m4d_render::{SlicePlane, compute_scale_bar};
-use m4d_viewer::{ChannelSelection, PanelKind, SegTool, ViewerSession, project_world_to_slice};
+use m4d_viewer::{ActiveTool, PanelKind, SegToolKind, ViewerSession, project_world_to_slice};
 use std::time::Instant;
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_panel_overlays(
     ui: &egui::Ui,
     session: &ViewerSession,
+    roi_interact: &RoiInteractState,
     kind: PanelKind,
     rect: Rect,
     vp: [u32; 2],
@@ -21,12 +26,15 @@ pub fn draw_panel_overlays(
     let state = session.state();
     let unit = state.effective_physical_unit(session.manifest());
 
+    let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+
     if kind == PanelKind::Volume3D {
         if state.show_scale_bar && state.camera.orthographic {
             let um_per_px = (state.camera.ortho_half_height * 2.0) / f64::from(vp[1].max(1));
             draw_scale_bar(&painter, rect, um_per_px, unit);
         }
-        draw_focus_3d_handles(ui, session, rect, vp);
+        draw_focus_3d_handles(&painter, session, roi_interact, rect, vp);
+        draw_roi_3d_overlays(&painter, session, roi_interact, rect, vp, ctrl_held);
         return;
     }
 
@@ -155,20 +163,12 @@ pub fn draw_panel_overlays(
         }
     }
 
-    if let (Some(a), Some(b)) = (state.measurement.point_a, state.measurement.point_b) {
-        let (pa, _) = project_world_to_slice(&plane, a);
-        let (pb, _) = project_world_to_slice(&plane, b);
-        painter.line_segment(
-            [to_screen(pa), to_screen(pb)],
-            Stroke::new(2.0, Color32::from_rgb(255, 230, 60)),
-        );
-    }
+    draw_roi_2d_overlays(&painter, session, roi_interact, kind, rect, vp, ctrl_held);
 
     let brush_cursor_active = resp.hovered()
-        && matches!(state.selection, ChannelSelection::Segmentation(_))
         && matches!(
-            session.annotations().seg_tool,
-            SegTool::PaintBrush | SegTool::EraseBrush
+            state.active_tool,
+            ActiveTool::Seg(SegToolKind::PaintBrush | SegToolKind::EraseBrush)
         );
 
     if brush_cursor_active && let Some(pos) = resp.hover_pos() {

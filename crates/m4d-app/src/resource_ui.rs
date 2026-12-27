@@ -14,13 +14,20 @@ pub struct ResourceViewData {
     pub detected_vram: Option<GpuMemoryInfo>,
 }
 
+pub(crate) fn resources_popup_id() -> egui::Id {
+    egui::Id::unique("app-resources-popover")
+}
+
+pub(crate) fn memory_popup_id() -> egui::Id {
+    egui::Id::unique("app-memory-popover")
+}
+
 pub fn show_resource_popover_button(
     ui: &mut egui::Ui,
-    id_salt: &str,
+    popup_id: egui::Id,
     data: &ResourceViewData,
     size: f32,
 ) -> bool {
-    let popup_id = ui.make_persistent_id(id_salt);
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let resp = icon_button(
         ui,
@@ -30,18 +37,16 @@ pub fn show_resource_popover_button(
         true,
         "System & app resources",
     );
-    let mut shown = false;
     egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            shown = true;
             ui.set_width(276.0);
             section_heading(ui, "Resources");
             ui.add_space(4.0);
             show_resource_usage_block(ui, data);
         });
-    shown
+    egui::Popup::is_id_open(ui.ctx(), popup_id)
 }
 
 pub fn show_resource_usage_block(ui: &mut egui::Ui, data: &ResourceViewData) {

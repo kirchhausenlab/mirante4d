@@ -1,9 +1,10 @@
 use crate::focus_ui::{FOCUS_COLOR, FOCUS_HOVER_COLOR, min_axis_span_norm, shift_axis_bounds};
+use crate::roi_interact_state::{FocusDrag3d, FocusHandle3d, RoiInteractState};
 use egui::{Color32, CursorIcon, Pos2, Rect, Shape, Stroke};
 use glam::{DVec3, Vec4};
 use m4d_format::dataset_physical_extent;
 use m4d_render::{CameraView, ClipBounds};
-use m4d_viewer::{PanelKind, ViewerCommand, ViewerSession};
+use m4d_viewer::{ActiveTool, PanelKind, ViewerCommand, ViewerSession};
 
 const BOX_EDGES: [(usize, usize); 12] = [
     (0, 1),
@@ -89,94 +90,112 @@ const EDGE_AXES: [EdgeAxes; 12] = [
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum FocusHandle3d {
-    Face { axis: usize, is_max: bool },
-    Edge { edge_idx: usize },
-    Center,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum FocusDrag3d {
-    Face {
-        axis: usize,
-        is_max: bool,
-    },
-    Edge {
-        edge_idx: usize,
-        anchor_pt: DVec3,
-        plane_n: DVec3,
-    },
-    Move {
-        start_bounds: ClipBounds,
-        anchor_pt: DVec3,
-        plane_n: DVec3,
-    },
-}
-
-pub fn clear_focus_3d_drag(ui: &egui::Ui) {
-    let drag_id = ui.scope_id().with("focus_drag_3d");
-    let hover_id = ui.scope_id().with("focus_hover_3d");
-    ui.data_mut(|d| {
-        d.remove::<FocusDrag3d>(drag_id);
-        d.remove::<FocusHandle3d>(hover_id);
-    });
+pub fn clear_focus_3d_drag(roi_interact: &mut RoiInteractState) {
+    roi_interact.focus_drag_3d = None;
+    roi_interact.focus_hover_3d = None;
 }
 
 pub fn handle_focus_3d_input(
     ui: &egui::Ui,
     session: &mut ViewerSession,
+    roi_interact: &mut RoiInteractState,
     rect: Rect,
     resp: &egui::Response,
     vp: [u32; 2],
     atlas_slot_capacity: usize,
 ) -> bool {
     let focus = session.state().focus_roi;
-    if !focus.editing {
-        let drag_id = ui.scope_id().with("focus_drag_3d");
-        ui.data_mut(|d| d.remove::<FocusDrag3d>(drag_id));
+    if session.state().active_tool != ActiveTool::FocusBox {
+        roi_interact.focus_drag_3d = None;
+        roi_interact.focus_hover_3d = None;
         return false;
     }
 
-    let drag_id = ui.scope_id().with("focus_drag_3d");
-    let hover_id = ui.scope_id().with("focus_hover_3d");
-    let (primary_down, primary_pressed, shift_held, alt_held, ctrl_held, latest_pos) =
-        ui.input(|i| {
-            (
-                i.pointer.primary_down(),
-                i.pointer.primary_pressed(),
-                i.modifiers.shift,
-                i.modifiers.alt,
-                i.modifiers.ctrl || i.modifiers.command,
-                i.pointer.latest_pos(),
-            )
-        });
+    let (primary_down, primary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.modifiers.ctrl || i.modifiers.command,
+            i.pointer.latest_pos(),
+        )
+    });
 
     let view = session.state().camera.to_camera_view(vp);
     let extent = dataset_physical_extent(session.manifest());
     let dims = session.manifest().dimensions_xyz;
     let display_bounds = focus.display_bounds();
 
-    let active_drag: Option<FocusDrag3d> = ui.data_mut(|d| d.get_temp(drag_id));
-    if let Some(drag) = active_drag {
+    if let Some(drag) = roi_interact.focus_drag_3d {
+        let pos = latest_pos.unwrap_or(rect.center());
         if !primary_down {
-            ui.data_mut(|d| d.remove::<FocusDrag3d>(drag_id));
-            if focus.active {
+            roi_interact.focus_drag_3d = None;
+            if let FocusDrag3d::DrawNew {
+                p0,
+                start_pos,
+                n_half,
+            } = drag
+            {
+                if pos.distance(start_pos) <= 4.0 && !focus.has_box {
+                    session.dispatch(ViewerCommand::PlaceFocusRoiAt {
+                        center_world: p0,
+                        half_extent_norm: n_half,
+                    });
+                } else {
+                    session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                }
+            } else {
                 session.dispatch(ViewerCommand::CommitFocusRoiBounds);
             }
             return true;
         }
-        if let Some(pos) = latest_pos {
-            let px = f64::from((pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32);
-            let py = f64::from((pos.y - rect.top()) / rect.height().max(1.0) * vp[1].max(1) as f32);
-            let (ro_rel, rd_f32) = view.pixel_ray_camera_relative(px, py);
-            let ro = view.eye_world + ro_rel.as_dvec3();
-            let rd = rd_f32.as_dvec3().normalize_or_zero();
-            if let Some(next_bounds) = apply_3d_drag(drag, display_bounds, ro, rd, extent, dims) {
-                if focus.active {
+        match drag {
+            FocusDrag3d::DrawNew { p0, start_pos, .. } => {
+                if pos.distance(start_pos) > 4.0 {
+                    let px = f64::from(
+                        (pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32,
+                    );
+                    let py = f64::from(
+                        (pos.y - rect.top()) / rect.height().max(1.0) * vp[1].max(1) as f32,
+                    );
+                    let pick = session.pick_panel(PanelKind::Volume3D, px, py, vp);
+                    if pick.hit {
+                        let ext_arr = [extent.x.max(1e-9), extent.y.max(1e-9), extent.z.max(1e-9)];
+                        let a = p0.to_array();
+                        let b = pick.world_pos.to_array();
+                        let mut next = ClipBounds {
+                            min_norm: [0.0, 0.0, 0.0],
+                            max_norm: [1.0, 1.0, 1.0],
+                        };
+                        for ax in 0..3 {
+                            let ms = min_axis_span_norm(dims[ax]);
+                            let n0 = (a[ax] / ext_arr[ax]).clamp(0.0, 1.0);
+                            let n1 = (b[ax] / ext_arr[ax]).clamp(0.0, 1.0);
+                            let lo = n0.min(n1);
+                            let hi = n0.max(n1);
+                            if hi - lo >= ms {
+                                next.min_norm[ax] = lo;
+                                next.max_norm[ax] = hi;
+                            } else {
+                                next.min_norm[ax] = lo.clamp(0.0, 1.0 - ms);
+                                next.max_norm[ax] = (next.min_norm[ax] + ms).min(1.0);
+                            }
+                        }
+                        session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(next));
+                    }
+                }
+            }
+            other => {
+                let px =
+                    f64::from((pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32);
+                let py =
+                    f64::from((pos.y - rect.top()) / rect.height().max(1.0) * vp[1].max(1) as f32);
+                let (ro_rel, rd_f32) = view.pixel_ray_camera_relative(px, py);
+                let ro = view.eye_world + ro_rel.as_dvec3();
+                let rd = rd_f32.as_dvec3().normalize_or_zero();
+                if let Some(next_bounds) =
+                    apply_3d_drag(other, display_bounds, ro, rd, extent, dims)
+                {
                     session.dispatch(ViewerCommand::SetFocusRoiDraftBounds(next_bounds));
-                } else {
-                    session.dispatch(ViewerCommand::SetFocusRoiBounds(next_bounds));
                 }
             }
         }
@@ -184,35 +203,29 @@ pub fn handle_focus_3d_input(
         return true;
     }
 
+    let can_press = !roi_interact.esc_canceled_press
+        && resp.hovered()
+        && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
+
     let mut hovered_handle = None;
     if focus.has_box
-        && !ctrl_held
-        && resp.hovered()
+        && can_press
+        && ctrl_held
         && let Some(pos) = resp.hover_pos()
     {
         hovered_handle = hit_test_3d_handles(pos, rect, &view, extent, display_bounds);
     }
-    ui.data_mut(|d| {
-        if let Some(h) = hovered_handle {
-            d.insert_temp(hover_id, h);
-        } else {
-            d.remove::<FocusHandle3d>(hover_id);
-        }
-    });
+    roi_interact.focus_hover_3d = hovered_handle;
 
-    if let Some(h) = hovered_handle
-        && !shift_held
-        && !alt_held
-        && !ctrl_held
-    {
+    if let Some(h) = hovered_handle {
         ui.ctx().set_cursor_icon(match h {
             FocusHandle3d::Center => CursorIcon::Grab,
             _ => CursorIcon::ResizeHorizontal,
         });
-        if primary_pressed && resp.hovered() {
+        if primary_pressed && ctrl_held && can_press {
             let b = display_bounds;
             let drag = match h {
-                FocusHandle3d::Face { axis, is_max } => FocusDrag3d::Face { axis, is_max },
+                FocusHandle3d::Face { axis, is_max } => FocusDrag3d::HandleFace { axis, is_max },
                 FocusHandle3d::Edge { edge_idx } => {
                     let corners = box_corners_world(extent, b);
                     let (i0, i1) = BOX_EDGES[edge_idx];
@@ -223,68 +236,37 @@ pub fn handle_focus_3d_input(
                     } else {
                         -cam_fwd
                     };
-                    FocusDrag3d::Edge {
+                    FocusDrag3d::HandleEdge {
                         edge_idx,
                         anchor_pt: (corners[i0] + corners[i1]) * 0.5,
                         plane_n,
                     }
                 }
-                FocusHandle3d::Center => FocusDrag3d::Move {
+                FocusHandle3d::Center => FocusDrag3d::HandleMove {
                     start_bounds: b,
                     anchor_pt: box_center_world(extent, b),
                     plane_n: -view.forward(),
                 },
             };
-            ui.data_mut(|d| d.insert_temp(drag_id, drag));
+            roi_interact.focus_drag_3d = Some(drag);
             return true;
         }
     }
 
-    if focus.has_box
-        && alt_held
-        && !ctrl_held
-        && !shift_held
+    if can_press
+        && ctrl_held
         && primary_pressed
-        && resp.hovered()
         && let Some(pos) = resp.hover_pos()
-    {
-        let px = f64::from((pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32);
-        let py = f64::from((pos.y - rect.top()) / rect.height().max(1.0) * vp[1].max(1) as f32);
-        let (ro_rel, rd_f32) = view.pixel_ray_camera_relative(px, py);
-        let ro = view.eye_world + ro_rel.as_dvec3();
-        let rd = rd_f32.as_dvec3().normalize_or_zero();
-        let b = display_bounds;
-        let center = box_center_world(extent, b);
-        let plane_n = -view.forward();
-        if let Some(hit) = intersect_ray_plane(ro, rd, center, plane_n) {
-            ui.data_mut(|d| {
-                d.insert_temp(
-                    drag_id,
-                    FocusDrag3d::Move {
-                        start_bounds: b,
-                        anchor_pt: hit,
-                        plane_n,
-                    },
-                )
-            });
-            return true;
-        }
-    }
-
-    if resp.clicked()
-        && (!focus.has_box || shift_held)
-        && !ctrl_held
-        && !alt_held
-        && let Some(pos) = resp.interact_pointer_pos()
     {
         let px = f64::from((pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32);
         let py = f64::from((pos.y - rect.top()) / rect.height().max(1.0) * vp[1].max(1) as f32);
         let pick = session.pick_panel(PanelKind::Volume3D, px, py, vp);
         if pick.hit {
-            let half = session.default_focus_half_extent_norm(atlas_slot_capacity);
-            session.dispatch(ViewerCommand::PlaceFocusRoiAt {
-                center_world: pick.world_pos,
-                half_extent_norm: half,
+            let n_half = session.default_focus_half_extent_norm(atlas_slot_capacity);
+            roi_interact.focus_drag_3d = Some(FocusDrag3d::DrawNew {
+                p0: pick.world_pos,
+                start_pos: pos,
+                n_half,
             });
             return true;
         }
@@ -293,18 +275,22 @@ pub fn handle_focus_3d_input(
     false
 }
 
-pub fn draw_focus_3d_handles(ui: &egui::Ui, session: &ViewerSession, rect: Rect, vp: [u32; 2]) {
+pub fn draw_focus_3d_handles(
+    painter: &egui::Painter,
+    session: &ViewerSession,
+    roi_interact: &RoiInteractState,
+    rect: Rect,
+    vp: [u32; 2],
+) {
     let focus = session.state().focus_roi;
-    if !focus.editing || !focus.has_box {
+    if session.state().active_tool != ActiveTool::FocusBox || !focus.has_box {
         return;
     }
-    let painter = ui.painter_at(rect);
     let view = session.state().camera.to_camera_view(vp);
     let extent = dataset_physical_extent(session.manifest());
     let b = focus.display_bounds();
     let corners = box_corners_world(extent, b);
-    let hover_id = ui.scope_id().with("focus_hover_3d");
-    let hovered: Option<FocusHandle3d> = ui.data_mut(|d| d.get_temp(hover_id));
+    let hovered = roi_interact.focus_hover_3d;
 
     for (edge_idx, (i0, i1)) in BOX_EDGES.into_iter().enumerate() {
         let is_hot = hovered == Some(FocusHandle3d::Edge { edge_idx });
@@ -370,7 +356,7 @@ fn apply_3d_drag(
     let mut next = current.clamped();
     let ext_arr = [extent.x.max(1e-9), extent.y.max(1e-9), extent.z.max(1e-9)];
     match drag {
-        FocusDrag3d::Face { axis, is_max } => {
+        FocusDrag3d::HandleFace { axis, is_max } => {
             let axis_dir = axis_unit_vec(axis);
             let origin = box_center_world(extent, current);
             let s = closest_param_on_line(origin, axis_dir, ro, rd)?;
@@ -384,7 +370,7 @@ fn apply_3d_drag(
             }
             Some(next)
         }
-        FocusDrag3d::Edge {
+        FocusDrag3d::HandleEdge {
             edge_idx,
             anchor_pt,
             plane_n,
@@ -403,7 +389,7 @@ fn apply_3d_drag(
             }
             Some(next)
         }
-        FocusDrag3d::Move {
+        FocusDrag3d::HandleMove {
             start_bounds,
             anchor_pt,
             plane_n,
@@ -416,6 +402,7 @@ fn apply_3d_drag(
             }
             Some(next)
         }
+        FocusDrag3d::DrawNew { .. } => None,
     }
 }
 

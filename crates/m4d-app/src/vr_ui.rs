@@ -1,5 +1,3 @@
-use crate::app::SidebarTab;
-use crate::app_shell::draw_sidebar_tabs;
 use crate::channel_ui::show_channel_panel;
 use crate::channels_bar::show_channels_bar;
 use crate::config::{AppConfig, ThemeMode};
@@ -10,6 +8,7 @@ use crate::theme::{
 };
 use crate::tracks_ui::{TracksUiAction, show_tracks_panel};
 use crate::viewer_bar::TopBarAction;
+use crate::vr_roi_ui::{VrRoiUiAction, draw_vr_rois_tab};
 use crate::widgets::{labeled_row, segmented_button};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use m4d_video_enc::EncoderBackendKind;
@@ -20,26 +19,68 @@ use m4d_vr::{
 };
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrMenuTab {
+    #[default]
+    Channel,
+    Rois,
+    Render,
+    Settings,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VrClearConfirm {
     Seg(u32),
     Tracks(u32),
+    Rois,
 }
 
 fn confirm_matches_state(
     confirm: Option<VrClearConfirm>,
-    tab: SidebarTab,
+    tab: VrMenuTab,
     selection: ChannelSelection,
 ) -> bool {
     match (confirm, tab, selection) {
-        (Some(VrClearConfirm::Seg(id)), SidebarTab::Dynamic, ChannelSelection::Segmentation(c)) => {
+        (Some(VrClearConfirm::Seg(id)), VrMenuTab::Channel, ChannelSelection::Segmentation(c)) => {
             id == c
         }
-        (Some(VrClearConfirm::Tracks(id)), SidebarTab::Dynamic, ChannelSelection::Tracks(c)) => {
+        (Some(VrClearConfirm::Tracks(id)), VrMenuTab::Channel, ChannelSelection::Tracks(c)) => {
             id == c
         }
+        (Some(VrClearConfirm::Rois), VrMenuTab::Rois, _) => true,
         _ => false,
     }
+}
+
+fn draw_vr_menu_tabs(ui: &mut egui::Ui, tab: &mut VrMenuTab, dyn_lbl: &str, pal: &UiPalette) {
+    let items = [
+        (VrMenuTab::Channel, dyn_lbl),
+        (VrMenuTab::Rois, "ROIs"),
+        (VrMenuTab::Render, "Render"),
+        (VrMenuTab::Settings, "Settings"),
+    ];
+    let n = items.len() as f32;
+    let w = ((ui.available_width() - (n - 1.0) * 4.0) / n).max(48.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (t, lbl) in items {
+            let active = *tab == t;
+            let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            }))
+            .fill(if active { pal.highlight } else { pal.control })
+            .stroke(Stroke::new(
+                1.0,
+                if active { pal.indicator } else { pal.border },
+            ))
+            .min_size(Vec2::new(w, 26.0));
+            if ui.add(btn).clicked() {
+                *tab = t;
+            }
+        }
+    });
 }
 
 pub enum VrDesktopAction {
@@ -246,7 +287,7 @@ pub fn draw_vr_in_headset_menu(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     config: &mut AppConfig,
-    tab: &mut SidebarTab,
+    tab: &mut VrMenuTab,
     actions: &mut VrMenuActions,
     now: Instant,
 ) {
@@ -321,9 +362,9 @@ pub fn draw_vr_in_headset_menu(
     }
 
     let prev_tab = *tab;
-    if let Some(top_act) = show_channels_bar(ui, session, UiSurface::Vr) {
+    if let Some(top_act) = show_channels_bar(ui, session, UiSurface::Vr, 0) {
         match top_act {
-            TopBarAction::SelectDynamicTab => *tab = SidebarTab::Dynamic,
+            TopBarAction::SelectDynamicTab => *tab = VrMenuTab::Channel,
             TopBarAction::OpenCopySegModal(ch_id) => {
                 if let Some(name) = session
                     .annotations()
@@ -349,9 +390,9 @@ pub fn draw_vr_in_headset_menu(
         ChannelSelection::Segmentation(_) => "Seg",
         ChannelSelection::Tracks(_) => "Tracks",
     };
-    draw_sidebar_tabs(ui, tab, dyn_lbl, &pal);
-    if prev_tab == SidebarTab::Render
-        && *tab != SidebarTab::Render
+    draw_vr_menu_tabs(ui, tab, dyn_lbl, &pal);
+    if prev_tab == VrMenuTab::Render
+        && *tab != VrMenuTab::Render
         && session.state().focus_roi.draft_bounds.is_some()
     {
         session.dispatch(ViewerCommand::CommitFocusRoiBounds);
@@ -370,6 +411,7 @@ pub fn draw_vr_in_headset_menu(
                 let prompt = match confirm {
                     VrClearConfirm::Seg(_) => "Clear all labels in this channel?",
                     VrClearConfirm::Tracks(_) => "Clear all tracks in this channel?",
+                    VrClearConfirm::Rois => "Clear all unlocked ROIs?",
                 };
                 ui.colored_label(pal.warn, prompt);
                 ui.horizontal(|ui| {
@@ -393,6 +435,12 @@ pub fn draw_vr_in_headset_menu(
                                 ann.drag_track_override = None;
                                 session.mark_all_dirty();
                             }
+                            VrClearConfirm::Rois => {
+                                if let Some(store) = session.annotations_mut().rois_mut() {
+                                    let _ = store.clear_unlocked();
+                                    session.mark_all_dirty();
+                                }
+                            }
                         }
                         pending_clear = None;
                     }
@@ -408,10 +456,12 @@ pub fn draw_vr_in_headset_menu(
         .max_height(ui.available_height().max(80.0))
         .auto_shrink([false, false])
         .show(ui, |ui| match *tab {
-            SidebarTab::Dynamic => match session.state().selection {
+            VrMenuTab::Channel => match session.state().selection {
                 ChannelSelection::Intensity(_) => show_channel_panel(ui, session),
                 ChannelSelection::Segmentation(_) => {
-                    if let Some(seg_act) = show_seg_panel(ui, session) {
+                    let active_drag = session.annotations().has_active_seg_stroke()
+                        || session.annotations().drag_track_override.is_some();
+                    if let Some(seg_act) = show_seg_panel(ui, session, active_drag) {
                         match seg_act {
                             SegUiAction::OpenCopyModal(ch_id) => {
                                 if let Some(name) = session
@@ -432,6 +482,16 @@ pub fn draw_vr_in_headset_menu(
                             SegUiAction::ConfirmClearAll(ch_id) => {
                                 pending_clear = Some(VrClearConfirm::Seg(ch_id));
                             }
+                            SegUiAction::MeasureLabel => {
+                                session.start_measure_seg_labels(false, false);
+                            }
+                            SegUiAction::MeasureAllLabels => {
+                                session.start_measure_seg_labels(true, false);
+                            }
+                            SegUiAction::MeasureOverT => {
+                                session.start_measure_seg_labels(false, true);
+                            }
+                            SegUiAction::Error(_) => {}
                         }
                     }
                 }
@@ -443,7 +503,12 @@ pub fn draw_vr_in_headset_menu(
                     }
                 }
             },
-            SidebarTab::Render => {
+            VrMenuTab::Rois => {
+                if let Some(VrRoiUiAction::ConfirmClearAll) = draw_vr_rois_tab(ui, session, &pal) {
+                    pending_clear = Some(VrClearConfirm::Rois);
+                }
+            }
+            VrMenuTab::Render => {
                 section_heading(ui, "VR Slice");
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -466,7 +531,7 @@ pub fn draw_vr_in_headset_menu(
                 ui.separator();
                 show_render_tab(ui, session, config, UiSurface::Vr, 0);
             }
-            SidebarTab::Settings => {
+            VrMenuTab::Settings => {
                 section_heading(ui, "VR");
                 labeled_row(ui, "Passthrough", |ui| {
                     ui.add_enabled(
@@ -531,7 +596,7 @@ pub fn draw_vr_in_headset_menu(
                     });
                 });
                 ui.separator();
-                let _ = show_settings_tab(ui, session, config, now, UiSurface::Vr, None);
+                show_settings_tab(ui, session, config, now, UiSurface::Vr);
             }
         });
 

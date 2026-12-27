@@ -90,7 +90,7 @@ impl DialogProvider for ScriptedDialogProvider {
     fn save_file_as(
         &self,
         _title: &str,
-        _ext: &str,
+        _exts: &[&str],
         _start_dir: Option<&Path>,
         _default_name: &str,
         tx: Sender<DialogResult>,
@@ -103,7 +103,7 @@ impl DialogProvider for ScriptedDialogProvider {
     fn open_file_as(
         &self,
         _title: &str,
-        _ext: &str,
+        _exts: &[&str],
         _start_dir: Option<&Path>,
         tx: Sender<DialogResult>,
         map: DialogMapFn,

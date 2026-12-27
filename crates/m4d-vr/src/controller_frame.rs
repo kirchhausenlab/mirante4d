@@ -99,7 +99,7 @@ pub(crate) fn render_and_send_stereo(
         },
     );
     if session.state().timepoint != prev_t {
-        act.authoring.cancel_active(session);
+        act.authoring.cancel_all(session);
         act.menu.mark_dirty();
     }
     act.last_volume_lod = res_report.volume_lod;
@@ -158,12 +158,41 @@ pub(crate) fn render_and_send_stereo(
     }
     let frame_tris_l = act.slice.build_frame_triangles(rig, &eye_views[0]);
     let frame_tris_r = act.slice.build_frame_triangles(rig, &eye_views[1]);
-    let (track_lines, track_spheres) = session.annotations().build_track_geometry(
+    let (track_lines, mut track_spheres) = session.annotations().build_track_geometry(
         res_report.displayed_timepoint,
         session.pulse_phase_secs(now),
     );
-    let mut extra_lines = session.overlay_lines_for_3d();
+    let mut extra_lines = session.overlay_lines_for_3d(res_report.displayed_timepoint);
     extra_lines.extend(track_lines);
+    let head_fwd_ds = rig
+        .room_dir_to_dataset(head_rot * DVec3::NEG_Z)
+        .normalize_or(DVec3::NEG_Z);
+    let right_hand = &pose.hands[1];
+    let right_grip = right_hand.connected && right_hand.button(crate::BTN_GRIP);
+    let tip_ds = right_hand
+        .connected
+        .then(|| rig.room_to_dataset(crate::grip_contact_point(right_hand)))
+        .filter(|p| p.is_finite());
+    let roi_overlay_opts = crate::authoring_roi::VrRoiOverlayOptions {
+        right_grip,
+        slice_mode: act.slice.mode(),
+        tip_ds,
+        active_tool: session.state().active_tool,
+        is_drawing_roi: act.authoring.is_drawing_roi(),
+        active_drag_ring: act.authoring.active_drag_ring(),
+        hovered_ring: act.authoring.hovered_roi_ring(),
+    };
+    let (roi_guide_lines, roi_handle_spheres) =
+        crate::authoring_roi::build_vr_roi_handles_and_guides(
+            session,
+            rig,
+            res_report.displayed_timepoint,
+            head_fwd_ds,
+            act.authoring.pending_p0(),
+            &roi_overlay_opts,
+        );
+    extra_lines.extend(roi_guide_lines);
+    track_spheres.extend(roi_handle_spheres);
 
     let encoded = match act.stereo.render_and_encode(
         gpu,

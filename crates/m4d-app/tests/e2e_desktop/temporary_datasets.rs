@@ -94,8 +94,9 @@ fn temporary_setup_defaults_optional_name_over_8_channels_auto_open_and_delete_o
         let rm = app
             .last_accessible
             .iter()
-            .find(|(lbl, _)| lbl == "Remove channel")
+            .filter(|(lbl, _)| lbl == "Remove channel")
             .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
             .expect("Remove channel button");
         app.click_pos(rm.center());
         app.step();
@@ -138,8 +139,7 @@ fn temporary_setup_defaults_optional_name_over_8_channels_auto_open_and_delete_o
     app.settle(15);
     assert!(app.app.active_tab_is_temporary());
 
-    app.click_exact_text("File");
-    app.click_exact_text("Close tab");
+    app.click_accessible("Close temp_embryo");
     app.step();
     assert!(app.app.has_pending_tab_confirm());
     assert!(app.find_exact_text("Temporary dataset").is_some());
@@ -256,8 +256,7 @@ fn unified_close_and_quit_modals_handle_temp_and_annotations_and_dormant_tabs() 
     app.click_exact_text("Add segmentation channel");
     app.step();
 
-    app.click_exact_text("File");
-    app.click_exact_text("Close tab");
+    app.click_accessible("Close temp_a");
     app.step();
     assert!(app.find_exact_text("Unsaved work").is_some());
     assert!(app.find_exact_text("Save dataset...").is_some());

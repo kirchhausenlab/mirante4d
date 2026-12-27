@@ -1,11 +1,7 @@
-use crate::config::{AppConfig, ThemeMode};
+use crate::config::AppConfig;
 use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
-use crate::resource_ui::{
-    ResourceViewData, show_resource_popover_button, show_resource_usage_block,
-};
 use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
-use crate::widgets::show_memory_controls;
 use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use m4d_format::{Manifest, PackageReader, PhysicalUnit};
 use std::path::PathBuf;
@@ -40,72 +36,17 @@ pub enum StartAction {
     RemoveRecent(PathBuf),
     CancelPreview,
     OpenImport,
-    ToggleTheme,
 }
 
 pub fn show_start_screen(
     ui: &mut egui::Ui,
-    config: &mut AppConfig,
+    config: &AppConfig,
     open_dataset: Option<&OpenDatasetState>,
-    settings_open: &mut bool,
     gpu_name: &str,
     status_error: Option<&str>,
-    resources: &ResourceViewData,
-) -> (Option<StartAction>, bool) {
+) -> Option<StartAction> {
     let mut action = None;
-    let mut resource_open = false;
     let pal = UiPalette::from_visuals(ui.visuals());
-
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (theme_icon, theme_tip) = match config.theme {
-                ThemeMode::Dark => (Icon::Sun, "Switch to light theme"),
-                ThemeMode::Light => (Icon::Moon, "Switch to dark theme"),
-            };
-            if icon_button(ui, theme_icon, 28.0, false, true, theme_tip).clicked() {
-                action = Some(StartAction::ToggleTheme);
-            }
-            let settings_popup_id = ui.make_persistent_id("start-memory-settings");
-            let settings_is_open = egui::Popup::is_id_open(ui.ctx(), settings_popup_id);
-            let settings_resp = icon_button(
-                ui,
-                Icon::Settings,
-                28.0,
-                settings_is_open,
-                true,
-                "Memory settings",
-            );
-            let mut settings_shown = false;
-            egui::Popup::from_toggle_button_response(&settings_resp)
-                .id(settings_popup_id)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    settings_shown = true;
-                    let popup_w =
-                        360.0_f32.min((ui.ctx().content_rect().width() - 32.0).max(220.0));
-                    ui.set_width(popup_w);
-                    section_heading(ui, "Memory");
-                    ui.add_space(4.0);
-                    if show_memory_controls(
-                        ui,
-                        &mut config.budgets,
-                        &mut config.auto_memory,
-                        resources.detected_vram,
-                    ) {
-                        config.save();
-                    }
-                    ui.add_space(6.0);
-                    show_resource_usage_block(ui, resources);
-                });
-            *settings_open = settings_shown;
-            if settings_shown {
-                resource_open = true;
-            }
-            if show_resource_popover_button(ui, "start-resources", resources, 28.0) {
-                resource_open = true;
-            }
-        });
-    });
 
     let avail = ui.available_rect_before_wrap();
     let footer_h = 20.0;
@@ -345,7 +286,7 @@ pub fn show_start_screen(
             .on_hover_text(gpu_name);
         },
     );
-    (action, resource_open)
+    action
 }
 
 fn action_card(

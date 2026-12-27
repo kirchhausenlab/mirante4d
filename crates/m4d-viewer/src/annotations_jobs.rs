@@ -22,7 +22,8 @@ fn morph_done_label(op: MorphOp) -> &'static str {
 
 impl AnnotationBridge {
     pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.wakeup = wakeup;
+        self.wakeup = wakeup.clone();
+        self.roi_jobs.set_wakeup(wakeup);
     }
 
     pub fn is_seg_job_running(&self) -> bool {
@@ -76,7 +77,7 @@ impl AnnotationBridge {
         let Some(params) = self.build_fill_params(req) else {
             return false;
         };
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return false;
         };
         let Ok(barrier) = FillLabelBarrier::from_store(seg, &params) else {
@@ -189,7 +190,7 @@ impl AnnotationBridge {
             spacing_um,
             overwrite_others: self.expand_shrink_overwrite_others,
         };
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(false);
         };
         let snapshot = MorphologySnapshot::from_store(seg, &params)?;
@@ -292,7 +293,7 @@ impl AnnotationBridge {
                     self.last_op_summary = Some("Fill canceled".to_string());
                     return false;
                 }
-                let Some(seg) = self.seg.as_mut() else {
+                let Some(seg) = self.seg_write() else {
                     return false;
                 };
                 match apply_connected_region(seg, params, &region) {
@@ -332,7 +333,7 @@ impl AnnotationBridge {
                     self.last_op_summary = Some("Morphology canceled".to_string());
                     return false;
                 }
-                let Some(seg) = self.seg.as_mut() else {
+                let Some(seg) = self.seg_write() else {
                     return false;
                 };
                 match apply_morphology_result(seg, params, &delta) {

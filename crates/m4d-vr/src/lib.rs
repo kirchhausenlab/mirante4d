@@ -1,4 +1,7 @@
 pub mod authoring;
+mod authoring_hover;
+pub mod authoring_roi;
+mod authoring_roi_drag;
 pub mod backend;
 mod controller_frame;
 pub mod input;
@@ -88,7 +91,7 @@ pub(crate) struct ActiveVr {
 
 impl ActiveVr {
     pub(crate) fn reset_interaction_state(&mut self, session: &mut ViewerSession, now: Instant) {
-        self.authoring.cancel_active(session);
+        self.authoring.cancel_all(session);
         self.authoring.reset_input_state();
         if let Some(ref mut rig) = self.rig {
             rig.reset_interaction();
@@ -252,7 +255,7 @@ impl VrController {
     pub fn stop(&mut self, session: Option<&mut ViewerSession>) {
         if let Some(mut act) = self.active.take() {
             if let Some(sess) = session {
-                act.authoring.cancel_active(sess);
+                act.authoring.cancel_all(sess);
             }
             act.backend.send_control(CTRL_DISCONNECT);
         }
@@ -516,6 +519,9 @@ impl VrController {
         let menu_laser_hit = if grabbing { None } else { laser_hit };
         let menu_pointing = menu_laser_hit.is_some();
 
+        if session.poll_pending_measure_job() {
+            act.menu.mark_dirty();
+        }
         let mut actions = VrMenuActions {
             prefs: self.prefs,
             supports_ar: act.client_supports_ar,
@@ -556,7 +562,7 @@ impl VrController {
             rig.fit_in_front_of_head(head_pos, head_rot);
         }
         if rig.placement_seq() != prev_placement_seq {
-            act.authoring.cancel_active(session);
+            act.authoring.cancel_active_preserving_pin(session);
         }
         if actions.slice_mode != act.slice.mode() {
             act.slice.set_mode(actions.slice_mode, rig);
@@ -572,6 +578,15 @@ impl VrController {
             !menu_pointing && !grabbing && !act.authoring.is_editing(),
         );
         let slice_active = was_placing || act.slice.is_placing() || slice_moved;
+        let head_fwd_ds = rig
+            .room_dir_to_dataset(head_rot * DVec3::NEG_Z)
+            .normalize_or(DVec3::NEG_Z);
+        let vr_slice = match act.slice.mode() {
+            VrSliceMode::SliceOnly | VrSliceMode::ClipAndSlice => {
+                Some((act.slice.mode(), act.slice.to_slice_plane(rig)))
+            }
+            VrSliceMode::Off | VrSliceMode::ClipOnly => None,
+        };
         let authoring_outcome = act.authoring.step(
             session,
             &VrAuthoringStepInput {
@@ -581,6 +596,9 @@ impl VrController {
                 shown_timepoint: act.backend.shown_timepoint(),
                 shown_placement_seq: act.backend.shown_placement_seq(),
                 volume_lod: act.last_volume_lod,
+                rig_cancel_latched: rig.is_cancel_latched(),
+                head_fwd_ds,
+                vr_slice,
             },
         );
         let shortcuts_changed = act.input.step(&mut InputStepArgs {
@@ -617,7 +635,7 @@ impl VrController {
             status_changed = true;
         }
         if actions.return_to_desktop {
-            act.authoring.cancel_active(session);
+            act.authoring.cancel_all(session);
             return VrTickOutcome {
                 status_changed: true,
                 return_to_desktop_requested: true,

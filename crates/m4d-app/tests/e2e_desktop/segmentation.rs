@@ -3,7 +3,7 @@ use egui::{Key, Modifiers, Pos2};
 use m4d_annotations::FillScope;
 use m4d_render::ClipBounds;
 use m4d_testkit::packages::build_4d_series_pkg;
-use m4d_viewer::{ChannelSelection, PanelKind, SegTool, ViewerCommand};
+use m4d_viewer::{ActiveTool, ChannelSelection, PanelKind, SegToolKind, ViewerCommand};
 use tempfile::tempdir;
 
 #[test]
@@ -29,8 +29,8 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
     app.click_exact_text("Add segmentation channel");
     app.settle(5);
     assert_eq!(
-        app.app.session().unwrap().annotations().seg_tool,
-        SegTool::PaintBrush
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::Seg(SegToolKind::PaintBrush)
     );
     {
         let ann = app.app.session_mut().unwrap().annotations_mut();
@@ -248,13 +248,10 @@ fn segmentation_3d_disk_brush_clipping_full_footprint_and_erase_fill() {
 
     let ch_id = {
         let s = app.app.session_mut().unwrap();
-        let ch = s.annotations_mut().create_seg_channel("DiskMask").unwrap();
+        let ch = s.create_seg_channel("DiskMask").unwrap();
         s.annotations_mut().brush_3d = false;
         s.annotations_mut().brush_physical = true;
         s.annotations_mut().brush_radius = 2.5;
-        s.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
-            ch.id,
-        )));
         ch.id
     };
     app.settle(5);
@@ -302,7 +299,12 @@ fn segmentation_3d_disk_brush_clipping_full_footprint_and_erase_fill() {
         1
     );
 
-    app.app.session_mut().unwrap().annotations_mut().seg_tool = SegTool::EraseFill;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+            SegToolKind::EraseFill,
+        )));
     app.app.session_mut().unwrap().annotations_mut().fill_scope = FillScope::Volume3D;
     app.ctrl_click(xy_c);
     app.settle(5);
@@ -329,7 +331,9 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
     let ch_id = {
         let s = app.app.session_mut().unwrap();
         let ch = s.annotations_mut().create_seg_channel("FillMask").unwrap();
-        s.annotations_mut().seg_tool = SegTool::PaintFill;
+        s.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+            SegToolKind::PaintFill,
+        )));
         s.annotations_mut().fill_source_channel = Some(0);
         s.annotations_mut().fill_absolute_mode = false;
         s.annotations_mut().fill_tolerance_pct = 5.0;
@@ -401,7 +405,12 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
         .allocate_label(Some("Label 2"))
         .unwrap();
     assert_eq!(lbl2.label_id, 2);
-    app.app.session_mut().unwrap().annotations_mut().seg_tool = SegTool::PickLabel;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+            SegToolKind::PickLabel,
+        )));
     app.step();
     app.move_pointer(q0);
     app.step();
@@ -474,7 +483,9 @@ fn expand_shrink_runs_async_from_apply_and_ignores_background_clicks() {
         s.annotations_mut()
             .paint_at(0, [64.5, 64.5, 32.5], false, None)
             .unwrap();
-        s.annotations_mut().seg_tool = SegTool::ExpandShrink;
+        s.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+            SegToolKind::ExpandShrink,
+        )));
         s.annotations_mut().expand_shrink_voxels = 3;
         s.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
             ch.id,

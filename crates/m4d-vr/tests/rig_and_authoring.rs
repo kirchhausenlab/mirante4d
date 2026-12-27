@@ -10,7 +10,8 @@ use glam::{DQuat, DVec3, Vec3};
 use m4d_testkit::packages::build_vr_2t_pkg;
 use m4d_video_enc::LosslessEncoder;
 use m4d_viewer::{
-    ChannelSelection, MemoryBudgets, SegTool, TrackTool, ViewerCommand, ViewerSession,
+    ActiveTool, ChannelSelection, MemoryBudgets, SegToolKind, TrackToolKind, ViewerCommand,
+    ViewerSession,
 };
 use m4d_vr::{
     BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, ControllerSample, DatasetRig,
@@ -247,7 +248,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
     session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
         seg_ch.id,
     )));
-    session.annotations_mut().seg_tool = SegTool::PaintBrush;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::PaintBrush,
+    )));
     session.annotations_mut().brush_3d = false;
     session.annotations_mut().brush_radius = 2.5;
     let label1 = session.annotations().active_label_id;
@@ -278,6 +281,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
             shown_timepoint: Some(1),
             shown_placement_seq: pseq,
             volume_lod: 0,
+            rig_cancel_latched: rig.is_cancel_latched(),
+            head_fwd_ds: DVec3::NEG_Z,
+            vr_slice: None,
         },
     );
     assert!(stale.hover.is_some() && !stale.is_active_stroke);
@@ -295,6 +301,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
                 shown_timepoint: Some(0),
                 shown_placement_seq: pseq,
                 volume_lod: 0,
+                rig_cancel_latched: rig.is_cancel_latched(),
+                head_fwd_ds: DVec3::NEG_Z,
+                vr_slice: None,
             },
         )
     };
@@ -405,7 +414,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
     );
     let _ = session.annotations_mut().undo_seg();
 
-    session.annotations_mut().seg_tool = SegTool::PaintFill;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::PaintFill,
+    )));
     session.annotations_mut().fill_tolerance_pct = 20.0;
     assert!(
         step_auth(
@@ -438,7 +449,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         left_idle,
         hand_with_tip_at(center_room, 0, [0.0, 0.0]),
     );
-    session.annotations_mut().seg_tool = SegTool::EraseFill;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::EraseFill,
+    )));
     assert!(
         step_auth(
             &mut authoring,
@@ -468,7 +481,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
     session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Tracks(
         track_ch.id,
     )));
-    session.annotations_mut().track_tool = TrackTool::Place;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+        TrackToolKind::Place,
+    )));
     let p1_room = dataset_to_room(&rig, DVec3::new(24.0, 26.0, 28.0));
     let p2_ds = DVec3::new(38.0, 34.0, 22.0);
     let p2_room = dataset_to_room(&rig, p2_ds);
@@ -493,7 +508,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         left_idle,
         hand_with_tip_at(p1_room, 0, [0.0, 0.0]),
     );
-    session.annotations_mut().track_tool = TrackTool::Edit;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+        TrackToolKind::Edit,
+    )));
     step_auth(
         &mut authoring,
         &mut session,
@@ -520,7 +537,9 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         .unwrap();
     assert!(DVec3::new(pts[0].x, pts[0].y, pts[0].z).distance(p2_ds) < 1e-3);
 
-    session.annotations_mut().track_tool = TrackTool::Erase;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+        TrackToolKind::Erase,
+    )));
     step_auth(
         &mut authoring,
         &mut session,

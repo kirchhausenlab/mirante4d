@@ -6,9 +6,7 @@ use crate::playback::{PlaybackController, PlaybackPhase};
 use crate::residency::{ResidencyManager, ResidencyStats};
 use crate::state::{INTERACTIVE_RES_SCALE, MemoryBudgets, PanelKind, ViewerState};
 use m4d_format::{FormatError, Manifest, PackageReader, auto_contrast_window};
-use m4d_render::{
-    HoverAid, OverlayLine, PickResult, pick_slice_voxel_cached, pick_volume_ray_cached,
-};
+use m4d_render::{HoverAid, PickResult, pick_slice_voxel_cached, pick_volume_ray_cached};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -377,6 +375,45 @@ impl ViewerSession {
             ViewerCommand::SetInteracting(false) => {
                 self.motion_3d_until = None;
             }
+            ViewerCommand::SetActiveTool(tool) => {
+                if self.state.active_tool != tool {
+                    let _ = self.annotations.finish_seg_stroke(false);
+                    self.annotations.drag_track_override = None;
+                }
+            }
+            ViewerCommand::SetSelection(sel) => match sel {
+                crate::state::ChannelSelection::Intensity(_) => {
+                    if matches!(
+                        self.state.active_tool,
+                        crate::state::ActiveTool::Seg(_) | crate::state::ActiveTool::Track(_)
+                    ) {
+                        self.state.active_tool = crate::state::ActiveTool::Hand;
+                        self.state.bump_tool_epoch();
+                    }
+                }
+                crate::state::ChannelSelection::Segmentation(id) => {
+                    if matches!(self.state.active_tool, crate::state::ActiveTool::Track(_)) {
+                        self.state.active_tool = crate::state::ActiveTool::Hand;
+                        self.state.bump_tool_epoch();
+                    }
+                    let ro = self
+                        .annotations
+                        .seg_channels()
+                        .iter()
+                        .find(|c| c.id == id)
+                        .is_some_and(|c| c.read_only);
+                    if ro && self.state.active_tool.is_seg_writable() {
+                        self.state.active_tool = crate::state::ActiveTool::Hand;
+                        self.state.bump_tool_epoch();
+                    }
+                }
+                crate::state::ChannelSelection::Tracks(_) => {
+                    if matches!(self.state.active_tool, crate::state::ActiveTool::Seg(_)) {
+                        self.state.active_tool = crate::state::ActiveTool::Hand;
+                        self.state.bump_tool_epoch();
+                    }
+                }
+            },
             _ => {}
         }
         let effects = apply_command(&mut self.state, self.reader.manifest(), cmd);
@@ -420,13 +457,7 @@ impl ViewerSession {
         matches!(
             self.state.selection,
             crate::state::ChannelSelection::Segmentation(_)
-        ) && matches!(
-            self.annotations.seg_tool,
-            crate::annotations::SegTool::EraseBrush
-                | crate::annotations::SegTool::EraseFill
-                | crate::annotations::SegTool::PickLabel
-                | crate::annotations::SegTool::ExpandShrink
-        )
+        ) && self.state.active_tool.is_label_targeting()
     }
 
     pub fn pick_panel(&self, kind: PanelKind, px: f64, py: f64, viewport: [u32; 2]) -> PickResult {
@@ -520,21 +551,6 @@ impl ViewerSession {
             color_srgb,
             tangent_normal: h.surface_normal,
         })
-    }
-
-    pub fn overlay_lines_for_3d(&self) -> Vec<OverlayLine> {
-        let mut lines = Vec::new();
-        if let (Some(a), Some(b)) = (
-            self.state.measurement.point_a,
-            self.state.measurement.point_b,
-        ) {
-            lines.push(OverlayLine {
-                start_world: a,
-                end_world: b,
-                color_srgb: [1.0, 0.9, 0.2],
-            });
-        }
-        lines
     }
 
     pub fn pulse_phase_secs(&self, now: Instant) -> f32 {

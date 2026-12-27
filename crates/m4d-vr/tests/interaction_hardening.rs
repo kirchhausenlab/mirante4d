@@ -3,7 +3,8 @@ use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_testkit::packages::build_vr_2t_pkg;
 use m4d_video_enc::VideoCodec;
 use m4d_viewer::{
-    ChannelSelection, MemoryBudgets, SegTool, TrackTool, ViewerCommand, ViewerSession,
+    ActiveTool, ChannelSelection, MemoryBudgets, SegToolKind, TrackToolKind, ViewerCommand,
+    ViewerSession,
 };
 use m4d_vr::lan::tls::load_or_create_tls_config_in;
 use m4d_vr::{
@@ -155,7 +156,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
     session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Segmentation(
         seg_ch.id,
     )));
-    session.annotations_mut().seg_tool = SegTool::PaintBrush;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::PaintBrush,
+    )));
     session.annotations_mut().brush_radius = 2.0;
 
     let mut rig = DatasetRig::new(session.manifest());
@@ -174,6 +177,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
             shown_timepoint: Some(0),
             shown_placement_seq: pseq,
             volume_lod: 0,
+            rig_cancel_latched: rig.is_cancel_latched(),
+            head_fwd_ds: DVec3::NEG_Z,
+            vr_slice: None,
         },
     );
     assert!(started.is_active_stroke);
@@ -188,6 +194,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
             shown_timepoint: Some(0),
             shown_placement_seq: rig.placement_seq(),
             volume_lod: 0,
+            rig_cancel_latched: rig.is_cancel_latched(),
+            head_fwd_ds: DVec3::NEG_Z,
+            vr_slice: None,
         },
     );
     assert!(!after_recenter.is_active_stroke);
@@ -210,6 +219,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
             shown_timepoint: Some(0),
             shown_placement_seq: rig.placement_seq(),
             volume_lod: 0,
+            rig_cancel_latched: rig.is_cancel_latched(),
+            head_fwd_ds: DVec3::NEG_Z,
+            vr_slice: None,
         },
     );
     let tr_ch = session
@@ -233,7 +245,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
     session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Tracks(
         tr_ch.id,
     )));
-    session.annotations_mut().track_tool = TrackTool::Edit;
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+        TrackToolKind::Edit,
+    )));
     let pt_room = rig.dataset_to_room(orig_pt);
     assert!(
         authoring
@@ -246,6 +260,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
                     shown_timepoint: Some(0),
                     shown_placement_seq: rig.placement_seq(),
                     volume_lod: 0,
+                    rig_cancel_latched: rig.is_cancel_latched(),
+                    head_fwd_ds: DVec3::NEG_Z,
+                    vr_slice: None,
                 },
             )
             .is_active_stroke
@@ -262,6 +279,9 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
                     shown_timepoint: Some(1),
                     shown_placement_seq: rig.placement_seq(),
                     volume_lod: 0,
+                    rig_cancel_latched: rig.is_cancel_latched(),
+                    head_fwd_ds: DVec3::NEG_Z,
+                    vr_slice: None,
                 },
             )
             .is_active_stroke

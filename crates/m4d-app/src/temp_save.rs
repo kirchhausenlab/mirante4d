@@ -164,6 +164,7 @@ impl AppUi {
         if let Some(run) = self.running_dataset_save.as_ref() {
             let mut cancel_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Window::new("Saving dataset")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .min_width(360.0)
@@ -231,6 +232,7 @@ impl AppUi {
         };
 
         egui::Window::new("Save dataset")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .min_width(440.0)

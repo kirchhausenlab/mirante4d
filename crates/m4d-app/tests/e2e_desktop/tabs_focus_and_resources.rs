@@ -4,7 +4,7 @@ use m4d_app::AppConfig;
 use m4d_render::ClipBounds;
 use m4d_testkit::packages::build_4d_2lod_multibrick_pkg;
 use m4d_testkit::sources::write_synthetic_tiff_stack;
-use m4d_viewer::{MemoryBudgets, PanelKind, ViewerCommand};
+use m4d_viewer::{ActiveTool, MemoryBudgets, PanelKind, ViewerCommand};
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -209,10 +209,13 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     app.step();
     app.click_exact_text("Edit ROI");
     app.step();
-    assert!(app.app.session().unwrap().state().focus_roi.editing);
+    assert_eq!(
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::FocusBox
+    );
 
     let vol_center = app.panel_center(PanelKind::Volume3D);
-    app.click_pos(vol_center);
+    app.ctrl_click(vol_center);
     app.step();
     assert!(app.app.session().unwrap().state().focus_roi.has_box);
 
@@ -231,7 +234,7 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     assert!(app.app.session().unwrap().state().focus_roi.active);
     assert_eq!(app.app.session().unwrap().last_published_volume_lod(), 0);
     assert!(app.find_exact_text("Exit Focus").is_some());
-    assert!(app.find_exact_text("Focus 3D").is_some());
+    assert!(app.find_exact_text("Focus 3D").is_none());
     assert!(app.find_exact_text("L0").is_some());
 
     let xy_rect = app.panel_rect(PanelKind::Xy);
@@ -338,10 +341,17 @@ fn resource_monitor_popover_and_settings_toggle_telemetry_on_demand() {
 
     app.click_exact_text("Settings");
     app.step();
+    assert!(!app.app.telemetry_active());
+    assert!(app.find_exact_text("App VRAM").is_none());
+
+    app.click_accessible("Memory settings");
+    app.step();
     assert!(app.app.telemetry_active());
+    assert!(app.find_exact_text("Memory").is_some());
     assert!(app.find_exact_text("App VRAM").is_some());
 
-    app.click_exact_text("Channel");
+    app.click_pos(Pos2::new(20.0, 760.0));
+    app.step();
     app.step();
     assert!(!app.app.telemetry_active());
 }
@@ -410,9 +420,12 @@ fn tab_failure_recovery_pkg_id_dedup_shift_quit_guard_and_modal_escape() {
     app.app
         .session_mut()
         .unwrap()
-        .dispatch(ViewerCommand::SetFocusRoiEditing(true));
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::FocusBox));
     app.step();
-    assert!(app.app.session().unwrap().state().focus_roi.editing);
+    assert_eq!(
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::FocusBox
+    );
 
     app.app.request_new_tab(app.gpu);
     app.step();
@@ -420,7 +433,10 @@ fn tab_failure_recovery_pkg_id_dedup_shift_quit_guard_and_modal_escape() {
     app.key_tap(egui::Key::Escape, Modifiers::NONE);
     app.step();
     assert!(!app.app.has_pending_tab_confirm());
-    assert!(app.app.session().unwrap().state().focus_roi.editing);
+    assert_eq!(
+        app.app.session().unwrap().state().active_tool,
+        ActiveTool::FocusBox
+    );
 
     app.app.request_new_tab(app.gpu);
     app.step();

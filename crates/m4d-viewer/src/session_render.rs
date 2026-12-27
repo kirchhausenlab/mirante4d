@@ -176,6 +176,7 @@ impl ViewerSession {
             self.state.mark_all_dirty();
         }
         let job_finished = job_was_running && !self.annotations.is_seg_job_running();
+        let measure_changed = self.poll_pending_measure_job();
         let desired_seg_2d = pub_report
             .published_slice_lods
             .iter()
@@ -297,7 +298,7 @@ impl ViewerSession {
                 let view = self.state.camera.to_camera_view(target_size);
                 let hover_aid = self.build_hover_aid(displayed_t);
                 if self.state.dirty_panels[vol_idx] {
-                    let mut lines = self.overlay_lines_for_3d();
+                    let mut lines = self.overlay_lines_for_3d(displayed_t);
                     let (track_lines, track_spheres) = self
                         .annotations
                         .build_track_geometry(displayed_t, self.pulse_phase_secs(now));
@@ -365,10 +366,14 @@ impl ViewerSession {
             || (timepoint_advanced && pub_report.displayed_timepoint != self.state.timepoint)
             || any_visible_dirty
             || (show_3d && !panel_held[vol_idx] && self.state.hover_dirty_3d)
-            || job_finished;
+            || job_finished
+            || measure_changed;
 
-        let needs_repaint =
-            immediate_repaint || residency_pending || self.annotations.is_seg_job_running();
+        let needs_repaint = immediate_repaint
+            || residency_pending
+            || self.annotations.is_seg_job_running()
+            || self.annotations.is_measure_running()
+            || self.annotations.is_live_profile_pending();
 
         FrameReport {
             rendered_panels,

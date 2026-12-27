@@ -1,6 +1,6 @@
 use crate::common::{E2eApp, shared_fixtures};
 use egui::{Key, Modifiers, Pos2};
-use m4d_viewer::{LayoutMode, PanelKind, PlaybackPhase, TrackTool, ViewerCommand};
+use m4d_viewer::{ActiveTool, LayoutMode, PanelKind, PlaybackPhase, TrackToolKind, ViewerCommand};
 use std::time::Duration;
 
 #[test]
@@ -29,7 +29,12 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
         .annotations()
         .active_track_id
         .unwrap();
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Place;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Place,
+        )));
     app.step();
 
     let xy_c = app.panel_center(PanelKind::Xy);
@@ -72,7 +77,12 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
         Some(tid)
     );
 
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Edit;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Edit,
+        )));
     app.ctrl_drag(&[xy_c, Pos2::new(xy_c.x + 35.0, xy_c.y - 20.0)]);
     app.settle(5);
     let pts1 = app
@@ -87,7 +97,12 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
     let moved = ((pts1[0].x - orig_pos[0]).powi(2) + (pts1[0].y - orig_pos[1]).powi(2)).sqrt();
     assert!(moved > 1.0);
 
-    app.app.session_mut().unwrap().annotations_mut().track_tool = TrackTool::Erase;
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Erase,
+        )));
     app.ctrl_click(xy_c);
     app.settle(5);
     assert!(
@@ -291,7 +306,18 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
         let mouse_idle = app.find_exact_text("Mouse").expect("Mouse heading");
         let fwd_idle = app.find_accessible("Forward").expect("Forward button");
         let slices_idle = app.find_exact_text("Slices").expect("Slices heading");
-        let vol3d_idle = app.find_exact_text("3D").expect("3D heading");
+        let row1_3d = |a: &E2eApp| -> (egui::Rect, egui::Rect) {
+            let mut hits: Vec<egui::Rect> = a
+                .last_texts
+                .iter()
+                .filter(|(t, r)| t == "3D" && (r.center().y - slices_idle.center().y).abs() < 16.0)
+                .map(|(_, r)| *r)
+                .collect();
+            hits.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert!(hits.len() >= 2, "expected LOD 3D and layout 3D in Row 1");
+            (hits[0], *hits.last().unwrap())
+        };
+        let (vol3d_idle, layout3d_idle) = row1_3d(&app);
 
         let assert_stable = |app: &E2eApp, ctx: &str| {
             let joined = app.all_text_joined();
@@ -305,7 +331,7 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
                 .or_else(|| app.find_accessible("Reverse"))
                 .expect("direction button");
             let s = app.find_exact_text("Slices").expect("Slices");
-            let v = app.find_exact_text("3D").expect("3D");
+            let (v, l3d) = row1_3d(app);
             assert!(
                 (m.left() - mouse_idle.left()).abs() < 0.5,
                 "{ctx} ({win_w}x{win_h}): Mouse shifted {} -> {}",
@@ -327,9 +353,15 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
             );
             assert!(
                 (v.left() - vol3d_idle.left()).abs() < 0.5,
-                "{ctx} ({win_w}x{win_h}): 3D shifted {} -> {}",
+                "{ctx} ({win_w}x{win_h}): LOD 3D shifted {} -> {}",
                 vol3d_idle.left(),
                 v.left()
+            );
+            assert!(
+                (l3d.left() - layout3d_idle.left()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): layout 3D button shifted {} -> {}",
+                layout3d_idle.left(),
+                l3d.left()
             );
         };
 

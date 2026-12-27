@@ -3,6 +3,7 @@
 mod common;
 
 mod lan_hardening;
+mod rois;
 mod session;
 
 use common::E2eApp;

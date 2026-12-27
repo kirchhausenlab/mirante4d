@@ -4,7 +4,7 @@ use crate::label_io::{
     ensure_channel_writable_tx, seed_seg_store_meta,
 };
 use crate::sqlite_util::save_sqlite_atomic;
-use crate::undo::SegUndoHistory;
+use crate::undo::{SegUndoHistory, UndoClock};
 use m4d_format::{BRICK_CORE_DIM, LevelInfo};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,15 @@ impl SegmentationStore {
         dimensions_xyz: [u32; 3],
         levels: Vec<LevelInfo>,
     ) -> Result<Self, AnnotationError> {
+        Self::open_with_clock(db_path, dimensions_xyz, levels, UndoClock::new())
+    }
+
+    pub fn open_with_clock(
+        db_path: &Path,
+        dimensions_xyz: [u32; 3],
+        levels: Vec<LevelInfo>,
+        clock: UndoClock,
+    ) -> Result<Self, AnnotationError> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| AnnotationError::io(parent, e))?;
         }
@@ -78,6 +87,7 @@ impl SegmentationStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS store_meta (
                  key TEXT PRIMARY KEY,
                  value INTEGER NOT NULL
@@ -121,7 +131,11 @@ impl SegmentationStore {
             lru: VecDeque::new(),
             cache_limit_chunks: 256,
             tick: 0,
-            undo: SegUndoHistory::default(),
+            undo: SegUndoHistory::with_clock(
+                crate::undo::DEFAULT_MAX_UNDO_STEPS,
+                crate::undo::DEFAULT_MAX_UNDO_BYTES,
+                clock,
+            ),
             dirty_channels: HashSet::new(),
         })
     }
@@ -152,6 +166,14 @@ impl SegmentationStore {
 
     pub fn set_dirty_channels(&mut self, dirty: HashSet<u32>) {
         self.dirty_channels = dirty;
+    }
+
+    pub fn top_undo_seq(&self) -> Option<u64> {
+        self.undo.top_undo_seq()
+    }
+
+    pub fn top_valid_redo_seq(&self) -> Option<u64> {
+        self.undo.top_valid_redo_seq()
     }
 
     pub fn has_undo_or_redo(&self) -> bool {

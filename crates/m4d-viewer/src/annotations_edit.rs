@@ -63,9 +63,6 @@ impl AnnotationBridge {
         if !erase && !self.is_active_label_valid(ch) {
             return Ok(false);
         }
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(false);
-        };
         let label_id = if erase { 0 } else { self.active_label_id };
         let erase_only = if erase && !self.erase_any_label {
             Some(self.active_label_id)
@@ -82,6 +79,9 @@ impl AnnotationBridge {
             physical_radius: self.brush_physical,
             only_unlabeled: !self.brush_overwrite_others,
             erase_only_label: erase_only,
+        };
+        let Some(seg) = self.seg_write() else {
+            return Ok(false);
         };
         let stroke = ActiveSegStroke::begin(seg, panel, params, voxel)?;
         let changed = !stroke.pending_gpu.is_empty();
@@ -107,7 +107,7 @@ impl AnnotationBridge {
         if stroke.touched_l0.is_empty() {
             return Ok(false);
         }
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(false);
         };
         let step_name = if stroke.params.label_id == 0 {
@@ -145,9 +145,6 @@ impl AnnotationBridge {
         if !erase && !self.is_active_label_valid(ch) {
             return Ok(false);
         }
-        let Some(seg) = self.seg.as_mut() else {
-            return Ok(false);
-        };
         let shape = if self.brush_3d {
             BrushShape::Sphere3D
         } else if let Some(n) = plane_normal {
@@ -161,21 +158,21 @@ impl AnnotationBridge {
         } else {
             None
         };
-        let dirty = apply_brush_stroke(
-            seg,
-            &BrushParams {
-                channel_id: ch,
-                t,
-                label_id,
-                shape,
-                radius_voxels: self.brush_radius,
-                spacing_um: self.manifest.effective_spacing_micrometers(),
-                physical_radius: self.brush_physical,
-                only_unlabeled: !self.brush_overwrite_others,
-                erase_only_label: erase_only,
-            },
-            &[voxel],
-        )?;
+        let params = BrushParams {
+            channel_id: ch,
+            t,
+            label_id,
+            shape,
+            radius_voxels: self.brush_radius,
+            spacing_um: self.manifest.effective_spacing_micrometers(),
+            physical_radius: self.brush_physical,
+            only_unlabeled: !self.brush_overwrite_others,
+            erase_only_label: erase_only,
+        };
+        let Some(seg) = self.seg_write() else {
+            return Ok(false);
+        };
+        let dirty = apply_brush_stroke(seg, &params, &[voxel])?;
         let changed = !dirty.is_empty();
         self.dirty_chunks.extend(dirty);
         Ok(changed)
@@ -260,7 +257,7 @@ impl AnnotationBridge {
         let Some(params) = self.build_fill_params(req) else {
             return Ok(0);
         };
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(0);
         };
         let res = connected_fill(seg, reader, &params)?;
@@ -286,11 +283,12 @@ impl AnnotationBridge {
         let Some(ch) = self.active_seg_channel else {
             return Ok(0);
         };
-        let Some(seg) = self.seg.as_mut() else {
+        let only = (!self.erase_any_label).then_some(self.active_label_id);
+        let fill_scope = self.fill_scope;
+        let Some(seg) = self.seg_write() else {
             return Ok(0);
         };
-        let only = (!self.erase_any_label).then_some(self.active_label_id);
-        let res = erase_connected_component(seg, ch, t, voxel, only, self.fill_scope, None)?;
+        let res = erase_connected_component(seg, ch, t, voxel, only, fill_scope, None)?;
         self.dirty_chunks.extend(res.dirty_chunks);
         self.last_op_summary = Some(format!("Erased {} voxels", res.filled_voxels));
         Ok(res.filled_voxels)
@@ -301,7 +299,7 @@ impl AnnotationBridge {
             return Ok(false);
         }
         self.cancel_pending_seg_job_and_wait();
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(false);
         };
         let dirty = seg.undo()?;
@@ -315,7 +313,7 @@ impl AnnotationBridge {
             return Ok(false);
         }
         self.cancel_pending_seg_job_and_wait();
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(false);
         };
         let dirty = seg.redo()?;
@@ -450,8 +448,7 @@ impl AnnotationBridge {
 
     pub fn save_seg_sqlite(&mut self, dest: &Path) -> Result<(), AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.save_atomic(dest)?;
         seg.mark_all_clean();

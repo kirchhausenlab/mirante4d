@@ -23,6 +23,7 @@ pub struct RecoverableSession {
     pub metadata: SessionMetadata,
     pub has_segmentation: bool,
     pub has_tracks: bool,
+    pub has_rois: bool,
 }
 
 pub struct AnnotationSessionDir {
@@ -163,6 +164,7 @@ impl AnnotationSessionDir {
             }
             let seg_path = dir.join("segmentation.sqlite");
             let tr_path = dir.join("tracks.sqlite");
+            let roi_path = dir.join("rois.sqlite");
             let seg_probe = sqlite_probe_table(
                 &seg_path,
                 "channels",
@@ -173,17 +175,22 @@ impl AnnotationSessionDir {
                 "track_channels",
                 "SELECT EXISTS(SELECT 1 FROM track_channels)",
             );
-            match (seg_probe, track_probe) {
-                (SqliteProbe::HasData, _) | (_, SqliteProbe::HasData) => {
+            let roi_probe =
+                sqlite_probe_table(&roi_path, "rois", "SELECT EXISTS(SELECT 1 FROM rois)");
+            match (seg_probe, track_probe, roi_probe) {
+                (SqliteProbe::HasData, _, _)
+                | (_, SqliteProbe::HasData, _)
+                | (_, _, SqliteProbe::HasData) => {
                     drop(lock);
                     found.push(RecoverableSession {
                         dir,
                         metadata,
                         has_segmentation: seg_probe == SqliteProbe::HasData,
                         has_tracks: track_probe == SqliteProbe::HasData,
+                        has_rois: roi_probe == SqliteProbe::HasData,
                     });
                 }
-                (SqliteProbe::Empty, SqliteProbe::Empty) => {
+                (SqliteProbe::Empty, SqliteProbe::Empty, SqliteProbe::Empty) => {
                     let _ = remove_locked_session_dir(&dir, lock);
                 }
                 _ => {}
@@ -207,6 +214,10 @@ impl AnnotationSessionDir {
 
     pub fn tracks_db_path(&self) -> PathBuf {
         self.dir.join("tracks.sqlite")
+    }
+
+    pub fn rois_db_path(&self) -> PathBuf {
+        self.dir.join("rois.sqlite")
     }
 
     pub fn mark_clean_close(&mut self) {

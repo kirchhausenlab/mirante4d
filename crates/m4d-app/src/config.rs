@@ -1,5 +1,5 @@
 use m4d_render::Filtering;
-use m4d_viewer::{BackgroundPreset, MemoryBudgets};
+use m4d_viewer::{BackgroundPreset, MeasureConfig, MemoryBudgets};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub show_crosshairs: bool,
     #[serde(default = "default_true")]
     pub interactive_motion_scale: bool,
+    #[serde(default)]
+    pub measure_config: MeasureConfig,
     #[serde(skip)]
     config_path: Option<PathBuf>,
 }
@@ -50,6 +52,7 @@ impl Default for AppConfig {
             show_hover_aid: true,
             show_crosshairs: true,
             interactive_motion_scale: true,
+            measure_config: MeasureConfig::default(),
             config_path: None,
         }
     }

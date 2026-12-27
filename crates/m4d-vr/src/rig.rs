@@ -138,6 +138,10 @@ impl DatasetRig {
         self.grab.is_some()
     }
 
+    pub fn is_cancel_latched(&self) -> bool {
+        self.cancel_latched
+    }
+
     pub fn reset_interaction(&mut self) {
         self.grab = None;
         self.cancel_latched = false;

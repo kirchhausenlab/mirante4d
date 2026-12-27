@@ -3,17 +3,44 @@ use crate::dialogs::DialogResult;
 use crate::modals::{
     ConfirmAction, CopySegModal, ExportTiffModal, ImportFromSegModal, ModalOutput, TiffTimeScope,
 };
-use crate::render_ui::SettingsAction;
 use crate::seg_ui::SegUiAction;
 use crate::tracks_ui::TracksUiAction;
 use crate::viewer_bar::TopBarAction;
 use m4d_annotations::TiffExportLayout;
 use m4d_render::GpuContext;
-use m4d_viewer::ChannelSelection;
+use m4d_viewer::{ChannelSelection, MemoryBudgets};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 impl AppUi {
+    pub(crate) fn trigger_save_rois_sqlite(&mut self) {
+        let ds = self
+            .session
+            .as_ref()
+            .map(|s| s.manifest().dataset_name.clone())
+            .unwrap_or_else(|| "mirante4d".to_string());
+        let existing = self
+            .session
+            .as_ref()
+            .and_then(|s| s.annotations().last_rois_save_path().map(PathBuf::from));
+        if let Some(path) = existing {
+            if let Some(session) = self.session.as_mut()
+                && let Err(err) = session.annotations_mut().save_rois_sqlite(&path)
+            {
+                self.status_error = Some(err.to_string());
+            }
+        } else {
+            self.dialogs.save_file_as(
+                "Save ROIs SQLite",
+                &["sqlite"],
+                self.config.last_directory.as_deref(),
+                &format!("{ds}_rois.sqlite"),
+                self.dialog_ch.tx.clone(),
+                Box::new(DialogResult::SaveRoisSqlite),
+            );
+        }
+    }
+
     pub(crate) fn trigger_save_seg_sqlite(&mut self) {
         let ds = self
             .session
@@ -33,7 +60,7 @@ impl AppUi {
         } else {
             self.dialogs.save_file_as(
                 "Save Segmentation SQLite",
-                "sqlite",
+                &["sqlite"],
                 self.config.last_directory.as_deref(),
                 &format!("{ds}_seg.sqlite"),
                 self.dialog_ch.tx.clone(),
@@ -61,12 +88,44 @@ impl AppUi {
         } else {
             self.dialogs.save_file_as(
                 "Save Tracks SQLite",
-                "sqlite",
+                &["sqlite"],
                 self.config.last_directory.as_deref(),
                 &format!("{ds}_tracks.sqlite"),
                 self.dialog_ch.tx.clone(),
                 Box::new(DialogResult::SaveTracksSqlite),
             );
+        }
+    }
+
+    pub(crate) fn apply_memory_budgets(
+        &mut self,
+        gpu: &GpuContext,
+        budgets: MemoryBudgets,
+        auto_memory: bool,
+    ) {
+        self.needs_repaint = true;
+        if let Some(renderer) = self.renderer.as_mut() {
+            match renderer.resize_atlas_budget(gpu, budgets.vram_bytes) {
+                Ok(_) => {
+                    if let Some(session) = self.session.as_mut() {
+                        session.dispatch(m4d_viewer::ViewerCommand::SetBudgets {
+                            ram_bytes: budgets.ram_bytes,
+                            vram_bytes: budgets.vram_bytes,
+                        });
+                        session.mark_all_dirty();
+                    }
+                    self.config.budgets = budgets;
+                    self.config.auto_memory = auto_memory;
+                    self.config.save();
+                }
+                Err(err) => {
+                    self.status_error = Some(format!("Failed to resize VRAM budget: {err}"));
+                }
+            }
+        } else {
+            self.config.budgets = budgets;
+            self.config.auto_memory = auto_memory;
+            self.config.save();
         }
     }
 
@@ -76,13 +135,8 @@ impl AppUi {
         top_action: Option<TopBarAction>,
         seg_action: Option<SegUiAction>,
         tracks_action: Option<TracksUiAction>,
-        settings_action: Option<SettingsAction>,
     ) {
-        if top_action.is_some()
-            || seg_action.is_some()
-            || tracks_action.is_some()
-            || settings_action.is_some()
-        {
+        if top_action.is_some() || seg_action.is_some() || tracks_action.is_some() {
             self.needs_repaint = true;
         }
         let ds = self
@@ -103,20 +157,6 @@ impl AppUi {
 
         if let Some(act) = top_action {
             match act {
-                TopBarAction::NewTab => {
-                    self.request_new_tab(gpu);
-                    return;
-                }
-                TopBarAction::OpenAnother => {
-                    self.dialogs.open_package(
-                        self.config.last_directory.as_deref(),
-                        self.dialog_ch.tx.clone(),
-                    );
-                }
-                TopBarAction::CloseTab => {
-                    self.request_close_tab(gpu, self.active_tab);
-                    return;
-                }
                 TopBarAction::Quit => {
                     self.request_quit();
                 }
@@ -127,18 +167,13 @@ impl AppUi {
                         self.dialog_ch.tx.clone(),
                     );
                 }
-                TopBarAction::ToggleTheme => self.toggle_theme(),
                 TopBarAction::ShowControlsWindow => self.modals.show_controls = true,
                 TopBarAction::ShowAboutWindow => self.modals.show_about = true,
                 TopBarAction::Undo => {
-                    if let Some(session) = self.session.as_mut()
-                        && !session.annotations().has_active_seg_stroke()
+                    if !self.is_active_drag_or_stroke()
+                        && let Some(session) = self.session.as_mut()
                     {
-                        let res = match session.state().selection {
-                            ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks(),
-                            _ => session.annotations_mut().undo_seg(),
-                        };
-                        match res {
+                        match session.annotations_mut().undo_any() {
                             Ok(true) => session.mark_all_dirty(),
                             Ok(false) => {}
                             Err(err) => self.status_error = Some(err.to_string()),
@@ -146,14 +181,10 @@ impl AppUi {
                     }
                 }
                 TopBarAction::Redo => {
-                    if let Some(session) = self.session.as_mut()
-                        && !session.annotations().has_active_seg_stroke()
+                    if !self.is_active_drag_or_stroke()
+                        && let Some(session) = self.session.as_mut()
                     {
-                        let res = match session.state().selection {
-                            ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks(),
-                            _ => session.annotations_mut().redo_seg(),
-                        };
-                        match res {
+                        match session.annotations_mut().redo_any() {
                             Ok(true) => session.mark_all_dirty(),
                             Ok(false) => {}
                             Err(err) => self.status_error = Some(err.to_string()),
@@ -162,7 +193,7 @@ impl AppUi {
                 }
                 TopBarAction::LoadSegSqlite => self.dialogs.open_file_as(
                     "Load Segmentation SQLite",
-                    "sqlite",
+                    &["sqlite"],
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::LoadSegSqlite),
@@ -172,7 +203,7 @@ impl AppUi {
                 }
                 TopBarAction::SaveSegSqliteAs => self.dialogs.save_file_as(
                     "Save Segmentation SQLite",
-                    "sqlite",
+                    &["sqlite"],
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_seg.sqlite"),
                     self.dialog_ch.tx.clone(),
@@ -195,7 +226,7 @@ impl AppUi {
                 }
                 TopBarAction::LoadTracksSqlite => self.dialogs.open_file_as(
                     "Load Tracks SQLite",
-                    "sqlite",
+                    &["sqlite"],
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::LoadTracksSqlite),
@@ -205,7 +236,7 @@ impl AppUi {
                 }
                 TopBarAction::SaveTracksSqliteAs => self.dialogs.save_file_as(
                     "Save Tracks SQLite",
-                    "sqlite",
+                    &["sqlite"],
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_tracks.sqlite"),
                     self.dialog_ch.tx.clone(),
@@ -213,7 +244,7 @@ impl AppUi {
                 ),
                 TopBarAction::ImportTracksCsv => self.dialogs.open_file_as(
                     "Import Tracks CSV",
-                    "csv",
+                    &["csv"],
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::ImportTracksCsv),
@@ -226,7 +257,7 @@ impl AppUi {
                     {
                         self.dialogs.save_file_as(
                             "Export Tracks CSV",
-                            "csv",
+                            &["csv"],
                             self.config.last_directory.as_deref(),
                             &format!("{ds}_tracks.csv"),
                             self.dialog_ch.tx.clone(),
@@ -236,6 +267,112 @@ impl AppUi {
                             }),
                         );
                     }
+                }
+                TopBarAction::LoadRoisSqlite => self.dialogs.open_file_as(
+                    "Load ROIs SQLite",
+                    &["sqlite"],
+                    self.config.last_directory.as_deref(),
+                    self.dialog_ch.tx.clone(),
+                    Box::new(DialogResult::LoadRoisSqlite),
+                ),
+                TopBarAction::SaveRoisSqlite => {
+                    self.trigger_save_rois_sqlite();
+                }
+                TopBarAction::SaveRoisSqliteAs => self.dialogs.save_file_as(
+                    "Save ROIs SQLite",
+                    &["sqlite"],
+                    self.config.last_directory.as_deref(),
+                    &format!("{ds}_rois.sqlite"),
+                    self.dialog_ch.tx.clone(),
+                    Box::new(DialogResult::SaveRoisSqlite),
+                ),
+                TopBarAction::ImportFijiRois => self.dialogs.open_file_as(
+                    "Import Fiji ROIs",
+                    &["roi", "zip"],
+                    self.config.last_directory.as_deref(),
+                    self.dialog_ch.tx.clone(),
+                    Box::new(DialogResult::ImportFijiRois),
+                ),
+                TopBarAction::ExportFijiRois => {
+                    let default_name = if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.annotations().roi_records().len() > 1)
+                    {
+                        format!("{ds}_rois.zip")
+                    } else {
+                        format!("{ds}_roi.roi")
+                    };
+                    self.dialogs.save_file_as(
+                        "Export Fiji ROIs",
+                        &["zip", "roi"],
+                        self.config.last_directory.as_deref(),
+                        &default_name,
+                        self.dialog_ch.tx.clone(),
+                        Box::new(DialogResult::ExportFijiRois),
+                    );
+                }
+                TopBarAction::Measure => {
+                    if let Some(session) = self.session.as_mut() {
+                        let has_active_roi = session.annotations().active_roi().is_some();
+                        let is_seg =
+                            matches!(session.state().selection, ChannelSelection::Segmentation(_));
+                        let started = if has_active_roi {
+                            session.start_measure_active_roi(false)
+                        } else if is_seg {
+                            session.start_measure_seg_labels(false, false)
+                        } else {
+                            session.start_measure_all_rois(false, true)
+                        };
+                        if started {
+                            self.roi_results_open = true;
+                        }
+                    }
+                }
+                TopBarAction::MeasureAll => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_all_rois(false, false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                TopBarAction::MeasureOverT => {
+                    if let Some(session) = self.session.as_mut() {
+                        let started = if session.annotations().active_roi().is_some() {
+                            session.start_measure_active_roi(true)
+                        } else {
+                            session.start_measure_all_rois(true, true)
+                        };
+                        if started {
+                            self.roi_results_open = true;
+                        }
+                    }
+                }
+                TopBarAction::PlotProfile => {
+                    self.open_line_profile_window();
+                }
+                TopBarAction::MeasureSegLabel => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_seg_labels(false, false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                TopBarAction::MeasureAllSegLabels => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_seg_labels(true, false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                TopBarAction::ToggleRoiManager => {
+                    self.roi_manager_open = !self.roi_manager_open;
+                }
+                TopBarAction::ToggleRoiResults => {
+                    self.roi_results_open = !self.roi_results_open;
+                }
+                TopBarAction::OpenSetMeasurements => {
+                    self.modals.set_measurements_open = true;
                 }
                 TopBarAction::OpenCopySegModal(src_id) => {
                     let base = self
@@ -281,6 +418,30 @@ impl AppUi {
                 SegUiAction::ConfirmClearAll(ch_id) => {
                     self.modals.confirm = Some(ConfirmAction::ClearAllSeg(ch_id));
                 }
+                SegUiAction::MeasureLabel => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_seg_labels(false, false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                SegUiAction::MeasureAllLabels => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_seg_labels(true, false)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                SegUiAction::MeasureOverT => {
+                    if let Some(session) = self.session.as_mut()
+                        && session.start_measure_seg_labels(false, true)
+                    {
+                        self.roi_results_open = true;
+                    }
+                }
+                SegUiAction::Error(err) => {
+                    self.status_error = Some(err);
+                }
             }
         }
 
@@ -308,7 +469,7 @@ impl AppUi {
                 }
                 TracksUiAction::ImportCsv => self.dialogs.open_file_as(
                     "Import Tracks CSV",
-                    "csv",
+                    &["csv"],
                     self.config.last_directory.as_deref(),
                     self.dialog_ch.tx.clone(),
                     Box::new(DialogResult::ImportTracksCsv),
@@ -318,31 +479,6 @@ impl AppUi {
                 }
                 TracksUiAction::Error(err) => {
                     self.status_error = Some(err);
-                }
-            }
-        }
-
-        if let Some(SettingsAction::ApplyBudgets {
-            budgets,
-            auto_memory,
-        }) = settings_action
-            && let Some(renderer) = self.renderer.as_mut()
-        {
-            match renderer.resize_atlas_budget(gpu, budgets.vram_bytes) {
-                Ok(_) => {
-                    if let Some(session) = self.session.as_mut() {
-                        session.dispatch(m4d_viewer::ViewerCommand::SetBudgets {
-                            ram_bytes: budgets.ram_bytes,
-                            vram_bytes: budgets.vram_bytes,
-                        });
-                        session.mark_all_dirty();
-                    }
-                    self.config.budgets = budgets;
-                    self.config.auto_memory = auto_memory;
-                    self.config.save();
-                }
-                Err(err) => {
-                    self.status_error = Some(format!("Failed to resize VRAM budget: {err}"));
                 }
             }
         }
@@ -364,7 +500,7 @@ impl AppUi {
             } => {
                 self.dialogs.save_file_as(
                     "Export 16-bit Labels TIFF",
-                    "tif",
+                    &["tif"],
                     self.config.last_directory.as_deref(),
                     &format!("{ds}_labels.tif"),
                     self.dialog_ch.tx.clone(),

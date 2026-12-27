@@ -6,7 +6,9 @@ use crate::menu::{LaserHit, MenuQuadPose, VR_MENU_SIZE_M};
 use crate::rig::{DatasetRig, grip_contact_point, hand_rotation};
 use crate::slice::{VrSliceMode, VrSliceRig};
 use glam::{DVec3, Vec3};
-use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
+use m4d_viewer::{
+    ActiveTool, ChannelSelection, DEFAULT_ACTIVE_ROI_COLOR, ViewerCommand, ViewerSession,
+};
 use std::time::{Duration, Instant};
 
 const STICK_STEP_DEADZONE: f32 = 0.55;
@@ -160,11 +162,7 @@ fn cycle_active_label(session: &mut ViewerSession, step: isize) -> bool {
 }
 
 fn apply_undo(session: &mut ViewerSession) -> bool {
-    let changed = match session.state().selection {
-        ChannelSelection::Segmentation(_) => session.annotations_mut().undo_seg().unwrap_or(false),
-        ChannelSelection::Tracks(_) => session.annotations_mut().undo_tracks().unwrap_or(false),
-        ChannelSelection::Intensity(_) => false,
-    };
+    let changed = session.annotations_mut().undo_any().unwrap_or(false);
     if changed {
         session.mark_all_dirty();
     }
@@ -172,11 +170,7 @@ fn apply_undo(session: &mut ViewerSession) -> bool {
 }
 
 fn apply_redo(session: &mut ViewerSession) -> bool {
-    let changed = match session.state().selection {
-        ChannelSelection::Segmentation(_) => session.annotations_mut().redo_seg().unwrap_or(false),
-        ChannelSelection::Tracks(_) => session.annotations_mut().redo_tracks().unwrap_or(false),
-        ChannelSelection::Intensity(_) => false,
-    };
+    let changed = session.annotations_mut().redo_any().unwrap_or(false);
     if changed {
         session.mark_all_dirty();
     }
@@ -195,6 +189,11 @@ pub struct SceneOverlayInput<'a> {
 }
 
 pub fn active_annotation_color_srgb(session: &ViewerSession) -> Option<[f32; 3]> {
+    match session.state().active_tool {
+        ActiveTool::Roi(_) => return Some(DEFAULT_ACTIVE_ROI_COLOR),
+        ActiveTool::FocusBox => return None,
+        ActiveTool::Hand | ActiveTool::Seg(_) | ActiveTool::Track(_) => {}
+    }
     let ann = session.annotations();
     match session.state().selection {
         ChannelSelection::Segmentation(ch_id) => {

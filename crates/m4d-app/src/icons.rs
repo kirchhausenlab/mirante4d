@@ -1,6 +1,6 @@
 use crate::theme::UiPalette;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -34,6 +34,8 @@ pub enum Icon {
     Plus,
     Close,
     Temp,
+    ChevronLeft,
+    ChevronRight,
 }
 
 pub fn icon_button(
@@ -227,36 +229,69 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     match icon {
         Icon::Sun => {
             let c = rect.center();
-            let r = rect.width().min(rect.height()) * 0.22;
-            painter.circle_stroke(c, r, stroke);
-            let r0 = rect.width().min(rect.height()) * 0.35;
-            let r1 = rect.width().min(rect.height()) * 0.48;
+            let d = rect.width().min(rect.height()) * 1.10;
+            let sun_s = (d * 0.095).clamp(1.3, 1.8);
+            let sun_stroke = Stroke::new(sun_s, color);
+            painter.circle_stroke(c, 0.215 * d, sun_stroke);
+            let r0 = 0.36 * d;
+            let r1 = 0.50 * d;
             for i in 0..8 {
                 let a = (i as f32 / 8.0) * TAU;
                 let dir = Vec2::new(a.cos(), a.sin());
-                painter.line_segment([c + dir * r0, c + dir * r1], stroke);
+                painter.line_segment([c + dir * r0, c + dir * r1], sun_stroke);
             }
         }
         Icon::Moon => {
             let c = rect.center();
-            let r = rect.width().min(rect.height()) * 0.40;
-            let mut pts = Vec::with_capacity(20);
-            for i in 0..=16 {
-                let a =
-                    -0.35 * std::f32::consts::PI + (i as f32 / 16.0) * 1.45 * std::f32::consts::PI;
-                pts.push(Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r));
+            let d = rect.width().min(rect.height());
+            let o1 = c;
+            let r1 = 0.44 * d;
+            let o2 = c + Vec2::new(0.28 * d, -0.24 * d);
+            let r2 = 0.36 * d;
+            let delta = o2 - o1;
+            let dist = delta.length();
+            if dist > 1e-4 {
+                let u = delta / dist;
+                let v = Vec2::new(-u.y, u.x);
+                let a = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist);
+                let h = (r1 * r1 - a * a).max(0.0).sqrt();
+                let mid = o1 + u * a;
+                let p1 = mid + v * h;
+                let p2 = mid - v * h;
+
+                let a1_start = (p1 - o1).y.atan2((p1 - o1).x);
+                let a1_end = (p2 - o1).y.atan2((p2 - o1).x);
+                let sweep1 = (a1_end - a1_start).rem_euclid(TAU);
+                let mut outer_pts = Vec::with_capacity(21);
+                for i in 0..=20 {
+                    if i == 0 {
+                        outer_pts.push(p1);
+                    } else if i == 20 {
+                        outer_pts.push(p2);
+                    } else {
+                        let ang = a1_start + (i as f32 / 20.0) * sweep1;
+                        outer_pts.push(Pos2::new(o1.x + ang.cos() * r1, o1.y + ang.sin() * r1));
+                    }
+                }
+
+                let a2_start = (p2 - o2).y.atan2((p2 - o2).x);
+                let a2_end = (p1 - o2).y.atan2((p1 - o2).x);
+                let sweep2 = ((a2_end - a2_start + PI).rem_euclid(TAU)) - PI;
+                let mut inner_pts = Vec::with_capacity(15);
+                for i in 0..=14 {
+                    if i == 0 {
+                        inner_pts.push(p2);
+                    } else if i == 14 {
+                        inner_pts.push(p1);
+                    } else {
+                        let ang = a2_start + (i as f32 / 14.0) * sweep2;
+                        inner_pts.push(Pos2::new(o2.x + ang.cos() * r2, o2.y + ang.sin() * r2));
+                    }
+                }
+
+                painter.add(Shape::line(outer_pts, stroke));
+                painter.add(Shape::line(inner_pts, stroke));
             }
-            let c2 = Pos2::new(c.x + r * 0.45, c.y - r * 0.32);
-            let r2 = r * 0.78;
-            for i in (0..=10).rev() {
-                let a =
-                    0.40 * std::f32::consts::PI + (i as f32 / 10.0) * 0.85 * std::f32::consts::PI;
-                pts.push(Pos2::new(c2.x + a.cos() * r2, c2.y + a.sin() * r2));
-            }
-            if let Some(&first) = pts.first() {
-                pts.push(first);
-            }
-            painter.add(Shape::line(pts, stroke));
         }
         Icon::SkipBack => {
             painter.line_segment([p(0.22, 0.18), p(0.22, 0.82)], stroke);
@@ -557,6 +592,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.22, 0.84), p(0.78, 0.84)], stroke);
             painter.line_segment([p(0.28, 0.16), p(0.72, 0.84)], stroke);
             painter.line_segment([p(0.72, 0.16), p(0.28, 0.84)], stroke);
+        }
+        Icon::ChevronLeft => {
+            painter.add(Shape::line(
+                vec![p(0.64, 0.18), p(0.32, 0.50), p(0.64, 0.82)],
+                stroke,
+            ));
+        }
+        Icon::ChevronRight => {
+            painter.add(Shape::line(
+                vec![p(0.36, 0.18), p(0.68, 0.50), p(0.36, 0.82)],
+                stroke,
+            ));
         }
     }
 }

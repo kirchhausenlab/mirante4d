@@ -1,13 +1,19 @@
+use crate::roi_interact_2d::{hits_active_roi_2d, pick_roi_2d};
+use crate::roi_interact_3d::{hits_active_roi_3d, pick_roi_3d};
+use crate::roi_interact_state::RoiInteractState;
 use egui::Rect;
 use m4d_format::physical_to_voxel;
 use m4d_viewer::{
-    ChannelSelection, FillSeedRequest, PanelKind, SegTool, TrackTool, ViewerCommand, ViewerSession,
+    ActiveTool, ChannelSelection, FillSeedRequest, PanelKind, SegToolKind, TrackToolKind,
+    ViewerCommand, ViewerSession,
 };
 use std::time::Instant;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_panel_input(
     ui: &egui::Ui,
     session: &mut ViewerSession,
+    roi_interact: &mut RoiInteractState,
     kind: PanelKind,
     rect: Rect,
     resp: &egui::Response,
@@ -27,6 +33,7 @@ pub(crate) fn handle_panel_input(
         primary_pressed,
         primary_down,
         latest_pos,
+        press_origin,
     ) = ui.input(|i| {
         let mut w_px = 0.0f32;
         let mut raw_y = 0.0f32;
@@ -56,9 +63,11 @@ pub(crate) fn handle_panel_input(
             i.pointer.primary_pressed(),
             i.pointer.primary_down(),
             i.pointer.latest_pos(),
+            i.pointer.press_origin(),
         )
     });
     let ctrl_held = modifiers.ctrl || modifiers.command;
+    let can_start_pointer = resp.hovered() && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
 
     let stroke_on_this_panel = session.annotations().active_seg_stroke_panel() == Some(kind);
     let epoch_id = ui.scope_id().with(("hover_epoch", kind));
@@ -124,19 +133,62 @@ pub(crate) fn handle_panel_input(
         }
     }
 
-    if resp.clicked()
+    let bare_click_ok = resp.clicked()
         && !ctrl_held
+        && !roi_interact.ctrl_press_latched
+        && !roi_interact.esc_canceled_press
+        && !roi_interact.has_pending_p0();
+    if bare_click_ok
         && let Some(pos) = resp.interact_pointer_pos()
+        && press_origin.is_none_or(|orig| orig.distance(pos) <= 3.0)
     {
         let px = f64::from(pos.x - rect.left());
         let py = f64::from(pos.y - rect.top());
-        if session.state().measurement.active {
-            let pick = session.pick_panel(kind, px, py, vp);
-            if pick.hit {
-                session.dispatch(ViewerCommand::SetMeasurementPoint(pick.world_pos));
+        let active_tool = session.state().active_tool;
+        let roi_priority = matches!(active_tool, ActiveTool::Hand | ActiveTool::Roi(_));
+        let cur_t = session.displayed_timepoint();
+
+        if roi_priority {
+            let hit_active = if kind.is_slice() {
+                hits_active_roi_2d(session, kind, rect, vp, pos)
+            } else {
+                hits_active_roi_3d(session, rect, vp, pos)
+            };
+            let picked_roi = if kind.is_slice() {
+                pick_roi_2d(session, kind, rect, vp, pos)
+            } else {
+                pick_roi_3d(session, rect, vp, pos)
+            };
+            if let Some(rid) = picked_roi {
+                if !hit_active {
+                    session.select_saved_roi(rid, false);
+                }
+            } else if !hit_active {
+                let picked_tr = if kind.is_slice() {
+                    let plane = session.state().slices.to_slice_plane(kind, vp);
+                    session.annotations().pick_track_2d(&plane, px, py, cur_t)
+                } else {
+                    let view = session.state().camera.to_camera_view(vp);
+                    session.annotations().pick_track_3d(&view, px, py, cur_t)
+                };
+                if let Some((ch_id, tid)) = picked_tr {
+                    if session
+                        .annotations()
+                        .active_roi()
+                        .is_some_and(|a| a.linked_saved_id.is_none())
+                    {
+                        session.annotations_mut().dismiss_active_roi();
+                    }
+                    session.annotations_mut().active_track_channel = Some(ch_id);
+                    session.annotations_mut().active_track_id = Some(tid);
+                    session.dispatch(ViewerCommand::SetSelection(ChannelSelection::Tracks(ch_id)));
+                    session.mark_all_dirty();
+                } else if session.annotations().active_roi().is_some() {
+                    session.annotations_mut().dismiss_active_roi();
+                    session.mark_all_dirty();
+                }
             }
         } else {
-            let cur_t = session.displayed_timepoint();
             let picked_tr = if kind.is_slice() {
                 let plane = session.state().slices.to_slice_plane(kind, vp);
                 session.annotations().pick_track_2d(&plane, px, py, cur_t)
@@ -154,7 +206,7 @@ pub(crate) fn handle_panel_input(
     }
 
     let stroke_plane_id = ui.scope_id().with("seg_stroke_3d_plane");
-    if stroke_on_this_panel && primary_down && ctrl_held {
+    if stroke_on_this_panel && primary_down {
         if let Some(pos) = resp
             .hover_pos()
             .or(resp.interact_pointer_pos())
@@ -203,7 +255,8 @@ pub(crate) fn handle_panel_input(
                 }
             }
         }
-    } else if ctrl_held && primary_pressed && resp.hovered() {
+    } else if ctrl_held && primary_pressed && can_start_pointer && !roi_interact.esc_canceled_press
+    {
         if let Some(pos) = resp
             .hover_pos()
             .or(resp.interact_pointer_pos())
@@ -222,27 +275,17 @@ pub(crate) fn handle_panel_input(
                 session.set_hover_on_panel(Some(kind), Some(pick));
             }
         }
-    } else if (ctrl_held || session.annotations().drag_track_override.is_some())
+    } else if let Some((tid, drag_t, _)) = session.annotations().drag_track_override
         && primary_down
         && resp.dragged()
         && let ChannelSelection::Tracks(ch_id) = session.state().selection
-        && session.annotations().track_tool == TrackTool::Edit
+        && session.state().active_tool == ActiveTool::Track(TrackToolKind::Edit)
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let px = f64::from(pos.x - rect.left());
         let py = f64::from(pos.y - rect.top());
         let pick = session.pick_panel(kind, px, py, vp);
         if pick.hit
-            && let Some((tid, drag_t)) = session
-                .annotations()
-                .drag_track_override
-                .map(|(tid, t, _)| (tid, t))
-                .or_else(|| {
-                    session
-                        .annotations()
-                        .active_track_id
-                        .map(|tid| (tid, session.displayed_timepoint()))
-                })
             && session
                 .annotations()
                 .track_record(tid)
@@ -268,6 +311,8 @@ pub(crate) fn handle_panel_input(
     ];
     if resp.dragged_by(egui::PointerButton::Primary)
         && !ctrl_held
+        && !roi_interact.ctrl_press_latched
+        && !roi_interact.esc_canceled_press
         && !stroke_on_this_panel
         && session.annotations().drag_track_override.is_none()
     {
@@ -314,7 +359,7 @@ pub(crate) fn handle_panel_input(
         session.dispatch(ViewerCommand::SetInteracting(false));
     }
 
-    if resp.hovered() {
+    if can_start_pointer {
         let zoom_factor = if (pinch_zoom - 1.0).abs() > 1e-4 {
             Some(1.0 / f64::from(pinch_zoom))
         } else if (kind == PanelKind::Volume3D || ctrl_held) && wheel_px.abs() > 0.1 {
@@ -361,9 +406,10 @@ fn execute_active_tool_press(
         (pick.voxel_pos.y.floor() as i64).clamp(0, i64::from(dims[1].saturating_sub(1))) as u32,
         (pick.voxel_pos.z.floor() as i64).clamp(0, i64::from(dims[2].saturating_sub(1))) as u32,
     ];
-    match session.state().selection {
-        ChannelSelection::Segmentation(_) => {
-            let tool = session.annotations().seg_tool;
+    match session.state().active_tool {
+        ActiveTool::Seg(tool)
+            if matches!(session.state().selection, ChannelSelection::Segmentation(_)) =>
+        {
             let slice_rot = session.state().slices.rotation;
             let sp = session.manifest().effective_spacing_micrometers();
             let world_normal = if kind.is_slice() {
@@ -380,9 +426,8 @@ fn execute_active_tool_press(
                 .normalize_or_zero(),
             );
             match tool {
-                SegTool::Hand => {}
-                SegTool::PaintBrush | SegTool::EraseBrush => {
-                    let erase = tool == SegTool::EraseBrush;
+                SegToolKind::PaintBrush | SegToolKind::EraseBrush => {
+                    let erase = tool == SegToolKind::EraseBrush;
                     let v = physical_to_voxel(session.manifest(), pick.world_pos);
                     if session
                         .annotations_mut()
@@ -392,7 +437,7 @@ fn execute_active_tool_press(
                         session.mark_all_dirty();
                     }
                 }
-                SegTool::PaintFill => {
+                SegToolKind::PaintFill => {
                     let reader = std::sync::Arc::clone(session.reader());
                     let ch_max = session.state().channels.len().saturating_sub(1);
                     let src_ch = session
@@ -447,7 +492,7 @@ fn execute_active_tool_press(
                         session.mark_all_dirty();
                     }
                 }
-                SegTool::EraseFill => {
+                SegToolKind::EraseFill => {
                     if session
                         .annotations_mut()
                         .erase_component_at(t, v_ijk)
@@ -457,7 +502,7 @@ fn execute_active_tool_press(
                         session.mark_all_dirty();
                     }
                 }
-                SegTool::ExpandShrink => {
+                SegToolKind::ExpandShrink => {
                     if !session.annotations().is_seg_job_running()
                         && session.annotations().expand_shrink_voxels != 0
                     {
@@ -475,13 +520,17 @@ fn execute_active_tool_press(
                         }
                     }
                 }
-                SegTool::PickLabel => {
+                SegToolKind::PickLabel => {
                     let _ = session.annotations_mut().pick_label_at(t, v_ijk);
                 }
             }
         }
-        ChannelSelection::Tracks(ch_id) => {
-            let tool = session.annotations().track_tool;
+        ActiveTool::Track(tool)
+            if matches!(session.state().selection, ChannelSelection::Tracks(_)) =>
+        {
+            let ChannelSelection::Tracks(ch_id) = session.state().selection else {
+                return;
+            };
             let p = [pick.world_pos.x, pick.world_pos.y, pick.world_pos.z];
             let valid_tid = session.annotations().active_track_id.filter(|&tid| {
                 session
@@ -490,8 +539,7 @@ fn execute_active_tool_press(
                     .is_some_and(|r| r.channel_id == ch_id)
             });
             match tool {
-                TrackTool::Hand => {}
-                TrackTool::Place => {
+                TrackToolKind::Place => {
                     let tid = if let Some(tid) = valid_tid {
                         Some(tid)
                     } else if let Some(tracks) = session.annotations_mut().tracks_mut() {
@@ -508,7 +556,7 @@ fn execute_active_tool_press(
                         session.mark_all_dirty();
                     }
                 }
-                TrackTool::Edit => {
+                TrackToolKind::Edit => {
                     if let Some(tid) = valid_tid
                         && session
                             .annotations()
@@ -520,7 +568,7 @@ fn execute_active_tool_press(
                         session.mark_all_dirty();
                     }
                 }
-                TrackTool::Erase => {
+                TrackToolKind::Erase => {
                     if let Some(tid) = valid_tid
                         && let Some(tracks) = session.annotations_mut().tracks_mut()
                     {
@@ -530,6 +578,6 @@ fn execute_active_tool_press(
                 }
             }
         }
-        ChannelSelection::Intensity(_) => {}
+        _ => {}
     }
 }

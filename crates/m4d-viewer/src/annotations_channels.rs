@@ -1,4 +1,4 @@
-use crate::annotations::{AnnotationBridge, SegTool};
+use crate::annotations::AnnotationBridge;
 use crate::state::PanelKind;
 use m4d_annotations::{AnnotationError, LabelInfo, SegmentationChannel, TrackChannel};
 use std::path::Path;
@@ -77,16 +77,12 @@ impl AnnotationBridge {
     ) -> Result<SegmentationChannel, AnnotationError> {
         let _ = self.finish_seg_stroke(false);
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let ch = seg.create_channel(name)?;
         let lbl = seg.allocate_label(ch.id, Some("Label 1"))?;
         self.active_seg_channel = Some(ch.id);
         self.active_label_id = lbl.label_id;
-        if self.seg_tool == SegTool::Hand {
-            self.seg_tool = SegTool::PaintBrush;
-        }
         self.palette_dirty = true;
         self.full_sync_needed = true;
         Ok(ch)
@@ -98,8 +94,7 @@ impl AnnotationBridge {
         new_name: &str,
     ) -> Result<SegmentationChannel, AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let ch = seg.copy_channel(src_channel_id, new_name)?;
         self.select_seg_channel(ch.id);
@@ -111,8 +106,7 @@ impl AnnotationBridge {
         path: &Path,
     ) -> Result<Vec<SegmentationChannel>, AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let loaded = seg.import_sqlite(path, None, false)?;
         self.last_seg_save_path = Some(path.to_path_buf());
@@ -131,18 +125,25 @@ impl AnnotationBridge {
         {
             self.active_stroke = None;
         }
+        let active_ch = self.active_seg_channel;
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.delete_channel(ch_id)?;
-        if self.active_seg_channel == Some(ch_id) {
+        let next_active = if active_ch == Some(ch_id) {
             let remaining = seg.list_channels()?;
-            self.active_seg_channel = remaining.first().map(|c| c.id);
-            self.active_label_id = match self.active_seg_channel {
-                Some(next_ch) => seg.list_labels(next_ch)?.first().map_or(0, |l| l.label_id),
+            let next_ch = remaining.first().map(|c| c.id);
+            let next_lbl = match next_ch {
+                Some(nc) => seg.list_labels(nc)?.first().map_or(0, |l| l.label_id),
                 None => 0,
             };
+            Some((next_ch, next_lbl))
+        } else {
+            None
+        };
+        if let Some((next_ch, next_lbl)) = next_active {
+            self.active_seg_channel = next_ch;
+            self.active_label_id = next_lbl;
         }
         self.palette_dirty = true;
         self.full_sync_needed = true;
@@ -156,8 +157,7 @@ impl AnnotationBridge {
         visible: bool,
     ) -> Result<(), AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.set_label_visibility(ch_id, label_id, visible)?;
         self.palette_dirty = true;
@@ -169,8 +169,7 @@ impl AnnotationBridge {
             .active_seg_channel
             .ok_or_else(|| AnnotationError::InvalidInput("no active seg channel".into()))?;
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         let info = seg.allocate_label(ch, name)?;
         self.active_label_id = info.label_id;
@@ -180,8 +179,7 @@ impl AnnotationBridge {
 
     pub fn update_label(&mut self, info: &LabelInfo) -> Result<(), AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.upsert_label(info)?;
         self.palette_dirty = true;
@@ -201,13 +199,20 @@ impl AnnotationBridge {
             self.active_stroke = None;
             self.full_sync_needed = true;
         }
-        let Some(seg) = self.seg.as_mut() else {
+        let tp_count = self.manifest.timepoint_count;
+        let cur_lbl = self.active_label_id;
+        let Some(seg) = self.seg_write() else {
             return Ok(());
         };
-        let dirty = seg.delete_label(ch, label_id, self.manifest.timepoint_count)?;
+        let dirty = seg.delete_label(ch, label_id, tp_count)?;
+        let next_lbl = if cur_lbl == label_id {
+            Some(seg.list_labels(ch)?.first().map_or(0, |l| l.label_id))
+        } else {
+            None
+        };
         self.dirty_chunks.extend(dirty);
-        if self.active_label_id == label_id {
-            self.active_label_id = seg.list_labels(ch)?.first().map_or(0, |l| l.label_id);
+        if let Some(nl) = next_lbl {
+            self.active_label_id = nl;
         }
         self.palette_dirty = true;
         Ok(())
@@ -226,7 +231,7 @@ impl AnnotationBridge {
             self.active_stroke = None;
             self.full_sync_needed = true;
         }
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(false);
         };
         let dirty = seg.clear_label_at_t(ch, label_id, t)?;
@@ -251,7 +256,7 @@ impl AnnotationBridge {
         {
             self.active_stroke = None;
         }
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(());
         };
         seg.clear_all_labels(ch)?;
@@ -267,7 +272,7 @@ impl AnnotationBridge {
         let Some(ch) = self.active_seg_channel else {
             return Ok(());
         };
-        let Some(seg) = self.seg.as_mut() else {
+        let Some(seg) = self.seg_write() else {
             return Ok(());
         };
         seg.reorder_label(ch, label_id, delta)
@@ -295,8 +300,7 @@ impl AnnotationBridge {
         opacity: f32,
     ) -> Result<(), AnnotationError> {
         let seg = self
-            .seg
-            .as_mut()
+            .seg_write()
             .ok_or_else(|| AnnotationError::InvalidInput("annotations not initialized".into()))?;
         seg.set_channel_visibility(ch_id, visible)?;
         seg.set_channel_opacity(ch_id, opacity)?;

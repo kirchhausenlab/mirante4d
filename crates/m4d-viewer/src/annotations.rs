@@ -1,9 +1,11 @@
+use crate::roi_jobs::RoiJobPool;
+use crate::roi_results::{MeasureConfig, MeasureResultsTable};
 use crate::seg_stroke::ActiveSegStroke;
 use glam::DVec3;
 use m4d_annotations::{
     AnnotationError, AnnotationSessionDir, ConnectedFillParams, ConnectedRegion, FillScope,
-    LabelChunkKey, MorphologyDelta, MorphologyParams, RecoverableSession, SegmentationStore,
-    TracksStore,
+    LabelChunkKey, MorphologyDelta, MorphologyParams, RecoverableSession, RoiStore,
+    SegmentationStore, TracksStore, UndoClock,
 };
 use m4d_format::Manifest;
 use std::collections::{HashMap, HashSet};
@@ -11,25 +13,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SegTool {
-    Hand,
-    PaintBrush,
-    PaintFill,
-    ExpandShrink,
-    EraseBrush,
-    EraseFill,
-    PickLabel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackTool {
-    Hand,
-    Place,
-    Edit,
-    Erase,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegJobStatus {
@@ -67,75 +50,25 @@ pub(crate) enum PendingSegJob {
     Morph(PendingMorphJob),
 }
 
-pub struct ParkedAnnotations {
-    pub(crate) session_dir: Option<AnnotationSessionDir>,
-    pub(crate) recoverable: Vec<RecoverableSession>,
-    pub(crate) seg_dirty_channels: HashSet<u32>,
-    pub(crate) tracks_dirty_channels: HashSet<u32>,
-    pub(crate) active_seg_channel: Option<u32>,
-    pub(crate) active_label_id: u16,
-    pub(crate) active_track_channel: Option<u32>,
-    pub(crate) active_track_id: Option<u32>,
-    pub(crate) seg_tool: SegTool,
-    pub(crate) track_tool: TrackTool,
-    pub(crate) brush_3d: bool,
-    pub(crate) brush_radius: f64,
-    pub(crate) brush_physical: bool,
-    pub(crate) brush_overwrite_others: bool,
-    pub(crate) erase_any_label: bool,
-    pub(crate) fill_source_channel: Option<usize>,
-    pub(crate) fill_tolerance_pct: f32,
-    pub(crate) fill_absolute_mode: bool,
-    pub(crate) fill_abs_low_pct: f32,
-    pub(crate) fill_abs_high_pct: f32,
-    pub(crate) fill_invert: bool,
-    pub(crate) fill_max_radius_enabled: bool,
-    pub(crate) fill_max_radius: u32,
-    pub(crate) fill_overwrite_others: bool,
-    pub(crate) fill_scope: FillScope,
-    pub(crate) expand_shrink_voxels: i32,
-    pub(crate) expand_shrink_overwrite_others: bool,
-    pub(crate) morph_radius: f64,
-    pub(crate) morph_physical: bool,
-    pub(crate) last_seg_save_path: Option<PathBuf>,
-    pub(crate) last_tracks_save_path: Option<PathBuf>,
-}
-
-impl ParkedAnnotations {
-    pub fn has_unsaved_seg(&self) -> bool {
-        !self.seg_dirty_channels.is_empty()
-    }
-
-    pub fn has_unsaved_tracks(&self) -> bool {
-        !self.tracks_dirty_channels.is_empty()
-    }
-
-    pub fn has_unsaved_changes(&self) -> bool {
-        self.has_unsaved_seg() || self.has_unsaved_tracks()
-    }
-
-    pub fn close_clean(&mut self) {
-        if let Some(dir) = self.session_dir.as_mut() {
-            dir.mark_clean_close();
-        }
-        self.session_dir = None;
-    }
-}
-
 pub struct AnnotationBridge {
-    package_dir: PathBuf,
+    pub(crate) package_dir: PathBuf,
     pub(crate) manifest: Manifest,
-    recoverable: Vec<RecoverableSession>,
+    pub(crate) recoverable: Vec<RecoverableSession>,
     pub(crate) seg: Option<SegmentationStore>,
     pub(crate) tracks: Option<TracksStore>,
+    pub(crate) rois: Option<RoiStore>,
+    pub(crate) undo_clock: UndoClock,
+    pub(crate) roi_jobs: RoiJobPool,
+    pub show_all_rois: bool,
+    pub show_roi_labels: bool,
+    pub measure_config: MeasureConfig,
+    pub measure_results: MeasureResultsTable,
     pub active_seg_channel: Option<u32>,
     pub active_label_id: u16,
     pub active_track_channel: Option<u32>,
     pub active_track_id: Option<u32>,
     pub hovered_track_id: Option<u32>,
     pub drag_track_override: Option<(u32, u32, DVec3)>,
-    pub seg_tool: SegTool,
-    pub track_tool: TrackTool,
     pub brush_3d: bool,
     pub brush_radius: f64,
     pub brush_physical: bool,
@@ -172,8 +105,9 @@ pub struct AnnotationBridge {
     pub(crate) cached_label_colors: HashMap<u16, [f32; 3]>,
     pub(crate) last_seg_save_path: Option<PathBuf>,
     pub(crate) last_tracks_save_path: Option<PathBuf>,
-    init_error: Option<String>,
-    session_dir: Option<AnnotationSessionDir>,
+    pub(crate) last_rois_save_path: Option<PathBuf>,
+    pub(crate) init_error: Option<String>,
+    pub(crate) session_dir: Option<AnnotationSessionDir>,
     pub(crate) wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -187,14 +121,19 @@ impl AnnotationBridge {
             recoverable,
             seg: None,
             tracks: None,
+            rois: None,
+            undo_clock: UndoClock::new(),
+            roi_jobs: RoiJobPool::default(),
+            show_all_rois: true,
+            show_roi_labels: false,
+            measure_config: MeasureConfig::default(),
+            measure_results: MeasureResultsTable::default(),
             active_seg_channel: None,
             active_label_id: 1,
             active_track_channel: None,
             active_track_id: None,
             hovered_track_id: None,
             drag_track_override: None,
-            seg_tool: SegTool::Hand,
-            track_tool: TrackTool::Hand,
             brush_3d: false,
             brush_radius: 8.0,
             brush_physical: false,
@@ -216,6 +155,7 @@ impl AnnotationBridge {
             morph_physical: false,
             last_seg_save_path: None,
             last_tracks_save_path: None,
+            last_rois_save_path: None,
             last_op_summary: None,
             active_stroke: None,
             pending_job: None,
@@ -311,6 +251,8 @@ impl AnnotationBridge {
         struct OpenedStores {
             seg: SegmentationStore,
             tracks: TracksStore,
+            rois: RoiStore,
+            clock: UndoClock,
             active_seg_channel: Option<u32>,
             active_label_id: Option<u16>,
             active_track_channel: Option<u32>,
@@ -318,10 +260,12 @@ impl AnnotationBridge {
             packaged_errors: Vec<String>,
         }
         let opened = (|| -> Result<OpenedStores, AnnotationError> {
-            let mut seg = SegmentationStore::open(
+            let clock = UndoClock::new();
+            let mut seg = SegmentationStore::open_with_clock(
                 &dir.segmentation_db_path(),
                 self.manifest.dimensions_xyz,
                 self.manifest.levels.clone(),
+                clock.clone(),
             )?;
             let mut packaged_errors = Vec::new();
             if load_packaged && !self.manifest.packaged_segmentations.is_empty() {
@@ -365,7 +309,8 @@ impl AnnotationBridge {
                     }
                 }
             }
-            let mut tracks = TracksStore::open(&dir.tracks_db_path())?;
+            let mut tracks = TracksStore::open_with_clock(&dir.tracks_db_path(), clock.clone())?;
+            let mut rois = RoiStore::open_with_clock(&dir.rois_db_path(), clock.clone())?;
             let seg_channels = seg.list_channels()?;
             let track_channels = tracks.list_channels()?;
             if !load_packaged {
@@ -377,6 +322,8 @@ impl AnnotationBridge {
                 seg.set_dirty_channels(seg_dirty);
                 let track_dirty: HashSet<u32> = track_channels.iter().map(|c| c.id).collect();
                 tracks.set_dirty_channels(track_dirty);
+                let roi_dirty = !rois.list_rois()?.is_empty();
+                rois.set_dirty(roi_dirty);
             }
             let active_seg_channel = seg_channels.first().map(|c| c.id);
             let active_label_id = if let Some(ch) = active_seg_channel {
@@ -393,6 +340,8 @@ impl AnnotationBridge {
             Ok(OpenedStores {
                 seg,
                 tracks,
+                rois,
+                clock,
                 active_seg_channel,
                 active_label_id,
                 active_track_channel,
@@ -412,10 +361,12 @@ impl AnnotationBridge {
         };
 
         let had_unsaved = self.has_unsaved_changes();
+        self.stop_all_roi_workers_and_join();
         self.cancel_pending_seg_job_and_wait();
         self.active_stroke = None;
         self.seg = None;
         self.tracks = None;
+        self.rois = None;
         if let Some(mut old_dir) = self.session_dir.take()
             && !had_unsaved
         {
@@ -443,6 +394,8 @@ impl AnnotationBridge {
         self.cached_label_colors.clear();
         self.seg = Some(opened.seg);
         self.tracks = Some(opened.tracks);
+        self.rois = Some(opened.rois);
+        self.undo_clock = opened.clock;
         self.session_dir = Some(dir);
         self.init_error = if opened.packaged_errors.is_empty() {
             None
@@ -455,9 +408,11 @@ impl AnnotationBridge {
     }
 
     pub fn mark_clean_close(&mut self) {
+        self.stop_all_roi_workers_and_join();
         self.cancel_pending_seg_job_and_wait();
         self.seg = None;
         self.tracks = None;
+        self.rois = None;
         if let Some(dir) = self.session_dir.as_mut() {
             dir.mark_clean_close();
         }
@@ -477,7 +432,7 @@ impl AnnotationBridge {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        self.has_unsaved_seg() || self.has_unsaved_tracks()
+        self.has_unsaved_seg() || self.has_unsaved_tracks() || self.has_unsaved_rois()
     }
 
     pub fn has_undo_or_redo(&self) -> bool {
@@ -488,171 +443,7 @@ impl AnnotationBridge {
                 .tracks
                 .as_ref()
                 .is_some_and(TracksStore::has_undo_or_redo)
-    }
-
-    pub fn park(mut self) -> ParkedAnnotations {
-        let _ = self.finish_seg_stroke(false);
-        self.cancel_pending_seg_job_and_wait();
-        let seg_dirty_channels = self
-            .seg
-            .as_ref()
-            .map(|s| s.dirty_channels().clone())
-            .unwrap_or_default();
-        let tracks_dirty_channels = self
-            .tracks
-            .as_ref()
-            .map(|t| t.dirty_channels().clone())
-            .unwrap_or_default();
-        self.seg = None;
-        self.tracks = None;
-        ParkedAnnotations {
-            session_dir: self.session_dir.take(),
-            recoverable: std::mem::take(&mut self.recoverable),
-            seg_dirty_channels,
-            tracks_dirty_channels,
-            active_seg_channel: self.active_seg_channel,
-            active_label_id: self.active_label_id,
-            active_track_channel: self.active_track_channel,
-            active_track_id: self.active_track_id,
-            seg_tool: self.seg_tool,
-            track_tool: self.track_tool,
-            brush_3d: self.brush_3d,
-            brush_radius: self.brush_radius,
-            brush_physical: self.brush_physical,
-            brush_overwrite_others: self.brush_overwrite_others,
-            erase_any_label: self.erase_any_label,
-            fill_source_channel: self.fill_source_channel,
-            fill_tolerance_pct: self.fill_tolerance_pct,
-            fill_absolute_mode: self.fill_absolute_mode,
-            fill_abs_low_pct: self.fill_abs_low_pct,
-            fill_abs_high_pct: self.fill_abs_high_pct,
-            fill_invert: self.fill_invert,
-            fill_max_radius_enabled: self.fill_max_radius_enabled,
-            fill_max_radius: self.fill_max_radius,
-            fill_overwrite_others: self.fill_overwrite_others,
-            fill_scope: self.fill_scope,
-            expand_shrink_voxels: self.expand_shrink_voxels,
-            expand_shrink_overwrite_others: self.expand_shrink_overwrite_others,
-            morph_radius: self.morph_radius,
-            morph_physical: self.morph_physical,
-            last_seg_save_path: self.last_seg_save_path.take(),
-            last_tracks_save_path: self.last_tracks_save_path.take(),
-        }
-    }
-
-    pub fn resume(
-        package_dir: PathBuf,
-        manifest: Manifest,
-        mut parked: ParkedAnnotations,
-    ) -> Result<Self, (Box<ParkedAnnotations>, AnnotationError)> {
-        let mut opened_seg = None;
-        let mut opened_tracks = None;
-        let mut opened_dir = None;
-        let mut active_seg_channel = parked.active_seg_channel;
-        let mut active_label_id = parked.active_label_id;
-        let mut active_track_channel = parked.active_track_channel;
-        let mut active_track_id = parked.active_track_id;
-
-        if let Some(dir) = parked.session_dir.take() {
-            let opened = (|| -> Result<(SegmentationStore, TracksStore), AnnotationError> {
-                let mut seg = SegmentationStore::open(
-                    &dir.segmentation_db_path(),
-                    manifest.dimensions_xyz,
-                    manifest.levels.clone(),
-                )?;
-                let mut tracks = TracksStore::open(&dir.tracks_db_path())?;
-                if active_seg_channel.is_none() {
-                    active_seg_channel = seg.list_channels()?.first().map(|c| c.id);
-                    if let Some(ch) = active_seg_channel
-                        && let Some(first_lbl) = seg.list_labels(ch)?.first()
-                    {
-                        active_label_id = first_lbl.label_id;
-                    }
-                }
-                if active_track_channel.is_none() {
-                    active_track_channel = tracks.list_channels()?.first().map(|c| c.id);
-                    if let Some(ch) = active_track_channel {
-                        active_track_id = tracks.list_tracks(ch)?.first().map(|t| t.id);
-                    }
-                }
-                seg.set_dirty_channels(parked.seg_dirty_channels.clone());
-                tracks.set_dirty_channels(parked.tracks_dirty_channels.clone());
-                Ok((seg, tracks))
-            })();
-            match opened {
-                Ok((seg, tracks)) => {
-                    opened_seg = Some(seg);
-                    opened_tracks = Some(tracks);
-                    opened_dir = Some(dir);
-                }
-                Err(err) => {
-                    parked.session_dir = Some(dir);
-                    return Err((Box::new(parked), err));
-                }
-            }
-        }
-
-        let mut bridge = Self {
-            package_dir,
-            manifest,
-            session_dir: opened_dir,
-            recoverable: parked.recoverable,
-            seg: opened_seg,
-            tracks: opened_tracks,
-            active_seg_channel,
-            active_label_id,
-            active_track_channel,
-            active_track_id,
-            hovered_track_id: None,
-            drag_track_override: None,
-            seg_tool: parked.seg_tool,
-            track_tool: parked.track_tool,
-            brush_3d: parked.brush_3d,
-            brush_radius: parked.brush_radius,
-            brush_physical: parked.brush_physical,
-            brush_overwrite_others: parked.brush_overwrite_others,
-            erase_any_label: parked.erase_any_label,
-            fill_source_channel: parked.fill_source_channel,
-            fill_tolerance_pct: parked.fill_tolerance_pct,
-            fill_absolute_mode: parked.fill_absolute_mode,
-            fill_abs_low_pct: parked.fill_abs_low_pct,
-            fill_abs_high_pct: parked.fill_abs_high_pct,
-            fill_invert: parked.fill_invert,
-            fill_max_radius_enabled: parked.fill_max_radius_enabled,
-            fill_max_radius: parked.fill_max_radius,
-            fill_overwrite_others: parked.fill_overwrite_others,
-            fill_scope: parked.fill_scope,
-            expand_shrink_voxels: parked.expand_shrink_voxels,
-            expand_shrink_overwrite_others: parked.expand_shrink_overwrite_others,
-            morph_radius: parked.morph_radius,
-            morph_physical: parked.morph_physical,
-            last_op_summary: None,
-            active_stroke: None,
-            pending_job: None,
-            dirty_chunks: Vec::new(),
-            palette_dirty: true,
-            full_sync_needed: true,
-            last_synced_t: None,
-            last_synced_ch: None,
-            synced_label_lods: None,
-            last_desired_label_lods: None,
-            last_label_atlas_gen: None,
-            cached_ch_visible: false,
-            cached_visible_labels: HashSet::new(),
-            cached_label_names: HashMap::new(),
-            cached_label_colors: HashMap::new(),
-            last_seg_save_path: parked.last_seg_save_path,
-            last_tracks_save_path: parked.last_tracks_save_path,
-            init_error: None,
-            wakeup: None,
-        };
-        if bridge.session_dir.is_none()
-            && bridge.recoverable.is_empty()
-            && let Err(err) = bridge.start_fresh()
-        {
-            bridge.init_error = Some(err.to_string());
-        }
-        Ok(bridge)
+            || self.rois.as_ref().is_some_and(RoiStore::has_undo_or_redo)
     }
 
     pub fn seg(&self) -> Option<&SegmentationStore> {
@@ -660,7 +451,7 @@ impl AnnotationBridge {
     }
 
     pub fn seg_mut(&mut self) -> Option<&mut SegmentationStore> {
-        self.seg.as_mut()
+        self.seg_write()
     }
 
     pub fn tracks(&self) -> Option<&TracksStore> {
@@ -686,6 +477,7 @@ impl AnnotationBridge {
 
 impl Drop for AnnotationBridge {
     fn drop(&mut self) {
+        self.stop_all_roi_workers_and_join();
         self.cancel_pending_seg_job_and_wait();
     }
 }

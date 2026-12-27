@@ -226,6 +226,100 @@ impl AppUi {
                         }
                     }
                 }
+                DialogResult::LoadRoisSqlite(Some(path)) => {
+                    if let Some(session) = self.session.as_mut() {
+                        match session.annotations_mut().load_rois_sqlite(&path) {
+                            Ok(_) => {
+                                self.roi_manager_open = true;
+                                session.mark_all_dirty();
+                            }
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
+                    }
+                }
+                DialogResult::SaveRoisSqlite(Some(path)) => {
+                    if let Some(session) = self.session.as_mut() {
+                        match session.annotations_mut().save_rois_sqlite(&path) {
+                            Ok(()) => self.prune_stale_tab_confirm(gpu),
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
+                    }
+                }
+                DialogResult::ImportFijiRois(Some(path)) => {
+                    if let Some(session) = self.session.as_mut() {
+                        let sp_z = session.manifest().effective_spacing_micrometers()[2].max(1e-9);
+                        let max_z = session.manifest().dimensions_xyz[2].saturating_sub(1);
+                        let default_z =
+                            ((session.state().slices.cursor_world.z / sp_z).floor() as i64)
+                                .clamp(0, i64::from(max_z)) as u32;
+                        match session.annotations_mut().import_fiji_rois(&path, default_z) {
+                            Ok(res) => {
+                                self.roi_manager_open = true;
+                                if !res.skipped.is_empty() {
+                                    self.status_error = Some(format!(
+                                        "Imported {} ROI(s), skipped {}",
+                                        res.items.len(),
+                                        res.skipped.len()
+                                    ));
+                                }
+                                session.mark_all_dirty();
+                            }
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
+                    }
+                }
+                DialogResult::ExportFijiRois(Some(path)) => {
+                    if let Some(session) = self.session.as_ref() {
+                        let sp_z = session.manifest().effective_spacing_micrometers()[2].max(1e-9);
+                        let max_z = session.manifest().dimensions_xyz[2].saturating_sub(1);
+                        let default_z =
+                            ((session.state().slices.cursor_world.z / sp_z).floor() as i64)
+                                .clamp(0, i64::from(max_z)) as u32;
+                        match session.annotations().export_fiji_rois(&path, default_z) {
+                            Ok(res) => {
+                                if !res.skipped.is_empty() {
+                                    self.status_error = Some(format!(
+                                        "Exported {} slice ROI(s), skipped {}",
+                                        res.exported_entries,
+                                        res.skipped.len()
+                                    ));
+                                }
+                            }
+                            Err(err) => self.status_error = Some(err.to_string()),
+                        }
+                    }
+                }
+                DialogResult::ExportResultsCsv(Some(path)) => {
+                    if let Some(session) = self.session.as_ref() {
+                        let cfg = session.annotations().measure_config.clone();
+                        let (headers, rows) =
+                            session.annotations().measure_results.to_export_table(&cfg);
+                        if let Err(err) = m4d_annotations::export_table_csv(&path, &headers, &rows)
+                        {
+                            self.status_error = Some(err.to_string());
+                        }
+                    }
+                }
+                DialogResult::ExportPlotCsv(Some(path)) => {
+                    let pd = match self.roi_plot.mode {
+                        crate::roi_plot_ui::RoiPlotMode::LineProfile => self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.annotations().last_live_plot()),
+                        crate::roi_plot_ui::RoiPlotMode::TimeSeries => {
+                            self.roi_plot.time_series.as_ref()
+                        }
+                    };
+                    if let Some(pd) = pd {
+                        let (headers, rows) = pd.to_export_table();
+                        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+                        if let Err(err) =
+                            m4d_annotations::export_table_csv(&path, &header_refs, &rows)
+                        {
+                            self.status_error = Some(err.to_string());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
