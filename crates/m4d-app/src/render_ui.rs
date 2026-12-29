@@ -2,8 +2,8 @@ use crate::config::AppConfig;
 use crate::focus_ui::show_focus_section;
 use crate::theme::{UiPalette, UiSurface, section_heading};
 use crate::widgets::{
-    labeled_row, labeled_slider_f32, labeled_slider_u32, segmented_button, show_dual_range_slider,
-    show_iso_light_sphere,
+    DualRangeHandle, labeled_row, labeled_slider_f32, labeled_slider_u32, segmented_button,
+    show_dual_range_slider, show_iso_light_sphere,
 };
 use egui::RichText;
 use m4d_format::PhysicalUnit;
@@ -256,50 +256,80 @@ pub fn show_render_tab(
     section_heading(ui, "Clipping");
 
     let dims = session.manifest().dimensions_xyz;
+    let pkg_id = session.manifest().package_identifier;
     let mut clip = vp.clip;
     let mut clip_changed = false;
-    for (axis, lbl) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
-        let max_v = dims[axis].max(1) as f32;
-        let mut lo_v = (clip.min_norm[axis] as f32) * max_v;
-        let mut hi_v = (clip.max_norm[axis] as f32) * max_v;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(lbl).color(pal.text_secondary));
-            let mut lo_i = lo_v.round() as u32;
-            let mut hi_i = hi_v.round() as u32;
-            if ui
-                .add(egui::DragValue::new(&mut lo_i).range(0..=dims[axis]))
-                .changed()
-            {
-                lo_v = lo_i.min(hi_i) as f32;
-                clip_changed = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::DragValue::new(&mut hi_i).range(0..=dims[axis]))
-                    .changed()
-                {
-                    hi_v = hi_i.max(lo_i) as f32;
-                    clip_changed = true;
+    ui.push_id(pkg_id, |ui| {
+        for (axis, lbl) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
+            let dim = dims[axis];
+            let min_vox = dim.min(1);
+            let max_v = dim.max(1) as f32;
+            let mut lo_i = ((clip.min_norm[axis] * f64::from(dim.max(1))).round() as u32)
+                .min(dim.saturating_sub(min_vox));
+            let mut hi_i = ((clip.max_norm[axis] * f64::from(dim.max(1))).round() as u32)
+                .clamp((lo_i + min_vox).min(dim), dim);
+            let mut axis_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(lbl).color(pal.text_secondary));
+                let lo_ch = ui
+                    .add(
+                        egui::DragValue::new(&mut lo_i)
+                            .range(0..=dim)
+                            .update_while_editing(false),
+                    )
+                    .changed();
+                let mut hi_ch = false;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    hi_ch = ui
+                        .add(
+                            egui::DragValue::new(&mut hi_i)
+                                .range(0..=dim)
+                                .update_while_editing(false),
+                        )
+                        .changed();
+                });
+                if lo_ch {
+                    lo_i = lo_i.min(dim.saturating_sub(min_vox));
+                    hi_i = hi_i.max((lo_i + min_vox).min(dim));
+                    axis_changed = true;
+                } else if hi_ch {
+                    hi_i = hi_i.max(min_vox);
+                    lo_i = lo_i.min(hi_i.saturating_sub(min_vox));
+                    axis_changed = true;
                 }
             });
-        });
-        if show_dual_range_slider(
-            ui,
-            match axis {
-                0 => "clip-x",
-                1 => "clip-y",
-                _ => "clip-z",
-            },
-            &mut lo_v,
-            &mut hi_v,
-            0.0,
-            max_v,
-        ) {
-            clip_changed = true;
+            let mut lo_v = lo_i as f32;
+            let mut hi_v = hi_i as f32;
+            match show_dual_range_slider(
+                ui,
+                match axis {
+                    0 => "clip-x",
+                    1 => "clip-y",
+                    _ => "clip-z",
+                },
+                &mut lo_v,
+                &mut hi_v,
+                0.0,
+                max_v,
+            ) {
+                Some(DualRangeHandle::Low) => {
+                    lo_i = (lo_v.round() as u32).min(hi_i.saturating_sub(min_vox));
+                    axis_changed = true;
+                }
+                Some(DualRangeHandle::High) => {
+                    hi_i = (hi_v.round() as u32).max((lo_i + min_vox).min(dim));
+                    axis_changed = true;
+                }
+                None => {}
+            }
+            if axis_changed {
+                let denom = f64::from(dim.max(1));
+                clip.min_norm[axis] = (f64::from(lo_i) / denom).clamp(0.0, 1.0);
+                clip.max_norm[axis] = (f64::from(hi_i) / denom).clamp(clip.min_norm[axis], 1.0);
+                clip_changed = true;
+            }
         }
-        clip.min_norm[axis] = (f64::from(lo_v) / f64::from(max_v)).clamp(0.0, 1.0);
-        clip.max_norm[axis] = (f64::from(hi_v) / f64::from(max_v)).clamp(clip.min_norm[axis], 1.0);
-    }
+    });
     if clip_changed {
         session.dispatch(ViewerCommand::SetClipBounds(clip));
     }
@@ -446,15 +476,8 @@ pub fn show_settings_tab(
         ui.separator();
         section_heading(ui, "Playback");
         let cur_t = session.state().timepoint;
-        let mut fps = session.playback().fps() as f32;
-        if labeled_slider_f32(
-            ui,
-            "FPS cap",
-            &mut fps,
-            1.0..=120.0,
-            |v| format!("{v:.0}"),
-            false,
-        ) {
+        let mut fps = (session.playback().fps().round() as u32).clamp(1, 120);
+        if labeled_slider_u32(ui, "FPS cap", &mut fps, 1..=120, |v| format!("{v}")) {
             session.playback_mut().set_fps(f64::from(fps), cur_t, now);
         }
         let mut cache_ahead = session.playback().cache_ahead();

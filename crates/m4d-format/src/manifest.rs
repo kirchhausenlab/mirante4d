@@ -149,6 +149,47 @@ impl ChannelInfo {
         let t = (source_value - s0) / (s1 - s0);
         (p0 + t * (p1 - p0)).clamp(p0.min(p1), p0.max(p1))
     }
+
+    pub fn observed_source_range(&self, hist: &[u64]) -> [f64; 2] {
+        let [a, b] = self.valid_observed_range;
+        if a.is_finite()
+            && b.is_finite()
+            && b > a
+            && self.source_to_package(b) > self.source_to_package(a)
+        {
+            return [a, b];
+        }
+        if let (Some(first), Some(last)) = (
+            hist.iter().position(|&c| c > 0),
+            hist.iter().rposition(|&c| c > 0),
+        ) && last > first
+        {
+            let sa = self.package_to_source(first as f64);
+            let sb = self.package_to_source(last as f64);
+            if sa.is_finite() && sb.is_finite() && sb > sa {
+                return [sa, sb];
+            }
+        }
+        let [s0, s1] = self.source_range;
+        if s0.is_finite() && s1.is_finite() && s1 > s0 {
+            [s0, s1]
+        } else {
+            let p0 = f64::from(self.package_range[0]);
+            [p0, f64::from(self.package_range[1]).max(p0 + 1.0)]
+        }
+    }
+
+    pub fn observed_package_range(&self, hist: &[u64]) -> [f64; 2] {
+        let [sa, sb] = self.observed_source_range(hist);
+        let pa = self.source_to_package(sa);
+        let pb = self.source_to_package(sb);
+        if pa.is_finite() && pb.is_finite() && pb > pa {
+            [pa, pb]
+        } else {
+            let p0 = f64::from(self.package_range[0]);
+            [p0, f64::from(self.package_range[1]).max(p0 + 1.0)]
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

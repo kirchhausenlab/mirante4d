@@ -39,10 +39,13 @@ pub(crate) fn apply_param_command(
                 && high.is_finite()
                 && let Some(c) = state.channels.get_mut(ch)
             {
-                c.window_low = low;
-                c.window_high = high.max(low + 1e-4);
-                state.channels_dirty = true;
-                state.mark_all_dirty();
+                let min_hi = (low + (low.abs() * 1e-5).max(1e-4)).max(low.next_up());
+                if min_hi.is_finite() {
+                    c.window_low = low;
+                    c.window_high = high.max(min_hi);
+                    state.channels_dirty = true;
+                    state.mark_all_dirty();
+                }
             }
         }
         ViewerCommand::SetChannelGamma { ch, gamma } => {

@@ -15,11 +15,20 @@ pub struct VirtualKeyboard {
     target_id: Option<Id>,
     close_after_delivery: bool,
     keep_focus_this_frame: bool,
+    suppress_surrender_this_frame: bool,
     request_initial_focus: bool,
     queued_events: Vec<Event>,
 }
 
 impl VirtualKeyboard {
+    pub fn begin_frame(&mut self) {
+        self.suppress_surrender_this_frame = false;
+    }
+
+    pub fn suppress_surrender_this_frame(&self) -> bool {
+        self.suppress_surrender_this_frame
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -47,6 +56,7 @@ impl VirtualKeyboard {
         self.shift = false;
         self.close_after_delivery = false;
         self.keep_focus_this_frame = false;
+        self.suppress_surrender_this_frame = false;
         self.request_initial_focus = false;
         self.queued_events.clear();
     }
@@ -169,6 +179,9 @@ impl VirtualKeyboard {
                     .or(i.pointer.hover_pos())
                     .is_some_and(|p| kb_resp.rect.contains(p))
         });
+        if interacted || pointer_active_in_kb || self.close_after_delivery {
+            self.suppress_surrender_this_frame = true;
+        }
         if (interacted || pointer_active_in_kb)
             && !self.close_after_delivery
             && let Some(id) = self.target_id

@@ -156,7 +156,9 @@ pub(crate) fn show_seg_tool_options(
                 });
                 let mut f_lo = ann.fill_abs_low_pct;
                 let mut f_hi = ann.fill_abs_high_pct;
-                if show_dual_range_slider(ui, "seg-fill-abs", &mut f_lo, &mut f_hi, 0.0, 100.0) {
+                if show_dual_range_slider(ui, "seg-fill-abs", &mut f_lo, &mut f_hi, 0.0, 100.0)
+                    .is_some()
+                {
                     ann.fill_abs_low_pct = f_lo;
                     ann.fill_abs_high_pct = f_hi;
                 }

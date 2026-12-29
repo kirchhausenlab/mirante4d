@@ -88,6 +88,51 @@ fn idle_panel_skip_and_2d_only_playback_excludes_volume_bricks() {
 }
 
 #[test]
+fn set_channel_window_ulp_ordering_and_auto_contrast_progression() {
+    let dir = tempdir().unwrap();
+    let pkg = build_4d_2lod_multibrick_pkg(dir.path());
+    let mut session = ViewerSession::open(&pkg, MemoryBudgets::auto_detect()).unwrap();
+
+    let ch0_init = session.state().channels[0];
+    let init_span = ch0_init.window_high - ch0_init.window_low;
+    let [_, obs_hi] = session.manifest().channels[0].observed_package_range(session.histogram(0));
+    assert!(ch0_init.iso_high <= obs_hi as f32 + 1e-2);
+
+    session.auto_contrast(0);
+    let ch0_auto1 = session.state().channels[0];
+    assert!(ch0_auto1.window_high - ch0_auto1.window_low <= init_span);
+
+    session.dispatch(ViewerCommand::SetChannelWindow {
+        ch: 0,
+        low: 30000.0,
+        high: 30000.0,
+    });
+    let ch0_ulp = session.state().channels[0];
+    assert!(
+        ch0_ulp.window_high > ch0_ulp.window_low,
+        "SetChannelWindow must preserve strict window_high > window_low above 2048.0: {:?}",
+        (ch0_ulp.window_low, ch0_ulp.window_high)
+    );
+
+    session.dispatch(ViewerCommand::SetChannelWindow {
+        ch: 0,
+        low: f32::MAX,
+        high: f32::MAX,
+    });
+    let ch0_after_max = session.state().channels[0];
+    assert_eq!(ch0_after_max.window_low, ch0_ulp.window_low);
+    assert_eq!(ch0_after_max.window_high, ch0_ulp.window_high);
+
+    session.dispatch(ViewerCommand::SetChannelWindow {
+        ch: 0,
+        low: f32::NAN,
+        high: 100.0,
+    });
+    assert_eq!(session.state().channels[0].window_low, ch0_ulp.window_low);
+    session.close_clean();
+}
+
+#[test]
 fn whole_lod_atomic_presentation_never_publishes_partial_bricks_during_refinement_or_playback() {
     let dir = tempdir().unwrap();
     let pkg = build_4d_2lod_multibrick_pkg(dir.path());

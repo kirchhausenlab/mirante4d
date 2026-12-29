@@ -4,7 +4,9 @@ use crate::compile::PlanBrickCache;
 use crate::focus::FocusEstimateCache;
 use crate::playback::{PlaybackController, PlaybackPhase};
 use crate::residency::{ResidencyManager, ResidencyStats};
-use crate::state::{INTERACTIVE_RES_SCALE, MemoryBudgets, PanelKind, ViewerState};
+use crate::state::{
+    AUTO_CONTRAST_TAILS, INTERACTIVE_RES_SCALE, MemoryBudgets, PanelKind, ViewerState,
+};
 use m4d_format::{FormatError, Manifest, PackageReader, auto_contrast_window};
 use m4d_render::{HoverAid, PickResult, pick_slice_voxel_cached, pick_volume_ray_cached};
 use std::path::{Path, PathBuf};
@@ -66,7 +68,7 @@ impl ViewerSession {
         let residency = ResidencyManager::new(Arc::clone(&reader), budgets.ram_bytes);
         let annotations =
             AnnotationBridge::for_manifest(path.to_path_buf(), reader.manifest().clone());
-        let auto_contrast_stage = vec![0usize; histograms.len()];
+        let auto_contrast_stage = vec![1usize; state.channels.len()];
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -241,37 +243,43 @@ impl ViewerSession {
     }
 
     pub fn auto_contrast(&mut self, ch: usize) {
-        const TAILS: [f64; 5] = [0.0005, 0.002, 0.01, 0.025, 0.05];
         let Some(hist) = self.histograms.get(ch) else {
             return;
         };
         if hist.is_empty() {
             return;
         }
-        let mut windows: Vec<[f32; 2]> = Vec::new();
-        for &tail in &TAILS {
-            let [lo, hi] = auto_contrast_window(hist, tail);
-            let pair = [lo as f32, (hi as f32).max(lo as f32 + 1.0)];
-            if windows.last().is_none_or(|prev| {
-                (prev[0] - pair[0]).abs() > 0.5 || (prev[1] - pair[1]).abs() > 0.5
-            }) {
-                windows.push(pair);
-            }
-        }
-        if windows.is_empty() {
+        let Some(cur) = self.state.channels.get(ch) else {
+            return;
+        };
+        let cur_lo = cur.window_low;
+        let cur_hi = cur.window_high;
+        let start = self.auto_contrast_stage.get(ch).copied().unwrap_or(0);
+        if start >= AUTO_CONTRAST_TAILS.len() {
             return;
         }
-        let stage = self.auto_contrast_stage.get(ch).copied().unwrap_or(0);
-        let idx = stage.min(windows.len() - 1);
-        let [lo, hi] = windows[idx];
-        if let Some(slot) = self.auto_contrast_stage.get_mut(ch) {
-            *slot = (idx + 1).min(windows.len() - 1);
+        let mut chosen: Option<(usize, f32, f32)> = None;
+        for (i, &tail) in AUTO_CONTRAST_TAILS.iter().enumerate().skip(start) {
+            let [lo_f64, hi_f64] = auto_contrast_window(hist, tail);
+            let lo = lo_f64 as f32;
+            let hi = (hi_f64 as f32).max(lo + 1.0);
+            if (lo - cur_lo).abs() > 1e-3 || (hi - cur_hi).abs() > 1e-3 {
+                chosen = Some((i, lo, hi));
+                break;
+            }
         }
-        if let Some(c) = self.state.channels.get_mut(ch) {
-            c.window_low = lo;
-            c.window_high = hi;
-            self.state.channels_dirty = true;
-            self.state.mark_all_dirty();
+        if let Some((idx, lo, hi)) = chosen {
+            if let Some(slot) = self.auto_contrast_stage.get_mut(ch) {
+                *slot = idx + 1;
+            }
+            if let Some(c) = self.state.channels.get_mut(ch) {
+                c.window_low = lo;
+                c.window_high = hi;
+                self.state.channels_dirty = true;
+                self.state.mark_all_dirty();
+            }
+        } else if let Some(slot) = self.auto_contrast_stage.get_mut(ch) {
+            *slot = AUTO_CONTRAST_TAILS.len();
         }
     }
 
@@ -280,23 +288,15 @@ impl ViewerSession {
             *slot = 0;
         }
         let max_val = f32::from(self.reader.manifest().intensity_type.max_value());
+        let hist = self.histograms.get(ch).map(Vec::as_slice).unwrap_or(&[]);
         let (lo, hi) = self
             .reader
             .manifest()
             .channels
             .get(ch)
             .map(|info| {
-                let [a, b] = info.valid_observed_range;
-                if a.is_finite() && b.is_finite() && b > a {
-                    let pa = info.source_to_package(a) as f32;
-                    let pb = (info.source_to_package(b) as f32).max(pa + 1.0);
-                    (pa, pb)
-                } else {
-                    (
-                        f32::from(info.package_range[0]),
-                        f32::from(info.package_range[1]).max(1.0),
-                    )
-                }
+                let [pa, pb] = info.observed_package_range(hist);
+                (pa as f32, pb as f32)
             })
             .unwrap_or((0.0, max_val));
         self.dispatch(ViewerCommand::SetChannelWindow {

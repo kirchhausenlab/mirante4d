@@ -666,3 +666,119 @@ fn anisotropic_label_lod_normals_are_isotropic_in_physical_space() {
         px_z[edge_i]
     );
 }
+
+#[test]
+fn mip_ultra_narrow_and_out_of_range_windows_normal_and_inverted() {
+    let gpu = shared_gpu();
+    let manifest = simple_manifest(
+        [64, 64, 64],
+        [1.0, 1.0, 1.0],
+        IntensityType::U16,
+        1,
+        vec![LevelInfo {
+            dimensions_xyz: [64, 64, 64],
+            scale_xyz: [1, 1, 1],
+        }],
+    );
+    let mut renderer = VolumeRenderer::new(gpu, IntensityType::U16, 32 * 1024 * 1024).unwrap();
+    renderer.update_page_table(
+        gpu,
+        &[PageTableEntry {
+            bx: 0,
+            by: 0,
+            bz: 0,
+            channel_lod: PageTableEntry::pack_channel_lod(0, 0),
+            page_slot: 0,
+            min_max: PageTableEntry::pack_min_max(32768, 32768),
+            flags: ENTRY_CONSTANT,
+            _pad: 0,
+        }],
+    );
+
+    let target = OffscreenTarget::new(gpu, 32, 32, true).unwrap();
+    let view = default_view(DVec3::new(32.0, 32.0, 140.0), [32, 32]);
+    let params = VolumeRenderParams {
+        show_bounding_box: false,
+        show_axes: false,
+        ..Default::default()
+    };
+    let render_center = |renderer: &mut VolumeRenderer, app: ChannelAppearance| -> u8 {
+        renderer.update_channels(gpu, &[app], IntensityType::U16);
+        renderer.render_volume(
+            gpu,
+            &VolumeRenderArgs {
+                manifest: &manifest,
+                view: &view,
+                lod: 0,
+                channel_count: 1,
+                params: &params,
+                extra_lines: &[],
+                opaque_triangles: &[],
+                track_spheres: &[],
+                slice_planes_3d: &[],
+                hover: None,
+            },
+            &target,
+        );
+        let px = target.read_rgba8(gpu).unwrap();
+        px[(16 * 32 + 16) * 4]
+    };
+
+    let base = ChannelAppearance {
+        visible: true,
+        mode: RenderMode::Mip,
+        colormap: Colormap::Tint,
+        color: [1.0, 1.0, 1.0],
+        window_low: 32768.0,
+        window_high: 32768.0,
+        gamma: 1.0,
+        opacity: 1.0,
+        dvr_density: 1.0,
+        iso_low: 0.0,
+        iso_high: 65535.0,
+        invert: true,
+    };
+    let ultra_narrow_inv = render_center(&mut renderer, base);
+    assert!(
+        ultra_narrow_inv > 240,
+        "ultra-narrow inverted MIP at raw == window_low must saturate bright, got {ultra_narrow_inv}"
+    );
+
+    let ultra_narrow_inv_mid = render_center(
+        &mut renderer,
+        ChannelAppearance {
+            window_low: 32768.0 - 0.0327675,
+            window_high: 32768.0 - 0.0327675,
+            invert: true,
+            ..base
+        },
+    );
+    assert!(
+        ultra_narrow_inv_mid > 100 && ultra_narrow_inv_mid < 240,
+        "ultra-narrow inverted MIP at raw == window_low + 0.5*span must not skip brick as black, got {ultra_narrow_inv_mid}"
+    );
+
+    let low_contrast_norm = render_center(
+        &mut renderer,
+        ChannelAppearance {
+            window_low: -65535.0,
+            window_high: 131070.0,
+            invert: false,
+            ..base
+        },
+    );
+    let low_contrast_inv = render_center(
+        &mut renderer,
+        ChannelAppearance {
+            window_low: -65535.0,
+            window_high: 131070.0,
+            invert: true,
+            ..base
+        },
+    );
+    let exp_mid = (linear_to_srgb(0.5) * 255.0).round() as u8;
+    assert!(
+        low_contrast_norm.abs_diff(exp_mid) <= 4 && low_contrast_inv.abs_diff(exp_mid) <= 4,
+        "out-of-range low-contrast MIP must shade mid-grey (~{exp_mid}), got norm={low_contrast_norm}, inv={low_contrast_inv}"
+    );
+}

@@ -308,6 +308,7 @@ impl VrMenuSurface {
         };
 
         let kb = &mut self.keyboard;
+        kb.begin_frame();
         let was_kb_visible = kb.is_visible();
         let mut full_output = self.ctx.run_ui(raw_input, |ui| {
             if kb.is_visible() {
@@ -318,6 +319,16 @@ impl VrMenuSurface {
                         kb.show(ui);
                     });
             }
+            let prev_surrender = if kb.suppress_surrender_this_frame() {
+                let mut prev = egui::SurrenderFocusOn::Clicks;
+                ui.ctx().options_mut(|o| {
+                    prev = o.input_options.surrender_focus_on;
+                    o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
+                });
+                Some(prev)
+            } else {
+                None
+            };
             ui.scope_builder(
                 egui::UiBuilder::new().scope_id(egui::Id::unique("vr-menu-body")),
                 |ui| {
@@ -326,6 +337,11 @@ impl VrMenuSurface {
                     });
                 },
             );
+            if let Some(prev) = prev_surrender {
+                ui.ctx().options_mut(|o| {
+                    o.input_options.surrender_focus_on = prev;
+                });
+            }
         });
         self.keyboard.sync_with_context(&self.ctx);
         let kb_toggled = self.keyboard.is_visible() != was_kb_visible;

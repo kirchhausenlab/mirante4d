@@ -369,6 +369,8 @@ pub struct ViewerState {
     pub is_interacting: bool,
 }
 
+pub(crate) const AUTO_CONTRAST_TAILS: [f64; 6] = [0.00175, 0.0035, 0.007, 0.014, 0.028, 0.05];
+
 impl ViewerState {
     pub fn from_manifest(
         manifest: &Manifest,
@@ -376,26 +378,25 @@ impl ViewerState {
         budgets: MemoryBudgets,
     ) -> Self {
         let mut channels = Vec::with_capacity(manifest.channels.len());
-        let max_val = f32::from(manifest.intensity_type.max_value());
         for (i, ch_info) in manifest.channels.iter().enumerate() {
             let color = if manifest.channels.len() == 1 {
                 [1.0, 1.0, 1.0]
             } else {
                 DEFAULT_CHANNEL_COLORS[i % DEFAULT_CHANNEL_COLORS.len()]
             };
-            let [win_lo_f64, win_hi_f64] = initial_histograms
-                .get(i)
-                .filter(|h| !h.is_empty())
-                .map(|h| auto_contrast_window(h, 0.002))
-                .unwrap_or_else(|| {
-                    [
-                        f64::from(ch_info.package_range[0]),
-                        f64::from(ch_info.package_range[1]).max(1.0),
-                    ]
-                });
+            let hist = initial_histograms.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let [obs_lo_f64, obs_hi_f64] = ch_info.observed_package_range(hist);
+            let [win_lo_f64, win_hi_f64] = if !hist.is_empty() {
+                auto_contrast_window(hist, AUTO_CONTRAST_TAILS[0])
+            } else {
+                [obs_lo_f64, obs_hi_f64]
+            };
             let win_lo = win_lo_f64 as f32;
             let win_hi = (win_hi_f64 as f32).max(win_lo + 1.0);
-            let iso_mid = (win_lo + (win_hi - win_lo) * 0.5).clamp(1.0, max_val);
+            let obs_lo = obs_lo_f64 as f32;
+            let obs_hi = (obs_hi_f64 as f32).max(obs_lo);
+            let iso_low = (win_lo + (win_hi - win_lo) * 0.5).clamp(obs_lo, obs_hi);
+            let iso_high = obs_hi.max(iso_low);
             channels.push(ChannelAppearance {
                 visible: true,
                 color,
@@ -407,8 +408,8 @@ impl ViewerState {
                 invert: false,
                 mode: RenderMode::Mip,
                 dvr_density: 2.0,
-                iso_low: iso_mid,
-                iso_high: max_val,
+                iso_low,
+                iso_high,
             });
         }
         let background = BackgroundPreset::Black;

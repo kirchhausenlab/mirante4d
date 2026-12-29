@@ -254,14 +254,15 @@ fn float_range_domains_background_presets_theme_and_overlays() {
         valid_observed_range: [-1.0, 3.0],
     };
     let hist = vec![1u64; 65536];
-    let w_full = m4d_app::intensity_window::source_window_to_pkg(&float_ch, -1.0, 3.0);
+    let w_full = m4d_app::intensity_window::source_window_to_pkg(&float_ch, -1.0, 3.0).unwrap();
     let bc0 = m4d_app::intensity_window::compute_brightness_contrast(
         &float_ch, &hist, w_full[0], w_full[1], false,
     );
     assert!(bc0.brightness_pct.abs() < 1e-4 && (bc0.contrast - 1.0).abs() < 1e-4);
     let w_bright = m4d_app::intensity_window::window_from_brightness(
         &float_ch, &hist, w_full[0], w_full[1], false, 25.0,
-    );
+    )
+    .unwrap();
     let bc1 = m4d_app::intensity_window::compute_brightness_contrast(
         &float_ch,
         &hist,
@@ -272,14 +273,16 @@ fn float_range_domains_background_presets_theme_and_overlays() {
     assert!((bc1.brightness_pct - 25.0).abs() < 1e-3 && (bc1.contrast - 1.0).abs() < 1e-3);
     let w_inv = m4d_app::intensity_window::window_from_brightness(
         &float_ch, &hist, w_full[0], w_full[1], true, 25.0,
-    );
+    )
+    .unwrap();
     let bc_inv = m4d_app::intensity_window::compute_brightness_contrast(
         &float_ch, &hist, w_inv[0], w_inv[1], true,
     );
     assert!((bc_inv.brightness_pct - 25.0).abs() < 1e-3 && w_inv[0] > w_full[0]);
     let w_con = m4d_app::intensity_window::window_from_contrast(
         &float_ch, &hist, w_full[0], w_full[1], 4.0,
-    );
+    )
+    .unwrap();
     let bc2 = m4d_app::intensity_window::compute_brightness_contrast(
         &float_ch, &hist, w_con[0], w_con[1], false,
     );

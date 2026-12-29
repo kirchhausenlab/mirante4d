@@ -166,8 +166,9 @@ pub(crate) fn all_mip_one_body_wgsl(hardware_filterable: bool) -> String {
     let ch0 = channels[0];
     let ch0_vis = channel_count > 0u && (ch0.flags & 1u) != 0u;
     let inv0 = (ch0.flags & 2u) != 0u;
-    let lo0 = select(ch0.window_low, 1.0 - ch0.window_high, inv0);
-    let sat0 = select(ch0.window_high, 1.0 - ch0.window_low, inv0);
+    let span0 = max(ch0.window_high - ch0.window_low, 1e-6);
+    let lo0 = select(ch0.window_low, 1.0 - (ch0.window_low + span0), inv0);
+    let sat0 = select(ch0.window_low + span0, 1.0 - ch0.window_low, inv0);
     var best_lin = lo0;
     var hit_any = false;
     let label_lod = label_u.params.w;
@@ -363,7 +364,8 @@ pub(crate) fn all_mip_multi_body_wgsl() -> String {
                     let b_max = f32(entry.min_max >> 16u) * max_val_inv;
                     let b_min = f32(entry.min_max & 0xFFFFu) * max_val_inv;
                     let inv_c = (ch.flags & 2u) != 0u;
-                    let lo_c = select(ch.window_low, 1.0 - ch.window_high, inv_c);
+                    let span_c = max(ch.window_high - ch.window_low, 1e-6);
+                    let lo_c = select(ch.window_low, 1.0 - (ch.window_low + span_c), inv_c);
                     let cur_mip = max(read_mip16(c, mip0, mip1, mip2, mip3), lo_c);
                     let best_brick = select(b_max, 1.0 - b_min, inv_c);
                     if best_brick <= cur_mip {{
@@ -408,7 +410,8 @@ pub(crate) fn all_mip_multi_body_wgsl() -> String {
                     }} else {{
                         mip3 = write_f4(mip3, c - 12u, lin);
                     }}
-                    let sat_c = select(ch.window_high, 1.0 - ch.window_low, inv_c);
+                    let span_c = max(ch.window_high - ch.window_low, 1e-6);
+                    let sat_c = select(ch.window_low + span_c, 1.0 - ch.window_low, inv_c);
                     if lin >= sat_c {{
                         mip_remaining_mask = mip_remaining_mask & ~(1u << c);
                     }}

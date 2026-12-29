@@ -121,7 +121,9 @@ pub fn show_focus_section(
             &mut hi_v,
             0.0,
             max_v,
-        ) {
+        )
+        .is_some()
+        {
             changed = true;
         }
         let min_span = min_axis_span_norm(dims[axis]);

@@ -592,6 +592,165 @@ fn vr_authoring_recenter_timepoint_menu_throttle_and_keyboard_hardening() {
 }
 
 #[test]
+fn vr_virtual_keyboard_preserves_drag_value_edit_across_taps_and_cancel() {
+    let gpu = shared_gpu();
+    let mut menu = VrMenuSurface::new(gpu).unwrap();
+    let left_hand = ControllerSample {
+        connected: true,
+        grip_pos: [-0.25, 1.25, -0.45],
+        grip_rot: [0.0, 0.0, 0.0, 1.0],
+        ..ControllerSample::default()
+    };
+    let quad = compute_menu_quad_pose(&left_hand, Vec3::new(0.0, 1.6, 0.0));
+    let aim_origin = Vec3::new(0.25, 1.35, -0.10);
+    let right_hand = ControllerSample {
+        connected: true,
+        aim_pos: aim_origin.to_array(),
+        ..ControllerSample::default()
+    };
+    let mut val = 100.0_f64;
+    let mut commits: Vec<f64> = Vec::new();
+    let mut dv_rect = egui::Rect::NOTHING;
+
+    let step = |menu: &mut VrMenuSurface,
+                hit: Option<m4d_vr::LaserHit>,
+                buttons: u16,
+                val: &mut f64,
+                commits: &mut Vec<f64>,
+                dv_rect: &mut egui::Rect| {
+        let mut sample = right_hand;
+        sample.buttons = buttons;
+        menu.step_input_only(gpu, hit, &sample, |ui| {
+            let resp = ui.add(
+                egui::DragValue::new(val)
+                    .update_while_editing(false)
+                    .min_decimals(0)
+                    .max_decimals(0),
+            );
+            *dv_rect = resp.rect;
+            if resp.changed() {
+                commits.push(*val);
+            }
+        });
+    };
+
+    let click = |menu: &mut VrMenuSurface,
+                 pt: egui::Pos2,
+                 val: &mut f64,
+                 commits: &mut Vec<f64>,
+                 dv_rect: &mut egui::Rect| {
+        let hit = laser_for_point(&quad, aim_origin, pt);
+        step(menu, Some(hit), BTN_TRIGGER, val, commits, dv_rect);
+        step(menu, Some(hit), 0, val, commits, dv_rect);
+        step(menu, None, 0, val, commits, dv_rect);
+    };
+
+    let probe_keys = |menu: &mut VrMenuSurface, val: &mut f64| {
+        let mut rects: std::collections::HashMap<String, egui::Pos2> =
+            std::collections::HashMap::new();
+        let out = menu.context().clone().run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2((VR_MENU_WIDTH as f32) / 2.0, (VR_MENU_HEIGHT as f32) / 2.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("vr-virtual-keyboard")
+                    .default_size(232.0)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        menu.keyboard_mut().show(ui);
+                    });
+                ui.scope_builder(
+                    egui::UiBuilder::new().scope_id(egui::Id::unique("vr-menu-body")),
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            ui.add(
+                                egui::DragValue::new(val)
+                                    .update_while_editing(false)
+                                    .min_decimals(0)
+                                    .max_decimals(0),
+                            );
+                        });
+                    },
+                );
+            },
+        );
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                rects.insert(
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()).center(),
+                );
+            }
+        }
+        rects
+    };
+
+    let _ = menu
+        .step_and_render(gpu, None, &right_hand, |ui| {
+            let resp = ui.add(
+                egui::DragValue::new(&mut val)
+                    .update_while_editing(false)
+                    .min_decimals(0)
+                    .max_decimals(0),
+            );
+            dv_rect = resp.rect;
+        })
+        .unwrap();
+    click(
+        &mut menu,
+        dv_rect.center(),
+        &mut val,
+        &mut commits,
+        &mut dv_rect,
+    );
+    assert!(menu.keyboard().is_visible());
+
+    let keys0 = probe_keys(&mut menu, &mut val);
+    let k123 = *keys0.get("123").expect("123 mode key");
+    click(&mut menu, k123, &mut val, &mut commits, &mut dv_rect);
+    assert!(menu.keyboard().is_visible());
+
+    let keys_num = probe_keys(&mut menu, &mut val);
+    let k4 = *keys_num.get("4").expect("key 4");
+    let k5 = *keys_num.get("5").expect("key 5");
+    let k9 = *keys_num.get("9").expect("key 9");
+    let k_apply = *keys_num.get("Apply").expect("Apply key");
+    let k_cancel = *keys_num.get("Cancel").expect("Cancel key");
+
+    click(&mut menu, k4, &mut val, &mut commits, &mut dv_rect);
+    assert!(
+        commits.is_empty(),
+        "tapping first digit must not prematurely commit DragValue: {commits:?}"
+    );
+    click(&mut menu, k5, &mut val, &mut commits, &mut dv_rect);
+    assert!(
+        commits.is_empty(),
+        "tapping second digit must not prematurely commit DragValue: {commits:?}"
+    );
+    click(&mut menu, k_apply, &mut val, &mut commits, &mut dv_rect);
+    assert_eq!(val, 45.0, "Apply must commit full multi-digit 45");
+    assert_eq!(commits, vec![45.0]);
+
+    commits.clear();
+    click(
+        &mut menu,
+        dv_rect.center(),
+        &mut val,
+        &mut commits,
+        &mut dv_rect,
+    );
+    assert!(menu.keyboard().is_visible());
+    click(&mut menu, k9, &mut val, &mut commits, &mut dv_rect);
+    click(&mut menu, k_cancel, &mut val, &mut commits, &mut dv_rect);
+    assert_eq!(val, 45.0, "Cancel must discard draft without committing");
+    assert!(commits.is_empty());
+}
+
+#[test]
 fn vr_tls_cert_expiry_regeneration_and_stereo_hw_fallback_latch() {
     let dir = tempdir().unwrap();
     let tls_dir = dir.path().join("tls");
