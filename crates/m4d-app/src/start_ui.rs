@@ -2,6 +2,7 @@ use crate::config::AppConfig;
 use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
 use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
+use crate::widgets::emphasized_button;
 use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use m4d_format::{Manifest, PackageReader, PhysicalUnit};
 use std::path::PathBuf;
@@ -485,14 +486,12 @@ fn show_open_dataset_screen(
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_sized(
-                            [160.0, 34.0],
-                            egui::Button::new(semibold_text("Load dataset", 13.0))
-                                .fill(pal.highlight)
-                                .stroke(Stroke::new(1.0, pal.indicator)),
-                        )
-                        .clicked()
+                    if emphasized_button(
+                        ui,
+                        semibold_text("Load dataset", 13.0),
+                        Vec2::new(160.0, 34.0),
+                    )
+                    .clicked()
                     {
                         action = Some(StartAction::LoadPreviewed(prev.path.clone()));
                     }

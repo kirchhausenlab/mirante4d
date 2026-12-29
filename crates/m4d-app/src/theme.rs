@@ -22,6 +22,7 @@ pub struct UiPalette {
     pub control: Color32,
     pub control_hover: Color32,
     pub highlight: Color32,
+    pub highlight_hover: Color32,
     pub indicator: Color32,
     pub border: Color32,
     pub border_strong: Color32,
@@ -44,8 +45,9 @@ impl UiPalette {
                 background: Color32::from_rgb(23, 25, 26),
                 surface: Color32::from_rgb(34, 37, 38),
                 control: Color32::from_rgb(44, 48, 50),
-                control_hover: Color32::from_rgb(53, 59, 62),
-                highlight: Color32::from_rgb(59, 68, 72),
+                control_hover: Color32::from_rgb(60, 67, 71),
+                highlight: Color32::from_rgb(62, 74, 80),
+                highlight_hover: Color32::from_rgb(75, 90, 98),
                 indicator: Color32::from_rgb(169, 186, 194),
                 border: Color32::from_rgb(66, 73, 77),
                 border_strong: Color32::from_rgb(112, 123, 129),
@@ -64,8 +66,9 @@ impl UiPalette {
                 background: Color32::from_rgb(229, 231, 232),
                 surface: Color32::from_rgb(240, 241, 242),
                 control: Color32::from_rgb(250, 251, 251),
-                control_hover: Color32::from_rgb(232, 236, 239),
-                highlight: Color32::from_rgb(216, 222, 226),
+                control_hover: Color32::from_rgb(222, 228, 232),
+                highlight: Color32::from_rgb(210, 219, 225),
+                highlight_hover: Color32::from_rgb(193, 205, 214),
                 indicator: Color32::from_rgb(82, 104, 115),
                 border: Color32::from_rgb(184, 192, 196),
                 border_strong: Color32::from_rgb(138, 148, 154),
@@ -171,8 +174,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.hovered.corner_radius = cr;
     visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = pal.highlight;
-    visuals.widgets.active.weak_bg_fill = pal.highlight;
+    visuals.widgets.active.bg_fill = pal.highlight_hover;
+    visuals.widgets.active.weak_bg_fill = pal.highlight_hover;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.indicator);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.text_primary);
     visuals.widgets.active.corner_radius = cr;

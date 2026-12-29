@@ -1,5 +1,6 @@
 use crate::icons::{Icon, icon_button};
 use crate::theme::UiPalette;
+use crate::widgets::selectable_item;
 use egui::{Color32, RichText, Vec2};
 use glam::{DQuat, EulerRot};
 use m4d_annotations::{RoiShape, canonical_quat, effective_spacing_along, is_local_axis_singleton};
@@ -169,7 +170,7 @@ pub fn show_roi_manager_window(
                                     rec.color_rgb[2],
                                 ),
                             );
-                            let lbl_resp = ui.selectable_label(is_sel, &rec.name);
+                            let lbl_resp = selectable_item(ui, is_sel, &rec.name);
                             if lbl_resp.double_clicked() {
                                 session.select_saved_roi(rec.id, true);
                             } else if lbl_resp.clicked() {
@@ -437,7 +438,7 @@ pub fn show_roi_manager_window(
                     let cur_t = session.displayed_timepoint();
                     ui.horizontal(|ui| {
                         let all_t = active.timepoint.is_none();
-                        if ui.selectable_label(all_t, "All T").clicked() && !all_t {
+                        if selectable_item(ui, all_t, "All T").clicked() && !all_t {
                             let before = session.annotations().active_roi().cloned();
                             active.timepoint = None;
                             session
@@ -445,7 +446,7 @@ pub fn show_roi_manager_window(
                                 .commit_active_roi_edit(before, Some(active.clone()));
                             session.mark_all_dirty();
                         }
-                        if ui.selectable_label(!all_t, "Current T").clicked() && all_t {
+                        if selectable_item(ui, !all_t, "Current T").clicked() && all_t {
                             let before = session.annotations().active_roi().cloned();
                             active.timepoint = Some(cur_t);
                             session

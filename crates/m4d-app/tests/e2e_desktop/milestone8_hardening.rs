@@ -407,6 +407,8 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
     app.step();
     assert!(!app.app.config.show_crosshairs);
 
+    app.click_exact_text("Settings");
+    app.step();
     let vol_filt_row = app.find_exact_text("3D filtering").unwrap();
     let combo_rect = app
         .last_texts
@@ -589,11 +591,11 @@ fn seg_brush_physical_unit_uses_package_unit_and_vr_menu_timepoint_is_one_based(
     }
     output.textures_delta.clear();
     assert!(
-        texts.iter().any(|t| t == "1"),
-        "expected 1-based timepoint slider value '1' in VR menu texts: {texts:?}"
+        texts.iter().any(|t| t == "1/4"),
+        "expected 1-based timepoint readout '1/4' in VR menu texts: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|t| t == "0"),
-        "unexpected 0-based timepoint slider value '0' in VR menu texts: {texts:?}"
+        !texts.iter().any(|t| t == "0/4" || t == "0"),
+        "unexpected 0-based timepoint readout in VR menu texts: {texts:?}"
     );
 }

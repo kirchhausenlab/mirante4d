@@ -1,6 +1,7 @@
 use crate::theme::UiPalette;
 use crate::widgets::{
-    labeled_row, labeled_slider_f32, labeled_slider_i32, segmented_button, show_dual_range_slider,
+    labeled_row, labeled_slider_f32, labeled_slider_i32, segmented_button, selectable_item,
+    show_dual_range_slider,
 };
 use egui::RichText;
 use m4d_annotations::FillScope;
@@ -103,18 +104,17 @@ pub(crate) fn show_seg_tool_options(
                         .width(136.0)
                         .selected_text(cur_lbl)
                         .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    ann.fill_source_channel.is_none(),
-                                    "Auto (picked)",
-                                )
-                                .clicked()
+                            if selectable_item(
+                                ui,
+                                ann.fill_source_channel.is_none(),
+                                "Auto (picked)",
+                            )
+                            .clicked()
                             {
                                 ann.fill_source_channel = None;
                             }
                             for (idx, name) in intensity_labels.iter().enumerate() {
-                                if ui
-                                    .selectable_label(ann.fill_source_channel == Some(idx), name)
+                                if selectable_item(ui, ann.fill_source_channel == Some(idx), name)
                                     .clicked()
                                 {
                                     ann.fill_source_channel = Some(idx);

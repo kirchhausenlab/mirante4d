@@ -4,6 +4,7 @@ use crate::lod_readouts::{build_transient_readouts, draw_transient_readouts};
 use crate::roi_icons::roi_tool_button;
 use crate::theme::{UiPalette, semibold_family};
 use crate::viewer_bar::{measure_text_width, truncate_to_width};
+use crate::widgets::{show_slider_u32, toggle_button};
 use egui::{
     Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2,
 };
@@ -526,21 +527,24 @@ fn draw_playback_controls(
     }
     ui.add_space(4.0);
 
-    let prev_w = ui.spacing().slider_width;
-    ui.spacing_mut().slider_width = slider_w;
     let mut t_slider = cur_t;
     if ui
-        .add_enabled(
-            !playing,
-            egui::Slider::new(&mut t_slider, 0..=t_count.saturating_sub(1)).show_value(false),
-        )
-        .on_hover_text("Current timepoint")
+        .add_enabled_ui(!playing, |ui| {
+            show_slider_u32(
+                ui,
+                &mut t_slider,
+                0..=t_count.saturating_sub(1),
+                slider_w,
+                "Current timepoint",
+            )
+            .on_hover_text("Current timepoint")
+        })
+        .inner
         .changed()
     {
         session.dispatch(ViewerCommand::SetTimepoint(t_slider));
         session.playback_mut().on_manual_seek(t_slider, now);
     }
-    ui.spacing_mut().slider_width = prev_w;
     ui.add_space(4.0);
 
     paint_fixed_slot(
@@ -561,21 +565,14 @@ fn draw_playback_controls(
         PlaybackDirection::Forward => "Forward",
         PlaybackDirection::Reverse => "Reverse",
     };
-    let dir_btn = egui::Button::new(RichText::new(dir_lbl).size(11.5).color(if is_rev {
-        pal.text_primary
-    } else {
-        pal.text_secondary
-    }))
-    .fill(if is_rev { pal.highlight } else { pal.control })
-    .stroke(Stroke::new(
-        1.0,
-        if is_rev { pal.indicator } else { pal.border },
-    ))
-    .min_size(Vec2::new(dir_btn_w, 24.0));
-    if ui
-        .add(dir_btn)
-        .on_hover_text("Toggle playback direction")
-        .clicked()
+    if toggle_button(
+        ui,
+        RichText::new(dir_lbl).size(11.5),
+        is_rev,
+        Vec2::new(dir_btn_w, 24.0),
+    )
+    .on_hover_text("Toggle playback direction")
+    .clicked()
     {
         session.playback_mut().toggle_direction(cur_t, now);
     }

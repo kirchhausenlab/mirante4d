@@ -353,7 +353,7 @@ fn foveation_hybrid_pass1_pass2_alignment_and_nv12_bt709_seam_isolation() {
     );
     let px_vol = target.read_rgba8(gpu).unwrap();
     let idx = ((wy * eye_w + wx) * 4) as usize;
-    assert!(px_vol[idx] > 200 && px_vol[idx] > px_vol[idx + 2].saturating_add(80));
+    assert!(px_vol[idx] > 170 && px_vol[idx] > px_vol[idx + 2].saturating_add(80));
 
     let occluder = TrackSphereInstance {
         center_world: DVec3::new(46.0, 22.0, 48.0),

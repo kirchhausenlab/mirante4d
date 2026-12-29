@@ -438,7 +438,7 @@ pub(crate) fn draw_sidebar_tabs(
             pal.background
         };
         ui.painter().rect_filled(r, 0.0, bg);
-        let fg = if is_active {
+        let fg = if is_active || resp.hovered() {
             pal.text_primary
         } else {
             pal.text_secondary

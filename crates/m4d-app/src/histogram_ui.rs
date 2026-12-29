@@ -1,8 +1,10 @@
 use crate::intensity_window::HistogramScale;
 use crate::theme::UiPalette;
-use crate::widgets::{DUAL_RANGE_TRACK_PAD, srgb_to_color32};
-use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, StrokeKind, Vec2};
-use m4d_render::{ChannelAppearance, RenderMode};
+use crate::widgets::SLIDER_TRACK_PAD;
+use egui::{
+    Color32, CornerRadius, Mesh, Pos2, Sense, Shape, Stroke, StrokeKind, Vec2, epaint::Vertex,
+};
+use m4d_render::{ChannelAppearance, Colormap, RenderMode, sample_colormap_srgb};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -29,6 +31,48 @@ pub fn cached_histogram_scale(
     scale
 }
 
+fn clamp_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn composite_bar_color(bar_srgb: [f32; 3], opacity: f32, pal: &UiPalette) -> Color32 {
+    let bg = [
+        f32::from(pal.background.r()) / 255.0,
+        f32::from(pal.background.g()) / 255.0,
+        f32::from(pal.background.b()) / 255.0,
+    ];
+    let neutral = if pal.dark {
+        [0.65, 0.69, 0.71]
+    } else {
+        [0.27, 0.31, 0.35]
+    };
+    let clean = [
+        clamp_unit(bar_srgb[0]),
+        clamp_unit(bar_srgb[1]),
+        clamp_unit(bar_srgb[2]),
+    ];
+    let fill_alpha = opacity * if pal.dark { 0.55 } else { 0.72 };
+    let over_bg = lerp_rgb(bg, clean, fill_alpha);
+    let out = lerp_rgb(over_bg, neutral, 0.15);
+    Color32::from_rgb(
+        (out[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (out[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (out[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
 pub fn draw_histogram(
     ui: &mut egui::Ui,
     hist: &[u64],
@@ -49,8 +93,17 @@ pub fn draw_histogram(
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink2(Vec2::new(DUAL_RANGE_TRACK_PAD, 2.0));
+    let inner = rect.shrink2(Vec2::new(SLIDER_TRACK_PAD, 2.0));
     let pkg_span = (obs_pkg_hi - obs_pkg_lo).max(1e-9);
+    let lo_f = (f64::from(app.window_low) - obs_pkg_lo) / pkg_span;
+    let hi_f = (f64::from(app.window_high) - obs_pkg_lo) / pkg_span;
+    let span_f = (hi_f - lo_f).max(1e-12);
+    let inv_gamma = 1.0 / f64::from(app.gamma.clamp(0.1, 10.0));
+    let opacity = if app.opacity.is_finite() {
+        app.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     if !hist.is_empty() {
         let cols = 128usize;
@@ -68,7 +121,8 @@ pub fn draw_histogram(
         let max_b = buckets.iter().copied().max().unwrap_or(1).max(1) as f64;
         let denom = if log_scale { (max_b + 1.0).ln() } else { max_b };
         let bar_w = inner.width() / (cols as f32);
-        let fill = srgb_to_color32(app.color).gamma_multiply(if pal.dark { 0.55 } else { 0.72 });
+        let mut mesh = Mesh::default();
+        let tint_col = composite_bar_color(app.color, opacity, pal);
 
         for (i, &cnt) in buckets.iter().enumerate() {
             if cnt == 0 {
@@ -81,22 +135,39 @@ pub fn draw_histogram(
             };
             let h_frac = (num / denom).clamp(0.0, 1.0) as f32;
             let x0 = inner.left() + (i as f32) * bar_w;
+            let x1 = inner.left() + ((i + 1) as f32) * bar_w;
             let y0 = inner.bottom() - h_frac * (inner.height() - 4.0);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    Pos2::new(x0, y0),
-                    Pos2::new(x0 + bar_w + 0.5, inner.bottom()),
-                ),
-                0.0,
-                fill,
-            );
+            if y0 >= inner.bottom() {
+                continue;
+            }
+            let fill = if app.colormap == Colormap::Tint {
+                tint_col
+            } else {
+                let u = (i as f64 + 0.5) / (cols as f64);
+                let mut t = ((u - lo_f) / span_f).clamp(0.0, 1.0);
+                if app.invert {
+                    t = 1.0 - t;
+                }
+                let mapped = t.powf(inv_gamma) as f32;
+                composite_bar_color(sample_colormap_srgb(app.colormap, mapped), opacity, pal)
+            };
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices
+                .push(Vertex::untextured(Pos2::new(x0, y0), fill));
+            mesh.vertices
+                .push(Vertex::untextured(Pos2::new(x1, y0), fill));
+            mesh.vertices
+                .push(Vertex::untextured(Pos2::new(x1, inner.bottom()), fill));
+            mesh.vertices
+                .push(Vertex::untextured(Pos2::new(x0, inner.bottom()), fill));
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(Shape::mesh(mesh));
         }
     }
 
-    let lo_f = (f64::from(app.window_low) - obs_pkg_lo) / pkg_span;
-    let hi_f = (f64::from(app.window_high) - obs_pkg_lo) / pkg_span;
-    let span_f = (hi_f - lo_f).max(1e-12);
-    let inv_gamma = 1.0 / f64::from(app.gamma.clamp(0.1, 10.0));
     let mut u_samples = Vec::with_capacity(131);
     for i in 0..=128 {
         u_samples.push(i as f64 / 128.0);
@@ -121,7 +192,7 @@ pub fn draw_histogram(
             inner.bottom() - y_norm * (inner.height() - 4.0) - 1.0,
         ));
     }
-    painter.add(egui::Shape::line(
+    painter.add(Shape::line(
         curve_pts,
         Stroke::new(1.5, pal.text_primary.gamma_multiply(0.9)),
     ));

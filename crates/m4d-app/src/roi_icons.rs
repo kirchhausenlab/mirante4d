@@ -14,17 +14,21 @@ pub fn roi_tool_button(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     if ui.is_rect_visible(rect) {
         let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if selected {
+        let bg = if selected && resp.hovered() {
+            pal.highlight_hover
+        } else if selected {
             pal.highlight
         } else if resp.hovered() {
             pal.control_hover
         } else {
             Color32::TRANSPARENT
         };
-        let border = if selected {
+        let border = if selected && resp.hovered() {
+            Stroke::new(1.0, pal.text_primary)
+        } else if selected {
             Stroke::new(1.0, pal.indicator)
         } else if resp.hovered() {
-            Stroke::new(1.0, pal.border)
+            Stroke::new(1.0, pal.border_strong)
         } else {
             Stroke::NONE
         };

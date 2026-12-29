@@ -30,8 +30,9 @@ pub fn draw_panel_overlays(
 
     if kind == PanelKind::Volume3D {
         if state.show_scale_bar && state.camera.orthographic {
-            let um_per_px = (state.camera.ortho_half_height * 2.0) / f64::from(vp[1].max(1));
-            draw_scale_bar(&painter, rect, um_per_px, unit);
+            let um_per_pt = (state.camera.ortho_half_height.max(1e-3) * 2.0)
+                / f64::from(rect.height().max(1.0));
+            draw_scale_bar(&painter, rect, um_per_pt, unit);
         }
         draw_focus_3d_handles(&painter, session, roi_interact, rect, vp);
         draw_roi_3d_overlays(&painter, session, roi_interact, rect, vp, ctrl_held);
@@ -215,7 +216,8 @@ pub fn draw_panel_overlays(
     }
 
     if state.show_scale_bar {
-        draw_scale_bar(&painter, rect, plane.micrometers_per_pixel(), unit);
+        let um_per_pt = (plane.half_extent_uv[1] * 2.0) / f64::from(rect.height().max(1.0));
+        draw_scale_bar(&painter, rect, um_per_pt, unit);
     }
 }
 
@@ -358,20 +360,29 @@ fn draw_box_intersection_stroked(
 fn draw_scale_bar(
     painter: &egui::Painter,
     rect: Rect,
-    um_per_px: f64,
+    um_per_pt: f64,
     unit: Option<m4d_format::PhysicalUnit>,
 ) {
-    let Some(bar) = compute_scale_bar(um_per_px, rect.width() as u32, unit) else {
+    let Some(bar) = compute_scale_bar(um_per_pt, rect.width().max(0.0) as u32, unit) else {
         return;
     };
     let margin = 10.0;
-    let bar_w = bar
-        .pixel_width
-        .min((rect.width() - 2.0 * margin - 16.0).max(20.0));
-    let x0 = rect.left() + margin + 6.0;
-    let x1 = x0 + bar_w;
+    let pad_x = 6.0;
+    let font = egui::FontId::new(11.0, crate::theme::semibold_family());
+    let label_w = crate::viewer_bar::measure_text_width(painter, &bar.label, &font);
+    let max_inner_w = (rect.width() - 2.0 * margin - 2.0 * pad_x).max(20.0);
+    let bar_w = bar.pixel_width.min(max_inner_w);
+    let content_w = bar_w.max(label_w).min(max_inner_w);
+    let pill_left = rect.left() + margin;
+    let pill_right = (pill_left + content_w + 2.0 * pad_x).min(rect.right() - margin);
+    let cx = (pill_left + pill_right) * 0.5;
+    let x0 = cx - bar_w * 0.5;
+    let x1 = cx + bar_w * 0.5;
     let y = rect.bottom() - margin - 6.0;
-    let pill = Rect::from_min_max(Pos2::new(x0 - 6.0, y - 20.0), Pos2::new(x1 + 6.0, y + 6.0));
+    let pill = Rect::from_min_max(
+        Pos2::new(pill_left, y - 20.0),
+        Pos2::new(pill_right, y + 6.0),
+    );
     painter.rect_filled(
         pill,
         egui::CornerRadius::same(3),
@@ -382,10 +393,10 @@ fn draw_scale_bar(
         Stroke::new(4.0, Color32::WHITE),
     );
     painter.text(
-        Pos2::new((x0 + x1) * 0.5, y - 5.0),
+        Pos2::new(cx, y - 5.0),
         egui::Align2::CENTER_BOTTOM,
         bar.label,
-        egui::FontId::new(11.0, crate::theme::semibold_family()),
+        font,
         Color32::WHITE,
     );
 }

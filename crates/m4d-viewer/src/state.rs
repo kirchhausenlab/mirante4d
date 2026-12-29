@@ -456,7 +456,7 @@ impl ViewerState {
             resolution_scale: 1.0,
             interactive_res_scale: true,
             movement_speed: 1.0,
-            histogram_log_scale: true,
+            histogram_log_scale: false,
             rescale_sliders: false,
             physical_unit_override: manifest.preferred_physical_unit,
             budgets,
@@ -469,6 +469,11 @@ impl ViewerState {
     pub fn effective_physical_unit(&self, manifest: &Manifest) -> Option<PhysicalUnit> {
         self.physical_unit_override
             .or(manifest.preferred_physical_unit)
+            .or_else(|| {
+                manifest
+                    .voxel_spacing_micrometers
+                    .map(|_| PhysicalUnit::Micrometer)
+            })
     }
 
     pub fn active_focus_bounds(&self) -> Option<ClipBounds> {

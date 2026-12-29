@@ -1,3 +1,4 @@
+use crate::widgets::selectable_value_item;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use m4d_annotations::RoiShape;
 use m4d_viewer::{PlotData, PlotMetric, ViewerCommand, ViewerSession};
@@ -132,9 +133,15 @@ pub fn show_roi_plot_window(
             let measure_busy = session.annotations().is_measure_running();
 
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut plot_state.mode, RoiPlotMode::LineProfile, "Profile");
+                selectable_value_item(
+                    ui,
+                    &mut plot_state.mode,
+                    RoiPlotMode::LineProfile,
+                    "Profile",
+                );
                 if multi_t {
-                    ui.selectable_value(
+                    selectable_value_item(
+                        ui,
                         &mut plot_state.mode,
                         RoiPlotMode::TimeSeries,
                         "Time Series",
@@ -163,7 +170,12 @@ pub fn show_roi_plot_window(
                         .selected_text(metric_label(plot_state.metric))
                         .show_ui(ui, |ui| {
                             for m in PlotMetric::ALL {
-                                ui.selectable_value(&mut plot_state.metric, m, metric_label(m));
+                                selectable_value_item(
+                                    ui,
+                                    &mut plot_state.metric,
+                                    m,
+                                    metric_label(m),
+                                );
                             }
                         });
                     if ui

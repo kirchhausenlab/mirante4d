@@ -152,7 +152,10 @@ fn appearance_auto_contrast_invert_viridis_gamma_and_dual_range_slider() {
         "Invert must reverse bright/dark quadrant ordering"
     );
 
-    app.click_exact_text("Log");
+    assert!(!app.app.session().unwrap().state().histogram_log_scale);
+    app.click_exact_text("Log scale");
+    assert!(app.app.session().unwrap().state().histogram_log_scale);
+    app.click_exact_text("Log scale");
     assert!(!app.app.session().unwrap().state().histogram_log_scale);
 
     app.click_exact_text("Reset");
@@ -179,8 +182,8 @@ fn appearance_auto_contrast_invert_viridis_gamma_and_dual_range_slider() {
     let min_rect = app.find_exact_text("Minimum").expect("Minimum label");
     let max_rect = app.find_exact_text("Maximum").expect("Maximum label");
     let slider_y = min_rect.bottom() + 34.0;
-    let x_left = min_rect.left() + 8.0;
-    let x_right = max_rect.right() - 8.0;
+    let x_left = min_rect.left() + 6.0;
+    let x_right = max_rect.right() - 6.0;
     let span_x = x_right - x_left;
 
     let init_ch = app.app.session().unwrap().state().channels[0];

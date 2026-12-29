@@ -7,10 +7,12 @@ use crate::theme::{
     UiPalette, UiSurface, apply_theme, install_fonts, section_heading, semibold_text,
 };
 use crate::tracks_ui::{TracksUiAction, show_tracks_panel};
-use crate::viewer_bar::TopBarAction;
+use crate::viewer_bar::{TopBarAction, measure_text_width};
 use crate::vr_roi_ui::{VrRoiUiAction, draw_vr_rois_tab};
-use crate::widgets::{labeled_row, segmented_button};
-use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+use crate::widgets::{
+    emphasized_button, labeled_row, segmented_button, show_slider_u32, toggle_button,
+};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use m4d_video_enc::EncoderBackendKind;
 use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
 use m4d_vr::{
@@ -52,7 +54,7 @@ fn confirm_matches_state(
     }
 }
 
-fn draw_vr_menu_tabs(ui: &mut egui::Ui, tab: &mut VrMenuTab, dyn_lbl: &str, pal: &UiPalette) {
+fn draw_vr_menu_tabs(ui: &mut egui::Ui, tab: &mut VrMenuTab, dyn_lbl: &str) {
     let items = [
         (VrMenuTab::Channel, dyn_lbl),
         (VrMenuTab::Rois, "ROIs"),
@@ -65,18 +67,14 @@ fn draw_vr_menu_tabs(ui: &mut egui::Ui, tab: &mut VrMenuTab, dyn_lbl: &str, pal:
         ui.spacing_mut().item_spacing.x = 4.0;
         for (t, lbl) in items {
             let active = *tab == t;
-            let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            }))
-            .fill(if active { pal.highlight } else { pal.control })
-            .stroke(Stroke::new(
-                1.0,
-                if active { pal.indicator } else { pal.border },
-            ))
-            .min_size(Vec2::new(w, 26.0));
-            if ui.add(btn).clicked() {
+            if toggle_button(
+                ui,
+                RichText::new(lbl).size(12.0),
+                active,
+                Vec2::new(w, 26.0),
+            )
+            .clicked()
+            {
                 *tab = t;
             }
         }
@@ -260,14 +258,13 @@ pub fn draw_vr_desktop_screen(
 
                                     ui.add_space(14.0);
                                     ui.vertical_centered(|ui| {
-                                        let btn = egui::Button::new(
-                                            semibold_text("Return to desktop", 13.5)
-                                                .color(pal.text_primary),
+                                        if emphasized_button(
+                                            ui,
+                                            semibold_text("Return to desktop", 13.5),
+                                            Vec2::new(200.0, 34.0),
                                         )
-                                        .fill(pal.highlight)
-                                        .stroke(Stroke::new(1.0, pal.indicator))
-                                        .min_size(Vec2::new(200.0, 34.0));
-                                        if ui.add(btn).clicked() {
+                                        .clicked()
+                                        {
                                             action = VrDesktopAction::ReturnToDesktop;
                                         }
                                     });
@@ -344,19 +341,42 @@ pub fn draw_vr_in_headset_menu(
     if t_count > 1 {
         let cur_t = session.state().timepoint;
         let playing = session.playback().is_playing();
+        let val_font = FontId::monospace(12.0);
+        let counter_w =
+            measure_text_width(ui.painter(), &format!("{t_count}/{t_count}"), &val_font) + 4.0;
         ui.horizontal(|ui| {
             if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
                 session.toggle_playback(now);
             }
+            let slider_w =
+                (ui.available_width() - counter_w - ui.spacing().item_spacing.x).max(40.0);
             let mut t_display = cur_t + 1;
             if ui
-                .add_enabled(!playing, egui::Slider::new(&mut t_display, 1..=t_count))
+                .add_enabled_ui(!playing, |ui| {
+                    show_slider_u32(
+                        ui,
+                        &mut t_display,
+                        1..=t_count,
+                        slider_w,
+                        "Current timepoint",
+                    )
+                })
+                .inner
                 .changed()
             {
                 let next_t = t_display.saturating_sub(1);
                 session.dispatch(ViewerCommand::SetTimepoint(next_t));
                 session.playback_mut().on_manual_seek(next_t, now);
             }
+            let (cnt_rect, _) =
+                ui.allocate_exact_size(Vec2::new(counter_w, 22.0), egui::Sense::hover());
+            ui.painter().text(
+                Pos2::new(cnt_rect.right(), cnt_rect.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{}/{t_count}", cur_t + 1),
+                val_font,
+                pal.text_primary,
+            );
         });
         ui.separator();
     }
@@ -390,7 +410,7 @@ pub fn draw_vr_in_headset_menu(
         ChannelSelection::Segmentation(_) => "Seg",
         ChannelSelection::Tracks(_) => "Tracks",
     };
-    draw_vr_menu_tabs(ui, tab, dyn_lbl, &pal);
+    draw_vr_menu_tabs(ui, tab, dyn_lbl);
     if prev_tab == VrMenuTab::Render
         && *tab != VrMenuTab::Render
         && session.state().focus_roi.draft_bounds.is_some()

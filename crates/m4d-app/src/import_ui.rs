@@ -3,7 +3,7 @@ use crate::import_state::{
     DestinationMode, FinishedImport, ImportUiAction, ImportWizardState, phase_label,
 };
 use crate::theme::{UiPalette, section_heading, semibold_text};
-use crate::widgets::{labeled_row, segmented_button};
+use crate::widgets::{labeled_row, segmented_button, selectable_value_item};
 use egui::{CornerRadius, Rect, RichText, Stroke};
 use m4d_format::{IntensityType, PhysicalUnit};
 use std::sync::atomic::Ordering;
@@ -325,7 +325,7 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
                             PhysicalUnit::Micrometer,
                             PhysicalUnit::Millimeter,
                         ] {
-                            ui.selectable_value(&mut state.spacing_unit, u, u.symbol());
+                            selectable_value_item(ui, &mut state.spacing_unit, u, u.symbol());
                         }
                     });
                 if state.spacing_unit != prev_unit {

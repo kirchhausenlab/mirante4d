@@ -1,5 +1,5 @@
 use crate::theme::UiPalette;
-use crate::widgets::segmented_button;
+use crate::widgets::{segmented_button, selectable_item};
 use egui::{Color32, RichText};
 use m4d_viewer::{ActiveTool, RoiToolKind, ViewerCommand, ViewerSession};
 
@@ -98,7 +98,7 @@ pub fn draw_vr_rois_tab(
                 2.0,
                 Color32::from_rgb(rec.color_rgb[0], rec.color_rgb[1], rec.color_rgb[2]),
             );
-            if ui.selectable_label(is_sel, &rec.name).clicked() {
+            if selectable_item(ui, is_sel, &rec.name).clicked() {
                 session.select_saved_roi(rec.id, false);
             }
         });

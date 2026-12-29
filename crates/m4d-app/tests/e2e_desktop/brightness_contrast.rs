@@ -17,8 +17,8 @@ fn slider_rail_y(app: &E2eApp, label: &str) -> (f32, f32, f32) {
         .find_exact_text("Maximum")
         .or_else(|| app.find_exact_text("Settings"))
         .expect("sidebar anchor");
-    let x_left = lbl_rect.left() + 8.0;
-    let x_right = max_rect.right().max(lbl_rect.left() + 220.0) - 8.0;
+    let x_left = lbl_rect.left() + 6.0;
+    let x_right = max_rect.right().max(lbl_rect.left() + 220.0) - 6.0;
     let y = lbl_rect.bottom() + 11.0;
     (x_left, x_right, y)
 }
@@ -102,7 +102,7 @@ fn imagej_contrast_and_brightness_unclamped_persistence_and_histogram_curve() {
     let hist_bottom = auto_rect.top() - 4.0;
     let hist_top = hist_bottom - 84.0;
     let hist_left = auto_rect.left() + 12.0;
-    let hist_right = app.find_exact_text("Log").expect("Log button").right() - 12.0;
+    let hist_right = app.find_exact_text("Reset").expect("Reset button").right() - 12.0;
     let x_near_left = (hist_left + (hist_right - hist_left) * 0.12) as u32;
     let x_near_right = (hist_left + (hist_right - hist_left) * 0.88) as u32;
     let curve_y_at = |x: u32| -> f32 {
@@ -441,10 +441,10 @@ fn histogram_invert_gamma_parity_dual_range_inchworm_and_rescale_sliders() {
 
     let frame = app.read_frame_rgba8();
     let auto_rect = app.find_exact_text("Auto").expect("Auto button");
-    let log_rect = app.find_exact_text("Log").expect("Log button");
+    let reset_rect = app.find_exact_text("Reset").expect("Reset button");
     let hist_bottom = auto_rect.top() - 4.0;
     let hist_top = hist_bottom - 84.0;
-    let mid_x = ((auto_rect.left() + log_rect.right()) * 0.5) as u32;
+    let mid_x = ((auto_rect.left() + reset_rect.right()) * 0.5) as u32;
     let mut best_y = hist_top;
     let mut best_lum = 0u16;
     for y in (hist_top as u32 + 3)..(hist_bottom as u32 - 3) {
@@ -476,8 +476,8 @@ fn histogram_invert_gamma_parity_dual_range_inchworm_and_rescale_sliders() {
     let min_rect = app.find_exact_text("Minimum").expect("Minimum");
     let max_rect = app.find_exact_text("Maximum").expect("Maximum");
     let slider_y = min_rect.bottom() + 34.0;
-    let x_left = min_rect.left() + 10.0;
-    let x_right = max_rect.right() - 10.0;
+    let x_left = min_rect.left() + 6.0;
+    let x_right = max_rect.right() - 6.0;
     let span_x = x_right - x_left;
     let [ch0_obs_lo, ch0_obs_hi] = app.app.session().unwrap().manifest().channels[0]
         .observed_package_range(app.app.session().unwrap().histogram(0));
@@ -671,7 +671,7 @@ fn auto_contrast_iso_init_tiny_float_clipping_and_fps_cap() {
         .expect("Clipping X label");
     let dims = app.app.session().unwrap().manifest().dimensions_xyz;
     let clip_slider_y = x_lbl.bottom() + 14.0;
-    let clip_x0 = x_lbl.left() + 10.0;
+    let clip_x0 = x_lbl.left() + 6.0;
     let clip_x1 = clip_x0 + 220.0;
     let before_clip = app.app.session().unwrap().state().volume_params.clip;
     app.drag(
@@ -697,6 +697,7 @@ fn auto_contrast_iso_init_tiny_float_clipping_and_fps_cap() {
 
     app.click_exact_text("Settings");
     app.step();
+    let initial_fps = app.app.session().unwrap().playback().fps();
     let (fps_l, fps_r, fps_y) = slider_rail_y(&app, "FPS cap");
     app.drag(
         &[
@@ -707,7 +708,9 @@ fn auto_contrast_iso_init_tiny_float_clipping_and_fps_cap() {
     );
     let fps = app.app.session().unwrap().playback().fps();
     assert!(
-        fps.fract().abs() < 1e-9 && (1.0..=120.0).contains(&fps),
-        "FPS cap slider must set exact integer FPS, got {fps}"
+        fps.fract().abs() < 1e-9
+            && (1.0..=120.0).contains(&fps)
+            && (fps - initial_fps).abs() >= 1.0,
+        "FPS cap slider must update to exact integer FPS, got {fps} (was {initial_fps})"
     );
 }

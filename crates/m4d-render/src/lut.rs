@@ -21,6 +21,13 @@ impl Colormap {
         Colormap::Turbo,
     ];
 
+    pub const GRADIENT_MAPS: [Colormap; 4] = [
+        Colormap::Grayscale,
+        Colormap::Viridis,
+        Colormap::Magma,
+        Colormap::Turbo,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Tint => "Tint",
@@ -84,8 +91,36 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-fn lerp_stops(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
-    let clamped = t.clamp(0.0, 1.0);
+const VIRIDIS_STOPS: [(f32, [f32; 3]); 5] = [
+    (0.0, [0.267, 0.005, 0.329]),
+    (0.25, [0.230, 0.322, 0.546]),
+    (0.5, [0.128, 0.567, 0.551]),
+    (0.75, [0.369, 0.789, 0.383]),
+    (1.0, [0.993, 0.906, 0.144]),
+];
+
+const MAGMA_STOPS: [(f32, [f32; 3]); 5] = [
+    (0.0, [0.001, 0.000, 0.014]),
+    (0.25, [0.317, 0.071, 0.485]),
+    (0.5, [0.716, 0.215, 0.475]),
+    (0.75, [0.987, 0.535, 0.382]),
+    (1.0, [0.987, 0.991, 0.750]),
+];
+
+const TURBO_STOPS: [(f32, [f32; 3]); 5] = [
+    (0.0, [0.190, 0.072, 0.232]),
+    (0.25, [0.158, 0.533, 0.961]),
+    (0.5, [0.275, 0.892, 0.486]),
+    (0.75, [0.965, 0.730, 0.145]),
+    (1.0, [0.479, 0.016, 0.011]),
+];
+
+fn lerp_stops_srgb(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
+    let clamped = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     for pair in stops.windows(2) {
         let (t0, c0) = pair[0];
         let (t1, c1) = pair[1];
@@ -96,18 +131,36 @@ fn lerp_stops(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
                 0.0
             };
             return [
-                srgb_to_linear(c0[0] + (c1[0] - c0[0]) * f),
-                srgb_to_linear(c0[1] + (c1[1] - c0[1]) * f),
-                srgb_to_linear(c0[2] + (c1[2] - c0[2]) * f),
+                c0[0] + (c1[0] - c0[0]) * f,
+                c0[1] + (c1[1] - c0[1]) * f,
+                c0[2] + (c1[2] - c0[2]) * f,
             ];
         }
     }
-    let last = stops[stops.len() - 1].1;
+    stops[stops.len() - 1].1
+}
+
+fn lerp_stops(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
+    let srgb = lerp_stops_srgb(stops, t);
     [
-        srgb_to_linear(last[0]),
-        srgb_to_linear(last[1]),
-        srgb_to_linear(last[2]),
+        srgb_to_linear(srgb[0]),
+        srgb_to_linear(srgb[1]),
+        srgb_to_linear(srgb[2]),
     ]
+}
+
+pub fn sample_colormap_srgb(cmap: Colormap, t: f32) -> [f32; 3] {
+    let clamped = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match cmap {
+        Colormap::Tint | Colormap::Grayscale => [clamped, clamped, clamped],
+        Colormap::Viridis => lerp_stops_srgb(&VIRIDIS_STOPS, clamped),
+        Colormap::Magma => lerp_stops_srgb(&MAGMA_STOPS, clamped),
+        Colormap::Turbo => lerp_stops_srgb(&TURBO_STOPS, clamped),
+    }
 }
 
 #[repr(C)]
@@ -117,37 +170,15 @@ pub struct LutColor {
 }
 
 pub fn build_builtin_lut_table() -> Vec<LutColor> {
-    const VIRIDIS: [(f32, [f32; 3]); 5] = [
-        (0.0, [0.267, 0.005, 0.329]),
-        (0.25, [0.230, 0.322, 0.546]),
-        (0.5, [0.128, 0.567, 0.551]),
-        (0.75, [0.369, 0.789, 0.383]),
-        (1.0, [0.993, 0.906, 0.144]),
-    ];
-    const MAGMA: [(f32, [f32; 3]); 5] = [
-        (0.0, [0.001, 0.000, 0.014]),
-        (0.25, [0.317, 0.071, 0.485]),
-        (0.5, [0.716, 0.215, 0.475]),
-        (0.75, [0.987, 0.535, 0.382]),
-        (1.0, [0.987, 0.991, 0.750]),
-    ];
-    const TURBO: [(f32, [f32; 3]); 5] = [
-        (0.0, [0.190, 0.072, 0.232]),
-        (0.25, [0.158, 0.533, 0.961]),
-        (0.5, [0.275, 0.892, 0.486]),
-        (0.75, [0.965, 0.730, 0.145]),
-        (1.0, [0.479, 0.016, 0.011]),
-    ];
-
     let mut table = Vec::with_capacity(Colormap::ALL.len() * LUT_ENTRIES);
     for cmap in Colormap::ALL {
         for i in 0..LUT_ENTRIES {
             let t = i as f32 / (LUT_ENTRIES - 1) as f32;
             let rgb = match cmap {
                 Colormap::Tint | Colormap::Grayscale => [t, t, t],
-                Colormap::Viridis => lerp_stops(&VIRIDIS, t),
-                Colormap::Magma => lerp_stops(&MAGMA, t),
-                Colormap::Turbo => lerp_stops(&TURBO, t),
+                Colormap::Viridis => lerp_stops(&VIRIDIS_STOPS, t),
+                Colormap::Magma => lerp_stops(&MAGMA_STOPS, t),
+                Colormap::Turbo => lerp_stops(&TURBO_STOPS, t),
             };
             table.push(LutColor {
                 rgba: [rgb[0], rgb[1], rgb[2], 1.0],

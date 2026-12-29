@@ -363,15 +363,20 @@ pub(crate) fn draw_transient_readouts(
         emit_gap(ui, &mut cur_x, &mut first);
         let (pr, presp) = ui.allocate_exact_size(Vec2::new(pill_w, 20.0), Sense::click());
         let bg = if presp.hovered() {
-            pal.control_hover
+            pal.highlight_hover
         } else {
             pal.highlight
+        };
+        let border_col = if presp.hovered() {
+            pal.text_primary
+        } else {
+            pal.indicator
         };
         ui.painter().rect(
             pr,
             CornerRadius::same(10),
             bg,
-            Stroke::new(1.0, pal.indicator),
+            Stroke::new(1.0, border_col),
             StrokeKind::Inside,
         );
         ui.painter().text(

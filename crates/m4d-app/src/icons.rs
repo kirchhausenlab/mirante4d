@@ -56,17 +56,21 @@ pub fn icon_button(
 
     if ui.is_rect_visible(rect) {
         let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if selected {
+        let bg = if selected && enabled && resp.hovered() {
+            pal.highlight_hover
+        } else if selected {
             pal.highlight
         } else if enabled && resp.hovered() {
             pal.control_hover
         } else {
             Color32::TRANSPARENT
         };
-        let border = if selected {
+        let border = if selected && enabled && resp.hovered() {
+            Stroke::new(1.0, pal.text_primary)
+        } else if selected {
             Stroke::new(1.0, pal.indicator)
         } else if enabled && resp.hovered() {
-            Stroke::new(1.0, pal.border)
+            Stroke::new(1.0, pal.border_strong)
         } else {
             Stroke::NONE
         };
@@ -110,7 +114,9 @@ pub fn toolbar_icon_button_styled(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>) 
 
     if ui.is_rect_visible(rect) {
         let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if spec.selected {
+        let bg = if spec.selected && spec.enabled && resp.hovered() {
+            pal.highlight_hover
+        } else if spec.selected {
             pal.highlight
         } else if spec.enabled && resp.hovered() {
             pal.control_hover
@@ -121,6 +127,8 @@ pub fn toolbar_icon_button_styled(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>) 
             && let Some(col) = spec.accent
         {
             col
+        } else if spec.selected && spec.enabled && resp.hovered() {
+            pal.text_primary
         } else if spec.selected {
             pal.indicator
         } else if spec.enabled && resp.hovered() {
@@ -185,14 +193,18 @@ pub fn overlay_icon_button(
     let resp = ui.interact(rect, id, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     if ui.is_rect_visible(rect) {
-        let bg = if active {
+        let bg = if active && resp.hovered() {
+            Color32::from_rgba_unmultiplied(80, 96, 106, 232)
+        } else if active {
             Color32::from_rgba_unmultiplied(64, 76, 84, 220)
         } else if resp.hovered() {
             Color32::from_rgba_unmultiplied(46, 52, 58, 220)
         } else {
             Color32::from_rgba_unmultiplied(18, 20, 22, 175)
         };
-        let border = if active {
+        let border = if active && resp.hovered() {
+            Color32::from_rgba_unmultiplied(215, 226, 232, 235)
+        } else if active {
             Color32::from_rgba_unmultiplied(169, 186, 194, 210)
         } else if resp.hovered() {
             Color32::from_rgba_unmultiplied(140, 152, 160, 180)

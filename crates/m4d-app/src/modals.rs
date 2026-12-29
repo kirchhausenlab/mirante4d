@@ -1,7 +1,7 @@
 use crate::controls_modal::show_controls_window;
 use crate::set_measurements_modal::show_set_measurements_modal;
 use crate::theme::{UiPalette, semibold_text};
-use crate::widgets::segmented_button;
+use crate::widgets::{segmented_button, selectable_value_item};
 use egui::RichText;
 use m4d_annotations::TiffExportLayout;
 use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
@@ -358,7 +358,12 @@ pub fn show_modals(
                         .selected_text(prev_name)
                         .show_ui(ui, |ui| {
                             for sc in &seg_channels {
-                                ui.selectable_value(&mut modal.seg_channel_id, sc.id, &sc.name);
+                                selectable_value_item(
+                                    ui,
+                                    &mut modal.seg_channel_id,
+                                    sc.id,
+                                    &sc.name,
+                                );
                             }
                         });
                 });

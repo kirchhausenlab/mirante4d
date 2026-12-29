@@ -267,7 +267,7 @@ impl VolumeUniforms {
             ],
             light_dir: [light_world.x, light_world.y, light_world.z, 0.0],
             light_params: [
-                finite_or(params.lighting.ambient, 0.25).max(0.0),
+                finite_or(params.lighting.ambient, 0.0).max(0.0),
                 finite_or(params.lighting.diffuse, 0.75).max(0.0),
                 finite_or(params.lighting.specular, 0.25).max(0.0),
                 0.0,

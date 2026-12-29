@@ -754,3 +754,90 @@ fn cadence_shares_brick_cap_2d_first_with_coarsest_3d_reserved_and_stable_nonloo
     }
     session.close_clean();
 }
+
+#[test]
+fn effective_physical_unit_fallback_and_new_viewer_defaults() {
+    let dir = tempdir().unwrap();
+    let dims = [32, 32, 16];
+    let levels = vec![LevelInfo {
+        dimensions_xyz: dims,
+        scale_xyz: [1, 1, 1],
+    }];
+
+    let write_pkg =
+        |name: &str, spacing: Option<[f64; 3]>, pref: Option<PhysicalUnit>| -> std::path::PathBuf {
+            let dest = dir.path().join(name);
+            let manifest = Manifest {
+                format_version: FORMAT_VERSION,
+                package_identifier: Uuid::new_v4(),
+                dataset_name: name.to_string(),
+                dataset_description: String::new(),
+                dimensions_xyz: dims,
+                timepoint_count: 1,
+                voxel_spacing_micrometers: spacing,
+                preferred_physical_unit: pref,
+                time_step_seconds: None,
+                intensity_type: IntensityType::U16,
+                brick_core_dim: BRICK_CORE_DIM,
+                brick_halo: BRICK_HALO,
+                levels: levels.clone(),
+                channels: vec![ChannelInfo {
+                    label: "Ch0".to_string(),
+                    source_type: "u16".to_string(),
+                    package_range: [0, 65535],
+                    source_range: [0.0, 65535.0],
+                    valid_observed_range: [0.0, 1000.0],
+                }],
+                packaged_segmentations: vec![],
+                shard_count: 0,
+            };
+            let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+            let payload = vec![500u16; BRICK_PAYLOAD_VOXELS];
+            writer
+                .write_brick_u16(
+                    BrickKey {
+                        t: 0,
+                        c: 0,
+                        lod: 0,
+                        bx: 0,
+                        by: 0,
+                        bz: 0,
+                    },
+                    &payload,
+                )
+                .unwrap();
+            let hist = vec![1u64; IntensityType::U16.histogram_bins()];
+            writer.finish(&[hist], true).unwrap()
+        };
+
+    let pkg_spaced = write_pkg("spaced_no_pref.m4d", Some([0.5, 0.5, 1.0]), None);
+    let mut s_spaced = ViewerSession::open(&pkg_spaced, MemoryBudgets::auto_detect()).unwrap();
+    assert_eq!(
+        s_spaced
+            .state()
+            .effective_physical_unit(s_spaced.manifest()),
+        Some(PhysicalUnit::Micrometer)
+    );
+    assert!(!s_spaced.state().histogram_log_scale);
+    assert_eq!(s_spaced.state().volume_params.lighting.ambient, 0.0);
+    s_spaced.dispatch(ViewerCommand::SetPhysicalUnit(Some(
+        PhysicalUnit::Nanometer,
+    )));
+    assert_eq!(
+        s_spaced
+            .state()
+            .effective_physical_unit(s_spaced.manifest()),
+        Some(PhysicalUnit::Nanometer)
+    );
+    s_spaced.close_clean();
+
+    let pkg_unspaced = write_pkg("no_spacing.m4d", None, None);
+    let mut s_unspaced = ViewerSession::open(&pkg_unspaced, MemoryBudgets::auto_detect()).unwrap();
+    assert_eq!(
+        s_unspaced
+            .state()
+            .effective_physical_unit(s_unspaced.manifest()),
+        None
+    );
+    s_unspaced.close_clean();
+}

@@ -440,15 +440,21 @@ fn draw_floating_panel_chrome(
             sec_resp
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, true, "Sections"));
             hovered_any |= sec_resp.hovered();
-            let bg = if sec_active {
+            let bg = if sec_active && sec_resp.hovered() {
+                Color32::from_rgba_unmultiplied(78, 92, 100, 232)
+            } else if sec_active {
                 Color32::from_rgba_unmultiplied(59, 68, 72, 220)
             } else if sec_resp.hovered() {
                 Color32::from_rgba_unmultiplied(44, 48, 52, 210)
             } else {
                 Color32::from_rgba_unmultiplied(18, 20, 22, 180)
             };
-            let border = if sec_active {
+            let border = if sec_active && sec_resp.hovered() {
+                Color32::from_rgba_unmultiplied(215, 226, 232, 235)
+            } else if sec_active {
                 Color32::from_rgba_unmultiplied(169, 186, 194, 220)
+            } else if sec_resp.hovered() {
+                Color32::from_rgba_unmultiplied(140, 152, 160, 185)
             } else {
                 Color32::from_rgba_unmultiplied(92, 100, 106, 140)
             };
@@ -464,7 +470,7 @@ fn draw_floating_panel_chrome(
                 egui::Align2::CENTER_CENTER,
                 "Sections",
                 FontId::new(11.5, semibold_family()),
-                if sec_active {
+                if sec_active || sec_resp.hovered() {
                     Color32::from_rgb(235, 240, 244)
                 } else {
                     Color32::from_rgb(185, 194, 200)

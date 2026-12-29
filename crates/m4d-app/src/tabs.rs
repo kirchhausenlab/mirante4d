@@ -410,7 +410,11 @@ pub(crate) fn show_tab_bar(
             let is_dragged = drag.is_some_and(|st| st.active && st.tab_id == tab.id);
             if ui.is_rect_visible(tab_rect) {
                 let painter = ui.painter();
-                let bg = if spec.is_active || is_dragged {
+                let bg = if is_dragged {
+                    pal.highlight
+                } else if spec.is_active && body_resp.hovered() {
+                    pal.highlight_hover
+                } else if spec.is_active {
                     pal.highlight
                 } else if body_resp.hovered() {
                     pal.control_hover
@@ -426,10 +430,15 @@ pub(crate) fn show_tab_bar(
                 };
                 painter.rect_filled(tab_rect, CornerRadius::same(3), bg);
                 if close_resp.hovered() && !drag_suppress_tooltips {
+                    let close_bg = if spec.is_active {
+                        pal.highlight_hover
+                    } else {
+                        pal.control_hover
+                    };
                     painter.rect_filled(
                         close_rect.shrink2(Vec2::new(1.0, 1.0)),
                         CornerRadius::same(2),
-                        pal.control_hover,
+                        close_bg,
                     );
                 }
                 painter.rect_stroke(
@@ -463,7 +472,7 @@ pub(crate) fn show_tab_bar(
                     Pos2::new(txt_left, tab_rect.top()),
                     Pos2::new(txt_left + spec.label_w + 1.0, tab_rect.bottom()),
                 );
-                let fg = if spec.is_active {
+                let fg = if spec.is_active || body_resp.hovered() {
                     pal.text_primary
                 } else {
                     pal.text_secondary

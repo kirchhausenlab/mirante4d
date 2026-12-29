@@ -3,7 +3,7 @@ use crate::icons::{Icon, icon_button};
 use crate::import_state::{ImportUiAction, ImportWizardState, parse_seed_list};
 use crate::import_ui::card_frame;
 use crate::theme::{UiPalette, section_heading, semibold_text};
-use crate::widgets::segmented_button;
+use crate::widgets::{segmented_button, show_slider_u32};
 use egui::{Rect, RichText};
 use m4d_packaging::{ChannelSourceKind, SourceDataset, resolve_background_seeds};
 
@@ -302,7 +302,19 @@ pub(crate) fn show_channels_section(
                         }
                         ui.horizontal(|ui| {
                             ui.label("Mask dilation");
-                            ui.add(egui::Slider::new(&mut row.bg_dilation, 0..=8));
+                            show_slider_u32(
+                                ui,
+                                &mut row.bg_dilation,
+                                0..=8,
+                                110.0,
+                                "Mask dilation",
+                            );
+                            ui.label(
+                                RichText::new(format!("{}", row.bg_dilation))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.text_primary),
+                            );
                             ui.add_enabled(
                                 !row.source_paths.is_empty(),
                                 egui::Checkbox::new(

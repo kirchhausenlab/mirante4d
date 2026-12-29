@@ -5,7 +5,8 @@ use crate::readouts_bar::{draw_bar_divider, readout_fonts};
 use crate::start_ui::format_spacing;
 use crate::theme::{UiPalette, UiSurface, semibold_family, semibold_text};
 use crate::viewer_menus::draw_left_menus;
-use egui::{Align, FontId, Layout, Pos2, Rect, RichText, Stroke, UiBuilder, Vec2};
+use crate::widgets::toggle_button;
+use egui::{Align, FontId, Layout, Pos2, Rect, RichText, UiBuilder, Vec2};
 use m4d_format::{PhysicalUnit, dataset_physical_extent};
 use m4d_viewer::{FrameReport, LayoutMode, PanelKind, ViewerCommand, ViewerSession};
 
@@ -162,18 +163,15 @@ pub fn show_menu_bar(
         } else {
             format!("Show {lbl} alone")
         };
-        let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        }))
-        .fill(if active { pal.highlight } else { pal.control })
-        .stroke(Stroke::new(
-            1.0,
-            if active { pal.indicator } else { pal.border },
-        ))
-        .min_size(Vec2::new(30.0, btn_h));
-        if right_ui.add(btn).on_hover_text(tip).clicked() {
+        if toggle_button(
+            &mut right_ui,
+            RichText::new(lbl).size(12.0),
+            active,
+            Vec2::new(30.0, btn_h),
+        )
+        .on_hover_text(tip)
+        .clicked()
+        {
             if active {
                 session.dispatch(ViewerCommand::ToggleMaximizePanel(kind));
             } else {

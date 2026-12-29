@@ -2,16 +2,17 @@ use crate::icons::{Icon, paint_icon, toolbar_icon_button};
 use crate::intensity_window::{channel_value_reserve, format_channel_readout};
 use crate::theme::{UiPalette, UiSurface, semibold_family};
 use crate::viewer_bar::{TopBarAction, measure_text_width, truncate_to_width};
-use crate::widgets::srgb_to_color32;
+use crate::widgets::paint_channel_swatch;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind,
-    UiBuilder, Vec2,
+    Align, Align2, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder,
+    Vec2,
 };
+use m4d_render::Colormap;
 use m4d_viewer::{ChannelSelection, ViewerCommand, ViewerSession};
 use std::time::Duration;
 
 const EYE_WIDTH: f32 = 26.0;
-const SWATCH_SIZE: f32 = 10.0;
+const SWATCH_SIZE: f32 = 14.0;
 const MIN_LABEL_W: f32 = 24.0;
 const MAX_LABEL_W: f32 = 140.0;
 const TAB_GAP: f32 = 5.0;
@@ -30,7 +31,7 @@ enum ChannelTabKind {
 struct ChannelTabSpec {
     kind: ChannelTabKind,
     id_tag: (u8, u32),
-    swatch: Option<Color32>,
+    swatch: Option<([f32; 3], Colormap)>,
     full_label: String,
     display_title: String,
     selected: bool,
@@ -106,8 +107,8 @@ pub fn show_channels_bar(
         } else {
             None
         };
-        let fixed_chrome_w = 7.0
-            + (SWATCH_SIZE + 6.0)
+        let fixed_chrome_w = 5.0
+            + (SWATCH_SIZE + 4.0)
             + value_slot.as_ref().map_or(0.0, |(_, w, _)| 6.0 + *w)
             + 4.0
             + EYE_WIDTH;
@@ -117,7 +118,7 @@ pub fn show_channels_bar(
         specs.push(ChannelTabSpec {
             kind: ChannelTabKind::Intensity(idx),
             id_tag: (0, idx as u32),
-            swatch: Some(srgb_to_color32(app.color)),
+            swatch: Some((app.color, app.colormap)),
             full_label: ch_info.label.clone(),
             display_title: ch_info.label.clone(),
             selected: is_sel,
@@ -577,16 +578,21 @@ fn draw_channel_tab(
         };
 
         painter.rect_filled(tab_rect, CornerRadius::same(3), base_bg);
-        if !spec.selected && body_resp.hovered() {
+        if body_resp.hovered() {
+            let body_bg = if spec.selected {
+                pal.highlight_hover
+            } else {
+                pal.control_hover
+            };
             painter.rect_filled(
                 body_rect.shrink2(Vec2::new(1.0, 1.0)),
                 CornerRadius::same(2),
-                pal.control_hover,
+                body_bg,
             );
         }
         if eye_resp.hovered() {
             let eye_bg = if spec.selected {
-                pal.control_hover.gamma_multiply(1.12)
+                pal.highlight_hover
             } else {
                 pal.control_hover
             };
@@ -611,22 +617,23 @@ fn draw_channel_tab(
             painter.rect_filled(bar, 0.0, pal.indicator);
         }
 
-        let mut cursor_x = tab_rect.left() + if spec.swatch.is_some() { 7.0 } else { 8.0 };
+        let mut cursor_x = tab_rect.left() + if spec.swatch.is_some() { 5.0 } else { 8.0 };
         let cy = tab_rect.center().y;
 
-        if let Some(col) = spec.swatch {
+        if let Some((rgb, cmap)) = spec.swatch {
             let sw = Rect::from_center_size(
                 Pos2::new(cursor_x + SWATCH_SIZE * 0.5, cy),
                 Vec2::splat(SWATCH_SIZE),
             );
-            painter.rect_filled(sw, 2.0, col);
-            painter.rect_stroke(
+            paint_channel_swatch(
+                painter,
                 sw,
                 2.0,
+                rgb,
+                cmap,
                 Stroke::new(1.0, pal.border_strong),
-                StrokeKind::Inside,
             );
-            cursor_x += SWATCH_SIZE + 6.0;
+            cursor_x += SWATCH_SIZE + 4.0;
         }
 
         let (shown_label, _) =

@@ -214,7 +214,9 @@ pub fn show_roi_results_window(
                                     .allocate_exact_size(Vec2::new(total_w, ROW_H), Sense::click());
                                 let is_sel = table.selected_row == Some(idx);
                                 let is_summary = row.channel_name == "Summary";
-                                let bg = if is_sel {
+                                let bg = if is_sel && resp.hovered() {
+                                    pal.highlight_hover
+                                } else if is_sel {
                                     pal.highlight
                                 } else if resp.hovered() {
                                     pal.control_hover

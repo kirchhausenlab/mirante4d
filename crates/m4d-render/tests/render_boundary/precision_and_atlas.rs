@@ -427,7 +427,7 @@ fn categorical_labels_tracks_and_3d_slice_planes_depth_occlusion() {
         &vol_t,
     );
     let px_behind = vol_t.read_rgba8(gpu).unwrap();
-    assert!(px_behind[center] > 200 && px_behind[center + 1].abs_diff(px_behind[center + 2]) <= 1);
+    assert!(px_behind[center] > 170 && px_behind[center + 1].abs_diff(px_behind[center + 2]) <= 1);
 
     let front_sphere = TrackSphereInstance {
         center_world: DVec3::new(32.0, 32.0, 10.0),

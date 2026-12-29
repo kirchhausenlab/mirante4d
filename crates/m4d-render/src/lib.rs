@@ -27,7 +27,9 @@ pub use context::{GpuContext, RenderError, align_bytes_per_row};
 pub use label_atlas::{
     LABEL_PALETTE_CAPACITY, LabelAtlas, LabelAtlasLayout, LabelPaletteGpu, MAX_LABEL_PAGES,
 };
-pub use lut::{Colormap, build_builtin_lut_table, linear_to_srgb, srgb_to_linear};
+pub use lut::{
+    Colormap, build_builtin_lut_table, linear_to_srgb, sample_colormap_srgb, srgb_to_linear,
+};
 pub use nv12::{Nv12OutputBuffer, RgbaToNv12Pass, read_staging_buffer};
 pub use page_table::{
     ENTRY_CONSTANT, ENTRY_EMPTY, ENTRY_RESIDENT, ENTRY_RESIDENT_MASKED, ENTRY_VOID, GpuPageTable,

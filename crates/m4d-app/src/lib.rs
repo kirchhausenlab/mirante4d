@@ -8,6 +8,7 @@ mod app_viewer;
 mod channel_ui;
 mod channels_bar;
 mod close_modal;
+mod color_widgets;
 mod config;
 mod controls_modal;
 mod dialogs;

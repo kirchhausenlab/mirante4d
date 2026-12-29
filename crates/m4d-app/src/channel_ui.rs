@@ -8,12 +8,11 @@ use crate::intensity_window::{
 };
 use crate::theme::{UiPalette, section_heading, semibold_text};
 use crate::widgets::{
-    DualRangeHandle, clamped_drag_unclamped_type_f64, labeled_row, labeled_slider_f32,
-    labeled_slider_f64_text, segmented_button, show_color_swatch_popover,
-    show_dual_range_slider_with_overflow,
+    DualRangeHandle, clamped_drag_unclamped_type_f64, labeled_slider_f32, labeled_slider_f64_text,
+    segmented_button, show_channel_color_popover, show_dual_range_slider_with_overflow,
 };
 use egui::RichText;
-use m4d_render::{Colormap, RenderMode};
+use m4d_render::RenderMode;
 use m4d_viewer::{ViewerCommand, ViewerSession};
 use uuid::Uuid;
 
@@ -67,11 +66,18 @@ fn show_channel_panel_inner(
 
     ui.horizontal(|ui| {
         let mut rgb = app.color;
-        if show_color_swatch_popover(ui, "ch-color-pop", &mut rgb, true) {
+        let mut cmap = app.colormap;
+        let (rgb_ch, cmap_ch) =
+            show_channel_color_popover(ui, "ch-color-pop", &mut rgb, &mut cmap, true);
+        if rgb_ch {
             session.dispatch(ViewerCommand::SetChannelColor {
                 ch,
                 color_srgb: rgb,
             });
+            app = session.state().channels[ch];
+        }
+        if cmap_ch {
+            session.dispatch(ViewerCommand::SetChannelColormap { ch, colormap: cmap });
             app = session.state().channels[ch];
         }
         ui.label(semibold_text(&ch_info.label, 14.0).color(pal.text_primary));
@@ -102,7 +108,7 @@ fn show_channel_panel_inner(
     ui.add_space(4.0);
     let mut discard_window_edits = false;
     let avail = ui.available_width();
-    let btn_w = ((avail - 12.0) * 0.25).max(40.0);
+    let btn_w = ((avail - 8.0) / 3.0).max(48.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if segmented_button(ui, "Auto", false, btn_w).clicked() {
@@ -122,9 +128,25 @@ fn show_channel_panel_inner(
             app = session.state().channels[ch];
             discard_window_edits = true;
         }
-        if segmented_button(ui, "Log", log_scale, btn_w).clicked() {
-            session.dispatch(ViewerCommand::SetHistogramLogScale(!log_scale));
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let mut rescale = rescale_sliders;
+        if ui.checkbox(&mut rescale, "Rescale sliders").changed() {
+            session.dispatch(ViewerCommand::SetRescaleSliders(rescale));
+            rescale_sliders = session.state().rescale_sliders;
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut log_on = log_scale;
+            if ui
+                .checkbox(&mut log_on, "Log scale")
+                .on_hover_text("Histogram log scale")
+                .changed()
+            {
+                session.dispatch(ViewerCommand::SetHistogramLogScale(log_on));
+            }
+        });
     });
 
     ui.add_space(6.0);
@@ -283,7 +305,6 @@ fn show_channel_panel_inner(
         &mut b_slider,
         -100.0..=100.0,
         false,
-        true,
     ) && let Some([n_lo, n_hi]) = window_from_brightness(
         &ch_info,
         &hist,
@@ -304,7 +325,7 @@ fn show_channel_panel_inner(
         compute_brightness_contrast(&ch_info, &hist, app.window_low, app.window_high, app.invert);
     let mut c_pos = slider_pos_from_contrast(bc.contrast, bc.max_contrast);
     let c_text = format_contrast(bc.contrast);
-    if labeled_slider_f64_text(ui, "Contrast", &c_text, &mut c_pos, 0.0..=1.0, false, false) {
+    if labeled_slider_f64_text(ui, "Contrast", &c_text, &mut c_pos, 0.0..=1.0, false) {
         if (c_pos - 0.5).abs() < 0.004 {
             c_pos = 0.5;
         }
@@ -349,30 +370,6 @@ fn show_channel_panel_inner(
     ) {
         session.dispatch(ViewerCommand::SetChannelOpacity { ch, opacity });
         app = session.state().channels[ch];
-    }
-
-    ui.add_space(4.0);
-    labeled_row(ui, "LUT", |ui| {
-        egui::ComboBox::from_id_salt("ch-lut")
-            .width(128.0)
-            .selected_text(app.colormap.name())
-            .show_ui(ui, |ui| {
-                for lut in Colormap::ALL {
-                    if ui
-                        .selectable_label(app.colormap == lut, lut.name())
-                        .clicked()
-                    {
-                        session.dispatch(ViewerCommand::SetChannelColormap { ch, colormap: lut });
-                        app = session.state().channels[ch];
-                    }
-                }
-            });
-    });
-
-    let mut rescale = rescale_sliders;
-    if ui.checkbox(&mut rescale, "Rescale sliders").changed() {
-        session.dispatch(ViewerCommand::SetRescaleSliders(rescale));
-        rescale_sliders = session.state().rescale_sliders;
     }
 
     ui.add_space(6.0);

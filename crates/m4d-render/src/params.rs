@@ -231,7 +231,7 @@ impl Default for LightingParams {
     fn default() -> Self {
         Self {
             direction_view: [0.35, 0.55, 0.76],
-            ambient: 0.25,
+            ambient: 0.0,
             diffuse: 0.75,
             specular: 0.25,
             tied_to_camera: true,
