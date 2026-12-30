@@ -1,7 +1,7 @@
 use crate::annotation_list::{AnnotationListEvent, AnnotationListItem, show_annotation_list};
 use crate::icons::{Icon, icon_button, toolbar_icon_button};
 use crate::seg_tools_ui::show_seg_tool_options;
-use crate::theme::{UiPalette, section_heading};
+use crate::theme::{UiPalette, UiSurface, section_heading};
 use crate::widgets::{labeled_slider_f32, segmented_button, show_color_swatch_popover};
 use m4d_annotations::LabelInfo;
 use m4d_format::PhysicalUnit;
@@ -20,6 +20,7 @@ pub fn show_seg_panel(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     active_drag_or_stroke: bool,
+    surface: UiSurface,
 ) -> Option<SegUiAction> {
     let mut action = None;
     let pal = UiPalette::from_visuals(ui.visuals());
@@ -468,6 +469,7 @@ pub fn show_seg_panel(
             min_sp,
             phys_unit,
             active_lbl_editable,
+            surface,
         );
     }
 

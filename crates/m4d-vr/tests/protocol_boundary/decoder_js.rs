@@ -12,6 +12,7 @@ fn js_receiver_decoder_and_zstd_worker_state_machine() {
     let decode_js = receiver_dir.join("decode.js");
     let worker_js = receiver_dir.join("zstd-worker.js");
     let wasm_path = receiver_dir.join("zstd.wasm");
+    let gl_js = receiver_dir.join("gl.js");
     let raw_rgba: Vec<u8> = (0..64u8)
         .map(|i| i.wrapping_mul(17).wrapping_add(3))
         .collect();
@@ -24,7 +25,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [decodeJsPath, workerJsPath, wasmPath, rawHex, compHex] = process.argv.slice(1);
+const [decodeJsPath, workerJsPath, wasmPath, glJsPath, rawHex, compHex] = process.argv.slice(1);
 const fromHex = (h) => {
   const u8 = new Uint8Array(h.length / 2);
   for (let i = 0; i < u8.length; i++) u8[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
@@ -63,11 +64,13 @@ class FakeVideoDecoder {
     this.init = init;
     this.state = "unconfigured";
     this.decoded = [];
+    this.configs = [];
     this.closed = false;
     FakeVideoDecoder.instances.push(this);
   }
   configure(cfg) {
     this.cfg = cfg;
+    this.configs.push(cfg);
     this.state = "configured";
   }
   decode(chunk) {
@@ -326,6 +329,79 @@ fbDec.decoder.init.error(new Error("e2"));
 fbDec.submitStereo(makeMsg(3, mod.CODEC_HEVC, 1, false));
 fbDec.decoder.init.error(new Error("e3"));
 assert.deepEqual(fbReasons, [mod.IDR_REASON_DECODE_ERROR, mod.IDR_REASON_CODEC_FALLBACK]);
+
+assert.ok(mod.H264_CODEC_CANDIDATES.includes("avc1.640034"));
+assert.ok(mod.H264_CODEC_CANDIDATES.includes("avc1.42e02a"));
+const resIdrs = [];
+const resDec = new mod.FramePipelineDecoder(() => {}, () => {}, (r) => resIdrs.push(r));
+resDec.setH264Codec("avc1.640033");
+const makeSizedMsg = (seq, ew, eh, flags) => ({
+  ...makeMsg(seq, mod.CODEC_H264, flags, false),
+  eyeWidth: ew,
+  eyeHeight: eh,
+});
+resDec.submitStereo(makeSizedMsg(1, 8, 8, 1));
+const resVd = resDec.decoder;
+assert.equal(resVd.cfg.codec, "avc1.640033");
+assert.equal(resVd.cfg.codedWidth, 16);
+assert.equal(resVd.cfg.codedHeight, 8);
+resDec.submitStereo(makeSizedMsg(2, 16, 16, 0));
+assert.equal(resIdrs[resIdrs.length - 1], mod.IDR_REASON_AWAITING_KEY);
+assert.equal(resVd.configs.length, 1);
+resDec.submitStereo(makeSizedMsg(3, 16, 16, 1));
+assert.equal(resDec.decoder, resVd);
+assert.equal(resVd.configs.length, 2);
+assert.equal(resVd.cfg.codedWidth, 32);
+assert.equal(resVd.cfg.codedHeight, 16);
+
+const negPoseBuf = mod.encodePoseInput({
+  generation: 1, poseSeq: 1, timestampUs: -50, modeAr: false,
+  headPos: [0, 1.5, 0], headRot: [0, 0, 0, 1],
+  eyes: [
+    { pos: [0, 1.5, 0], rot: [0, 0, 0, 1], tanLeft: -1, tanRight: 1, tanBottom: -1, tanTop: 1 },
+    { pos: [0, 1.5, 0], rot: [0, 0, 0, 1], tanLeft: -1, tanRight: 1, tanBottom: -1, tanTop: 1 },
+  ],
+  hands: [
+    { connected: false, gripPos: [0,0,0], gripRot: [0,0,0,1], aimPos: [0,0,0], aimRot: [0,0,0,1], trigger: 0, grip: 0, thumbstick: [0,0], buttons: 0 },
+    { connected: false, gripPos: [0,0,0], gripRot: [0,0,0,1], aimPos: [0,0,0], aimRot: [0,0,0,1], trigger: 0, grip: 0, thumbstick: [0,0], buttons: 0 },
+  ],
+  referenceResetSeq: 0,
+});
+assert.equal(new DataView(negPoseBuf).getBigUint64(10, true), 0n);
+
+const glMod = await import(pathToFileURL(glJsPath).href);
+const makeFakeGl = (compileOk = true) => ({
+  VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+  ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7, DYNAMIC_DRAW: 8, FLOAT: 9,
+  TEXTURE_2D: 10, TEXTURE_WRAP_S: 11, TEXTURE_WRAP_T: 12, CLAMP_TO_EDGE: 13,
+  TEXTURE_MIN_FILTER: 14, TEXTURE_MAG_FILTER: 15, LINEAR: 16, LINEAR_MIPMAP_LINEAR: 17,
+  UNPACK_ALIGNMENT: 18, RGBA: 19, UNSIGNED_BYTE: 20, R8: 21, RED: 22,
+  createShader: () => ({}), shaderSource() {}, compileShader() {}, deleteShader() {},
+  getShaderParameter: () => compileOk, getShaderInfoLog: () => "mock shader err",
+  createProgram: () => ({}), attachShader() {}, linkProgram() {}, deleteProgram() {},
+  getProgramParameter: () => true, getProgramInfoLog: () => "",
+  getUniformLocation: () => ({}),
+  createVertexArray: () => ({}), bindVertexArray() {}, deleteVertexArray() {},
+  createBuffer: () => ({}), bindBuffer() {}, bufferData() {}, deleteBuffer() {},
+  enableVertexAttribArray() {}, vertexAttribPointer() {},
+  createTexture: () => ({}), bindTexture() {}, texParameteri() {}, pixelStorei() {}, texImage2D() {}, deleteTexture() {},
+  getExtension: () => null,
+});
+assert.throws(() => new glMod.XrGlRenderer(makeFakeGl(false)), /mock shader err/);
+const fakeGl = makeFakeGl(true);
+globalThis.fetch = async () => ({ ok: false });
+const xrGl = new glMod.XrGlRenderer(fakeGl);
+xrGl.uploadStereo({
+  meta: { eyeWidth: 576, eyeHeight: 576 },
+  videoFrame: { codedWidth: 1152, codedHeight: 640, displayWidth: 1152, displayHeight: 576, visibleRect: { width: 1152, height: 576 } },
+});
+assert.deepEqual(xrGl.visScale, [1, 1]);
+xrGl.uploadStereo({
+  meta: { eyeWidth: 576, eyeHeight: 576 },
+  videoFrame: { codedWidth: 1152, codedHeight: 640, displayWidth: 1152, displayHeight: 640, visibleRect: { width: 1152, height: 640 } },
+});
+assert.ok(Math.abs(xrGl.visScale[0] - 1) < 1e-6 && Math.abs(xrGl.visScale[1] - 576 / 640) < 1e-6);
+xrGl.dispose();
 "#;
 
     let output = Command::new("node")
@@ -335,6 +411,7 @@ assert.deepEqual(fbReasons, [mod.IDR_REASON_DECODE_ERROR, mod.IDR_REASON_CODEC_F
         .arg(&decode_js)
         .arg(&worker_js)
         .arg(&wasm_path)
+        .arg(&gl_js)
         .arg(&raw_hex)
         .arg(&comp_hex)
         .output()

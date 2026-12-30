@@ -143,13 +143,13 @@ pub(crate) fn step_active_roi_drag(
     dims: [u32; 3],
     sp: [f64; 3],
     session: &mut ViewerSession,
-) -> Option<VrRoiDragState> {
+) -> (Option<VrRoiDragState>, bool) {
     if invalid {
         if let Some(store) = session.annotations_mut().rois_mut() {
             store.set_active_roi_live(Some(drag.start_roi));
         }
         session.mark_all_dirty();
-        None
+        (None, true)
     } else if !right_trigger {
         let mut drag = drag;
         let final_shape = apply_vr_roi_handle_drag(&mut drag, tip_ds, rig, dims, sp);
@@ -159,13 +159,13 @@ pub(crate) fn step_active_roi_drag(
             .annotations_mut()
             .commit_active_roi_edit(Some(drag.start_roi), Some(after));
         session.mark_all_dirty();
-        None
+        (None, true)
     } else {
         let mut drag = drag;
         let shape = apply_vr_roi_handle_drag(&mut drag, tip_ds, rig, dims, sp);
         session.annotations_mut().set_active_roi_shape_live(shape);
         session.mark_all_dirty();
-        Some(drag)
+        (Some(drag), false)
     }
 }
 
@@ -223,6 +223,7 @@ pub(crate) fn step_active_roi_draw(
             && let Some(shape) =
                 build_roi_shape_from_points(draw.kind, draw.p0, p1, draw.plane_basis, dims, sp)
         {
+            let had_active = session.annotations().active_roi().is_some();
             if let Some(store) = session.annotations_mut().rois_mut() {
                 store.set_active_roi_live(Some(ActiveRoi {
                     shape,
@@ -231,7 +232,7 @@ pub(crate) fn step_active_roi_draw(
                 }));
             }
             session.mark_all_dirty();
-            mutated = true;
+            mutated = !had_active;
         }
         (Some(draw), mutated)
     }

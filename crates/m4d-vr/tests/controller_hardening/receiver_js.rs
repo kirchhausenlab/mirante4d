@@ -112,7 +112,7 @@ const probedCodecs = [];
 globalThis.VideoDecoder = {
   isConfigSupported: async ({ codec }) => {
     probedCodecs.push(codec);
-    return { supported: codec === "avc1.640034" || codec === "hvc1.1.6.L153.90" };
+    return { supported: codec === "avc1.640033" || codec === "hvc1.1.6.L153.90" };
   },
 };
 const { glState } = await import(glUrl);
@@ -127,6 +127,8 @@ await import(appUrl);
 await new Promise((r) => setTimeout(r, 10));
 activeSock.onopen();
 activeSock.onmessage({ data: pairBytes.buffer });
+assert.ok(probedCodecs.includes("avc1.640034"));
+assert.ok(probedCodecs.includes("avc1.640033"));
 assert.ok(probedCodecs.includes("hvc1.1.6.L156.90"));
 assert.ok(probedCodecs.includes("hvc1.1.6.L153.90"));
 
@@ -212,9 +214,56 @@ assert.equal(poseBeforeVrToggle[18], 1);
 activeSock.onmessage({ data: makeCtrlCmd(1, 2) });
 assert.equal(arSession.ended, false);
 sent = [];
-arSession.rafCb(80, makeFrame(arSession));
+const swappedFrame = {
+  session: arSession,
+  getPose: () => ({
+    transform: { position: { x: 0.1, y: 1.3, z: -0.3 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+  }),
+  getViewerPose: () => ({
+    transform: { position: { x: 0, y: 1.5, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+    views: [
+      {
+        eye: "right",
+        transform: {
+          position: { x: 0.032, y: 1.5, z: 0 },
+          orientation: { x: 0, y: 0, z: 0, w: 1 },
+          inverse: { matrix: new Float32Array(16) },
+        },
+        projectionMatrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,-1,-1, 0,0,-0.1,0]),
+      },
+      {
+        eye: "left",
+        transform: {
+          position: { x: -0.032, y: 1.5, z: 0 },
+          orientation: { x: 0, y: 0, z: 0, w: 1 },
+          inverse: { matrix: new Float32Array(16) },
+        },
+        projectionMatrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,-1,-1, 0,0,-0.1,0]),
+      },
+    ],
+  }),
+};
+arSession.inputSources = [
+  {
+    handedness: "right",
+    gripSpace: {},
+    targetRaySpace: {},
+    gamepad: {
+      buttons: [{ value: 1.7, pressed: true }, { value: -0.5, pressed: false }],
+      axes: [0, 0, Number.NaN, 2.5],
+    },
+  },
+];
+arSession.rafCb(80, swappedFrame);
 const poseAfterVrToggle = sent.find((m) => m[1] === 0x02);
 assert.equal(poseAfterVrToggle[18], 0);
+const poseDv = new DataView(poseAfterVrToggle.buffer, poseAfterVrToggle.byteOffset, poseAfterVrToggle.byteLength);
+assert.ok(Math.abs(poseDv.getFloat32(47, true) - (-0.032)) < 1e-5, "eye 0 must match eye==='left'");
+assert.ok(Math.abs(poseDv.getFloat32(91, true) - 0.032) < 1e-5, "eye 1 must match eye==='right'");
+assert.equal(poseDv.getFloat32(267, true), 1.0, "right trigger must clamp to [0,1]");
+assert.equal(poseDv.getFloat32(271, true), 0.0, "right grip must clamp to [0,1]");
+assert.equal(poseDv.getFloat32(275, true), 0.0, "NaN thumbstick X must sanitize to 0");
+assert.equal(poseDv.getFloat32(279, true), 1.0, "thumbstick Y must clamp to [-1,1]");
 
 const disposedBeforeWsClose = glState.disposed;
 activeSock.onclose();

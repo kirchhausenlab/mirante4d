@@ -470,8 +470,9 @@ impl StereoPipeline {
                 Vec::new()
             };
 
-            if let Some(ref mut hw) = self.hw_encoder {
-                match hw.encode_nv12(&nv12, req.force_idr) {
+            let mut force_idr = req.force_idr;
+            while let Some(ref mut hw) = self.hw_encoder {
+                match hw.encode_nv12(&nv12, force_idr) {
                     Ok(pkt) => {
                         let codec_tag = match pkt.codec {
                             VideoCodec::H264 => CODEC_H264,
@@ -492,9 +493,8 @@ impl StereoPipeline {
                         self.hw_encoder = None;
                         self.mark_hw_codec_failed(failed_codec);
                         self.rebuild_encoder(eye_size);
-                        if self.hw_encoder.is_some() {
-                            self.encoder_dirty = false;
-                        }
+                        self.encoder_dirty = false;
+                        force_idr = true;
                     }
                 }
             }

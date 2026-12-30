@@ -2,7 +2,9 @@ pub mod authoring;
 mod authoring_hover;
 pub mod authoring_roi;
 mod authoring_roi_drag;
+mod authoring_tools;
 pub mod backend;
+mod controller_events;
 mod controller_frame;
 pub mod input;
 pub mod lan;
@@ -18,7 +20,7 @@ pub use authoring::{
 pub use backend::{LanVrBackend, VrBackend, VrBackendEvent, VrClientCaps, VrPoseSnapshot};
 pub use input::{
     InputStepArgs, SceneOverlayInput, VrInputRouter, active_annotation_color_srgb,
-    build_scene_overlay,
+    build_scene_overlay, detached_room_light_dir,
 };
 pub use lan::pipeline::CreditPipeline;
 pub use lan::protocol::{
@@ -42,12 +44,13 @@ pub use session::{FoveationMode, VrCompression, VrPreferences, VrSessionState, V
 pub use slice::{VR_SLICE_ANTI_FLICKER_M, VR_SLICE_TEX_DIM, VrSliceMode, VrSliceRig};
 pub use stereo::{StereoEncodedOutput, StereoFrameRequest, StereoPipeline};
 
+use controller_events::process_backend_events;
 use controller_frame::{StereoDispatchContext, render_and_send_stereo};
 use glam::{DQuat, DVec3, Vec3};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::ViewerSession;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct VrMenuActions {
@@ -87,6 +90,7 @@ pub(crate) struct ActiveVr {
     pub(crate) pending_passthrough_switch: Option<bool>,
     pub(crate) paired_generation: u32,
     pub(crate) sent_published_in_session: bool,
+    pub(crate) last_job_menu_refresh: Option<Instant>,
 }
 
 impl ActiveVr {
@@ -106,6 +110,7 @@ impl ActiveVr {
         self.fps_window_frames = 0;
         self.fps_window_start = now;
         self.sent_published_in_session = false;
+        self.last_job_menu_refresh = None;
     }
 }
 
@@ -214,6 +219,7 @@ impl VrController {
             pending_passthrough_switch: None,
             paired_generation: 0,
             sent_published_in_session: false,
+            last_job_menu_refresh: None,
         });
         Ok(pairing)
     }
@@ -248,8 +254,30 @@ impl VrController {
             pending_passthrough_switch: None,
             paired_generation: 0,
             sent_published_in_session: false,
+            last_job_menu_refresh: None,
         });
         Ok(())
+    }
+
+    pub fn recover_from_fault(&mut self) -> bool {
+        let Some(ref mut act) = self.active else {
+            return false;
+        };
+        if !matches!(act.state, VrSessionState::Fault(_)) {
+            return false;
+        }
+        act.state = if act.paired_generation != 0 {
+            VrSessionState::Connecting
+        } else {
+            VrSessionState::Pairing
+        };
+        act.stereo.reset_hw_failures();
+        act.backend.reset_in_flight();
+        act.backend.request_idr();
+        act.stereo.force_idr();
+        act.menu.force_reupload();
+        act.sent_published_in_session = false;
+        true
     }
 
     pub fn stop(&mut self, session: Option<&mut ViewerSession>) {
@@ -303,146 +331,7 @@ impl VrController {
             return VrTickOutcome::default();
         };
 
-        let mut status_changed = false;
-        let events = act.backend.poll(now);
-        for ev in events {
-            match ev {
-                VrBackendEvent::Paired { generation, caps } => {
-                    act.reset_interaction_state(session, now);
-                    act.backend.reset_in_flight();
-                    act.paired_generation = generation;
-                    act.client_supports_ar = caps.supports_ar;
-                    act.passthrough_active = false;
-                    if !caps.supports_ar && self.prefs.passthrough {
-                        self.prefs.passthrough = false;
-                        act.stereo.set_preferences(self.prefs);
-                    }
-                    act.stereo
-                        .set_client_caps(caps.supports_h264, caps.supports_hevc);
-                    act.stereo.reset_hw_failures();
-                    act.state = VrSessionState::Connecting;
-                    act.menu.force_reupload();
-                    act.backend.request_idr();
-                    act.stereo.force_idr();
-                    status_changed = true;
-                }
-                VrBackendEvent::Disconnected { generation } => {
-                    if generation != 0
-                        && act.paired_generation != 0
-                        && generation != act.paired_generation
-                    {
-                        continue;
-                    }
-                    act.reset_interaction_state(session, now);
-                    act.backend.reset_in_flight();
-                    act.paired_generation = 0;
-                    act.client_supports_ar = false;
-                    act.state = VrSessionState::Pairing;
-                    act.passthrough_active = false;
-                    status_changed = true;
-                }
-                VrBackendEvent::Pose(pose) => {
-                    if act.paired_generation != 0 && pose.generation != act.paired_generation {
-                        continue;
-                    }
-                    if matches!(
-                        act.state,
-                        VrSessionState::Fault(_) | VrSessionState::Suspended
-                    ) {
-                        continue;
-                    }
-                    if !pose.is_valid() {
-                        continue;
-                    }
-                    if act.state != VrSessionState::Active {
-                        act.state = VrSessionState::Active;
-                        status_changed = true;
-                    }
-                    let effective_ar = pose.mode_ar && act.client_supports_ar;
-                    act.passthrough_active = effective_ar;
-                    if act.pending_passthrough_switch == Some(effective_ar) {
-                        act.pending_passthrough_switch = None;
-                    }
-                    if act.pending_passthrough_switch.is_none()
-                        && self.prefs.passthrough != effective_ar
-                    {
-                        self.prefs.passthrough = effective_ar;
-                        act.stereo.set_preferences(self.prefs);
-                        act.menu.mark_dirty();
-                        status_changed = true;
-                    }
-                    act.latest_pose = Some(*pose);
-                }
-                VrBackendEvent::SessionEvent { generation, kind } => {
-                    if act.paired_generation != 0 && generation != act.paired_generation {
-                        continue;
-                    }
-                    if matches!(act.state, VrSessionState::Fault(_)) {
-                        continue;
-                    }
-                    match kind {
-                        1 | 2 => {
-                            let allow_ar = kind == 2 && act.client_supports_ar;
-                            if matches!(act.state, VrSessionState::Suspended) {
-                                act.passthrough_active = allow_ar;
-                                if self.prefs.passthrough != allow_ar {
-                                    self.prefs.passthrough = allow_ar;
-                                    act.stereo.set_preferences(self.prefs);
-                                }
-                                act.menu.mark_dirty();
-                                status_changed = true;
-                            } else {
-                                act.reset_interaction_state(session, now);
-                                act.state = VrSessionState::Active;
-                                act.passthrough_active = allow_ar;
-                                if self.prefs.passthrough != allow_ar {
-                                    self.prefs.passthrough = allow_ar;
-                                    act.stereo.set_preferences(self.prefs);
-                                }
-                                act.backend.reset_in_flight();
-                                act.menu.force_reupload();
-                                act.stereo.force_idr();
-                                status_changed = true;
-                            }
-                        }
-                        3 => {
-                            act.reset_interaction_state(session, now);
-                            if !matches!(act.state, VrSessionState::Fault(_)) {
-                                act.state = VrSessionState::Suspended;
-                            }
-                            act.backend.reset_in_flight();
-                            status_changed = true;
-                        }
-                        4 => {
-                            if matches!(act.state, VrSessionState::Suspended) {
-                                act.state = VrSessionState::Active;
-                                act.sent_published_in_session = false;
-                                act.fps = 0.0;
-                                act.fps_window_frames = 0;
-                                act.fps_window_start = now;
-                                act.backend.reset_in_flight();
-                                act.menu.force_reupload();
-                                act.stereo.force_idr();
-                                status_changed = true;
-                            }
-                        }
-                        5 => {
-                            act.reset_interaction_state(session, now);
-                            act.state = VrSessionState::Connecting;
-                            act.backend.reset_in_flight();
-                            status_changed = true;
-                        }
-                        _ => {}
-                    }
-                }
-                VrBackendEvent::IdrRequested { reason } => {
-                    if reason == IDR_REASON_CODEC_FALLBACK && act.stereo.fallback_active_codec() {
-                        status_changed = true;
-                    }
-                    act.stereo.force_idr();
-                }
-            }
-        }
+        let mut status_changed = process_backend_events(act, &mut self.prefs, session, now);
 
         if matches!(
             act.state,
@@ -519,8 +408,29 @@ impl VrController {
         let menu_laser_hit = if grabbing { None } else { laser_hit };
         let menu_pointing = menu_laser_hit.is_some();
 
+        let mut bg_job_completed = false;
+        if session.annotations_mut().poll_pending_seg_job() {
+            session.mark_all_dirty();
+            bg_job_completed = true;
+        }
         if session.poll_pending_measure_job() {
+            bg_job_completed = true;
+        }
+        let bg_job_running = session.annotations().is_seg_job_running()
+            || session.annotations().is_measure_running();
+        if bg_job_completed {
             act.menu.mark_dirty();
+            act.last_job_menu_refresh = None;
+        } else if bg_job_running {
+            let due = act
+                .last_job_menu_refresh
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+            if due {
+                act.menu.mark_dirty();
+                act.last_job_menu_refresh = Some(now);
+            }
+        } else {
+            act.last_job_menu_refresh = None;
         }
         let mut actions = VrMenuActions {
             prefs: self.prefs,
@@ -611,6 +521,9 @@ impl VrController {
                 && !authoring_outcome.is_active_stroke,
             now,
         });
+        if act.input.did_undo_or_redo() {
+            act.authoring.cancel_pending_p0(session);
+        }
         if authoring_outcome.mutated || shortcuts_changed {
             act.menu.mark_dirty();
         }
@@ -648,7 +561,8 @@ impl VrController {
             rig,
             pose: &pose,
             menu_quad: menu_quad.as_ref(),
-            laser_hit,
+            laser_allowed: !grabbing,
+            laser_hit: menu_laser_hit,
             laser_origin,
             laser_dir,
             session,

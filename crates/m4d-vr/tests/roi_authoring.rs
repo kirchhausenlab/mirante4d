@@ -399,8 +399,13 @@ fn vr_oriented_roi_slice_snap_and_rotation_rings() {
             * ring_r;
     let ring_end_room = ds_to_room(&rig, ring_end_ds);
     step_slice(&mut auth, &mut session, ring_pt_room, BTN_TRIGGER, None);
-    step_slice(&mut auth, &mut session, ring_end_room, BTN_TRIGGER, None);
-    step_slice(&mut auth, &mut session, ring_end_room, 0, None);
+    let mid_drag = step_slice(&mut auth, &mut session, ring_end_room, BTN_TRIGGER, None);
+    assert!(
+        !mid_drag.mutated,
+        "in-progress ROI handle drag must not mark wrist menu dirty every frame"
+    );
+    let end_drag = step_slice(&mut auth, &mut session, ring_end_room, 0, None);
+    assert!(end_drag.mutated);
     let rotated = session.annotations().active_roi().unwrap().shape;
     assert!(rotated.local_axes()[1].dot(snapped.local_axes()[1]).abs() < 0.75);
     assert!(rotated.local_axes()[1].dot(snapped.local_axes()[0]).abs() < 1e-4);

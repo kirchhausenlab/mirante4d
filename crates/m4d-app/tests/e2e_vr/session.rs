@@ -42,9 +42,31 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
         "missing Return to desktop in: {}",
         app.all_text_joined()
     );
+    assert!(
+        app.find_exact_text("Bitrate").is_some(),
+        "VR desktop screen must expose Bitrate control"
+    );
+    assert!(
+        app.find_exact_text("75% scale while moving").is_some(),
+        "VR desktop screen must expose VR interactive motion scale control"
+    );
     app.click_exact_text("Lossless");
     app.click_exact_text("768");
+    app.click_exact_text("75% scale while moving");
     app.step();
+    let persisted = m4d_app::AppConfig::load_from(
+        app.app
+            .config
+            .config_file_path()
+            .expect("isolated config path")
+            .to_path_buf(),
+    );
+    assert_eq!(
+        persisted.vr_prefs.compression,
+        m4d_vr::VrCompression::LosslessZstd
+    );
+    assert_eq!(persisted.vr_prefs.eye_size, 768);
+    assert!(!persisted.vr_prefs.interactive_scale);
 
     let (port, pin) = parse_port_and_pin(&app);
     let cfg = tls_client_config();
@@ -357,5 +379,19 @@ fn app_vr_enter_tls_wss_pairing_stereo_stream_in_headset_menu_and_return_to_desk
             .0
             .iter()
             .any(|p| p[0] > 40 || p[1] > 40 || p[2] > 40)
+    );
+
+    app.click_exact_text("Help");
+    app.click_exact_text("Controls");
+    app.click_exact_text("Virtual Reality");
+    app.step();
+    let controls_txt = app.all_text_joined();
+    assert!(
+        controls_txt.contains("Both Triggers"),
+        "Controls modal VR tab must list Both Triggers: {controls_txt}"
+    );
+    assert!(
+        !controls_txt.contains("Move and turn"),
+        "Controls modal VR tab must not contain stale Move and turn copy: {controls_txt}"
     );
 }

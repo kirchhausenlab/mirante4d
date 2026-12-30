@@ -1,7 +1,8 @@
 import {
   MSG_PAIR_RESP, MSG_STEREO_FRAME, MSG_MENU_TEX, MSG_SCENE_OVERLAY, MSG_CTRL_CMD,
-  H264_CODEC, HEVC_CODEC, HEVC_CODEC_CANDIDATES, encodePairRequest, encodePoseInput, encodeFrameAck,
-  encodeRequestIdr, encodeSessionEvent, decodeServerMessage, FramePipelineDecoder,
+  H264_CODEC, H264_CODEC_CANDIDATES, HEVC_CODEC, HEVC_CODEC_CANDIDATES, encodePairRequest,
+  encodePoseInput, encodeFrameAck, encodeRequestIdr, encodeSessionEvent, decodeServerMessage,
+  FramePipelineDecoder,
 } from "/decode.js";
 import { XrGlRenderer } from "/gl.js";
 
@@ -16,7 +17,7 @@ const params = new URLSearchParams(location.search);
 if (params.get("pin")) pinInput.value = params.get("pin").slice(0, 6);
 
 let ws = null, connectSeq = 0, generation = 0, xrSession = null, xrRefSpace = null, isArMode = false;
-let xrSessionMode = null, pairedCaps = { h264: false, hevc: false, ar: false, hevcCodec: null };
+let xrSessionMode = null, pairedCaps = { h264: false, hevc: false, ar: false, h264Codec: null, hevcCodec: null };
 let startingXr = false, xrHidden = false;
 let renderer = null, overlay = null, poseSeq = 0, refResetSeq = 0;
 let shownFrameSeq = 0, shownTimepoint = 0, shownPlacementSeq = 0, shownMenuSeq = 0, ackDirty = false;
@@ -76,9 +77,17 @@ const decoder = new FramePipelineDecoder(
 );
 
 async function detectCaps() {
-  let h264 = false, hevc = false, hevcCodec = null, ar = false;
+  let h264 = false, h264Codec = null, hevc = false, hevcCodec = null, ar = false;
   if (typeof VideoDecoder !== "undefined" && VideoDecoder.isConfigSupported) {
-    try { h264 = (await VideoDecoder.isConfigSupported({ codec: H264_CODEC, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" })).supported; } catch (_) {}
+    for (const candidate of H264_CODEC_CANDIDATES) {
+      try {
+        if ((await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" })).supported) {
+          h264 = true;
+          h264Codec = candidate;
+          break;
+        }
+      } catch (_) {}
+    }
     for (const candidate of HEVC_CODEC_CANDIDATES) {
       try {
         if ((await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" })).supported) {
@@ -92,7 +101,7 @@ async function detectCaps() {
   if (navigator.xr && navigator.xr.isSessionSupported) {
     try { ar = await navigator.xr.isSessionSupported("immersive-ar"); } catch (_) {}
   }
-  return { h264, hevc, hevcCodec, ar };
+  return { h264, h264Codec, hevc, hevcCodec, ar };
 }
 
 async function connectWs() {
@@ -117,6 +126,7 @@ async function connectWs() {
   const caps = await detectCaps();
   if (attempt !== connectSeq) return;
   pairedCaps = caps;
+  decoder.setH264Codec(caps.h264Codec || H264_CODEC);
   decoder.setHevcCodec(caps.hevcCodec || HEVC_CODEC);
   setStatus("Connecting...");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -194,6 +204,9 @@ function extractFrustum(p) {
   };
 }
 
+const clampFinite = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : 0);
+const allFinite = (arr) => arr.every(Number.isFinite);
+
 function readHand(frame, refSpace, handedness) {
   for (const src of frame.session.inputSources) {
     if (src.handedness !== handedness) continue;
@@ -201,10 +214,15 @@ function readHand(frame, refSpace, handedness) {
     const aPose = src.targetRaySpace ? frame.getPose(src.targetRaySpace, refSpace) : null;
     if (!gPose && !aPose) continue;
     const gp = (gPose || aPose).transform, ap = (aPose || gPose).transform;
+    const gripPos = [gp.position.x, gp.position.y, gp.position.z];
+    const gripRot = [gp.orientation.x, gp.orientation.y, gp.orientation.z, gp.orientation.w];
+    const aimPos = [ap.position.x, ap.position.y, ap.position.z];
+    const aimRot = [ap.orientation.x, ap.orientation.y, ap.orientation.z, ap.orientation.w];
+    if (!allFinite(gripPos) || !allFinite(gripRot) || !allFinite(aimPos) || !allFinite(aimRot)) continue;
     const btns = src.gamepad ? src.gamepad.buttons : [];
     const axes = src.gamepad ? src.gamepad.axes : [];
-    const trigger = btns[0] ? btns[0].value : 0;
-    const grip = btns[1] ? btns[1].value : 0;
+    const trigger = clampFinite(btns[0] ? btns[0].value : 0, 0, 1);
+    const grip = clampFinite(btns[1] ? btns[1].value : 0, 0, 1);
     let buttons = 0;
     if (trigger > 0.5 || btns[0]?.pressed) buttons |= 1;
     if (grip > 0.5 || btns[1]?.pressed) buttons |= 2;
@@ -212,14 +230,14 @@ function readHand(frame, refSpace, handedness) {
     if (btns[5]?.pressed) buttons |= 8;
     if (btns[3]?.pressed) buttons |= 16;
     if (handedness === "left" && (btns[4]?.pressed || btns[5]?.pressed)) buttons |= 32;
-    const sx = axes.length >= 4 ? axes[2] : (axes[0] || 0);
-    const sy = axes.length >= 4 ? axes[3] : (axes[1] || 0);
+    const sx = clampFinite(axes.length >= 4 ? axes[2] : (axes[0] || 0), -1, 1);
+    const sy = clampFinite(axes.length >= 4 ? axes[3] : (axes[1] || 0), -1, 1);
     return {
       connected: true,
-      gripPos: [gp.position.x, gp.position.y, gp.position.z],
-      gripRot: [gp.orientation.x, gp.orientation.y, gp.orientation.z, gp.orientation.w],
-      aimPos: [ap.position.x, ap.position.y, ap.position.z],
-      aimRot: [ap.orientation.x, ap.orientation.y, ap.orientation.z, ap.orientation.w],
+      gripPos,
+      gripRot,
+      aimPos,
+      aimRot,
       trigger, grip, thumbstick: [sx, sy], buttons,
     };
   }
@@ -359,9 +377,12 @@ function onXrFrame(timeMs, frame) {
     flushAckIfDirty();
     return;
   }
+  const leftView = pose.views.find((v) => v.eye === "left") || pose.views[0];
+  const rightView = pose.views.find((v) => v.eye === "right") || pose.views[1];
+  const orderedViews = [leftView, rightView];
   const hands = [readHand(frame, xrRefSpace, "left"), readHand(frame, xrRefSpace, "right")];
-  const eyes = [0, 1].map((i) => {
-    const v = pose.views[i], t = v.transform;
+  const eyes = orderedViews.map((v) => {
+    const t = v.transform;
     return {
       pos: [t.position.x, t.position.y, t.position.z],
       rot: [t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w],
@@ -369,19 +390,27 @@ function onXrFrame(timeMs, frame) {
     };
   });
   const ht = pose.transform;
-  sendWs(encodePoseInput({
-    generation, poseSeq: ++poseSeq, timestampUs: timeMs * 1000, modeAr: isArMode,
-    headPos: [ht.position.x, ht.position.y, ht.position.z],
-    headRot: [ht.orientation.x, ht.orientation.y, ht.orientation.z, ht.orientation.w],
-    eyes, hands, referenceResetSeq: refResetSeq,
-  }));
+  const headPos = [ht.position.x, ht.position.y, ht.position.z];
+  const headRot = [ht.orientation.x, ht.orientation.y, ht.orientation.z, ht.orientation.w];
+  if (
+    allFinite(headPos) &&
+    allFinite(headRot) &&
+    eyes.every((e) => allFinite(e.pos) && allFinite(e.rot) && allFinite([e.tanLeft, e.tanRight, e.tanBottom, e.tanTop]))
+  ) {
+    sendWs(encodePoseInput({
+      generation, poseSeq: ++poseSeq, timestampUs: Math.max(0, timeMs * 1000), modeAr: isArMode,
+      headPos,
+      headRot,
+      eyes, hands, referenceResetSeq: refResetSeq,
+    }));
+  }
 
   const gl = renderer.gl, layer = session.renderState.baseLayer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
   gl.clearColor(0, 0, 0, isArMode ? 0 : 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   for (let i = 0; i < 2; i++) {
-    const v = pose.views[i], vp = layer.getViewport(v);
+    const v = orderedViews[i], vp = layer.getViewport(v);
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
     renderer.renderEye(i, eyes[i], v.transform.inverse.matrix, v.projectionMatrix, hands, overlay, isArMode);
   }

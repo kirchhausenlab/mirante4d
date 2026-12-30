@@ -1,6 +1,5 @@
 use crate::authoring_hover::{
-    build_authoring_hover, find_nearest_editable_track, resolve_fill_source_channel,
-    voxel_f64_to_u32, world_to_voxel_f64,
+    build_authoring_hover, find_nearest_editable_track, voxel_f64_to_u32, world_to_voxel_f64,
 };
 use crate::authoring_roi::{
     VrRoiDragState, VrRoiDrawState, VrRoiHandle, hit_test_vr_roi_handle, pick_saved_roi_3d,
@@ -10,17 +9,16 @@ use crate::authoring_roi_drag::{
     VrPendingRoiP0, VrSliceSig, project_point_onto_basis, snap_tip_to_vr_slice,
     step_active_roi_drag, step_active_roi_draw,
 };
+use crate::authoring_tools::{handle_seg_trigger, handle_track_trigger};
 use crate::lan::protocol::{BTN_GRIP, BTN_TRIGGER, ControllerSample};
 use crate::rig::{DatasetRig, grip_contact_point};
 use crate::slice::VrSliceMode;
 use glam::DVec3;
 use m4d_annotations::ActiveRoi;
-use m4d_render::{HoverAid, RenderMode, SlicePlane};
+use m4d_render::{HoverAid, SlicePlane};
 use m4d_viewer::{
-    ActiveTool, FillSeedRequest, RoiPlaneBasis, SegToolKind, TrackToolKind, ViewerSession,
-    build_roi_shape_from_points,
+    ActiveTool, ChannelSelection, RoiPlaneBasis, ViewerSession, build_roi_shape_from_points,
 };
-use std::sync::Arc;
 
 pub fn is_shown_frame_synchronized(
     shown_timepoint: Option<u32>,
@@ -143,12 +141,18 @@ impl VrAuthoringState {
         changed
     }
 
+    pub fn cancel_pending_p0(&mut self, session: &mut ViewerSession) -> bool {
+        if self.pending_p0.take().is_some() {
+            session.mark_all_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn cancel_all(&mut self, session: &mut ViewerSession) -> bool {
         let mut changed = self.cancel_active_preserving_pin(session);
-        if self.pending_p0.take().is_some() {
-            changed = true;
-            session.mark_all_dirty();
-        }
+        changed |= self.cancel_pending_p0(session);
         changed
     }
 
@@ -336,7 +340,7 @@ impl VrAuthoringState {
                 || !right.connected
                 || !tip_valid
                 || self.active_placement_seq != cur_placement;
-            self.active_roi_drag = step_active_roi_drag(
+            let (next_drag, drag_mut) = step_active_roi_drag(
                 drag,
                 invalid,
                 right_trigger,
@@ -346,7 +350,8 @@ impl VrAuthoringState {
                 sp,
                 session,
             );
-            mutated = true;
+            self.active_roi_drag = next_drag;
+            mutated |= drag_mut;
         }
 
         if let Some(draw) = self.active_roi_draw.take() {
@@ -392,6 +397,19 @@ impl VrAuthoringState {
             Some((VrRoiHandle::Rotate { axis }, _)) => Some(axis),
             _ => None,
         };
+
+        let next_hovered_track = match session.state().selection {
+            ChannelSelection::Tracks(ch_id)
+                if input.allow_authoring && inside && !self.is_editing() =>
+            {
+                find_nearest_editable_track(session, ch_id, current_t, tip_ds, input.rig)
+            }
+            _ => None,
+        };
+        if session.annotations().hovered_track_id != next_hovered_track {
+            session.annotations_mut().hovered_track_id = next_hovered_track;
+            mutated = true;
+        }
 
         let hover_visible = if is_slice_only_roi {
             roi_handle_hover.is_some() || snapped_inside_proj.is_some()
@@ -460,19 +478,26 @@ impl VrAuthoringState {
             } else if inside_for_draw {
                 match active_tool {
                     ActiveTool::Seg(seg_tool) => {
-                        if self.handle_seg_trigger(
+                        let out = handle_seg_trigger(
                             session, seg_tool, current_t, voxel_f64, voxel_u32, input,
-                        ) {
-                            mutated = true;
+                        );
+                        if let Some((stroke_t, pseq)) = out.stroke_started {
+                            self.seg_stroke_active = true;
+                            self.seg_stroke_timepoint = Some(stroke_t);
+                            self.active_placement_seq = pseq;
                         }
+                        mutated |= out.mutated;
                     }
                     ActiveTool::Track(tr_tool) => {
-                        if let Some(ch_id) = session.annotations().active_track_channel
-                            && self.handle_track_trigger(
+                        if let Some(ch_id) = session.annotations().active_track_channel {
+                            let out = handle_track_trigger(
                                 session, tr_tool, ch_id, current_t, tip_ds, input.rig,
-                            )
-                        {
-                            mutated = true;
+                            );
+                            if let Some((tid, drag_t, pseq)) = out.drag_started {
+                                self.active_track_drag = Some((tid, drag_t));
+                                self.active_placement_seq = pseq;
+                            }
+                            mutated |= out.mutated;
                         }
                     }
                     ActiveTool::Roi(roi_tool) => {
@@ -546,143 +571,6 @@ impl VrAuthoringState {
             hover,
             mutated,
             is_active_stroke: self.is_editing(),
-        }
-    }
-
-    fn handle_seg_trigger(
-        &mut self,
-        session: &mut ViewerSession,
-        tool: SegToolKind,
-        t: u32,
-        voxel_f64: [f64; 3],
-        voxel_u32: [u32; 3],
-        input: &VrAuthoringStepInput<'_>,
-    ) -> bool {
-        match tool {
-            SegToolKind::PaintBrush | SegToolKind::EraseBrush => {
-                let erase = tool == SegToolKind::EraseBrush;
-                if session
-                    .annotations_mut()
-                    .begin_seg_stroke_3d_sphere(t, voxel_f64, erase)
-                    .is_ok()
-                    && session.annotations().active_seg_stroke_panel().is_some()
-                {
-                    self.seg_stroke_active = true;
-                    self.seg_stroke_timepoint = Some(t);
-                    self.active_placement_seq = input.rig.placement_seq();
-                    session.mark_all_dirty();
-                    return true;
-                }
-                false
-            }
-            SegToolKind::PaintFill => {
-                let source_channel = resolve_fill_source_channel(session);
-                let iso_range = session
-                    .state()
-                    .channels
-                    .get(source_channel as usize)
-                    .filter(|c| c.mode == RenderMode::Iso)
-                    .map(|c| [c.iso_low, c.iso_high]);
-                let displayed_scale = f64::from(1u32 << input.volume_lod.min(16));
-                let reader = Arc::clone(session.reader());
-                let req = FillSeedRequest {
-                    source_channel,
-                    t,
-                    voxel: voxel_u32,
-                    iso_range,
-                    seed_ray_voxel: None,
-                    displayed_scale,
-                };
-                session.annotations_mut().start_fill_at(reader, &req)
-            }
-            SegToolKind::EraseFill => {
-                let erased = session
-                    .annotations_mut()
-                    .erase_component_at(t, voxel_u32)
-                    .unwrap_or(0);
-                if erased > 0 {
-                    session.mark_all_dirty();
-                    true
-                } else {
-                    false
-                }
-            }
-            SegToolKind::PickLabel => {
-                let picked = session
-                    .annotations_mut()
-                    .pick_label_at(t, voxel_u32)
-                    .unwrap_or(0);
-                picked != 0
-            }
-            SegToolKind::ExpandShrink => false,
-        }
-    }
-
-    fn handle_track_trigger(
-        &mut self,
-        session: &mut ViewerSession,
-        tool: TrackToolKind,
-        ch_id: u32,
-        t: u32,
-        tip_ds: DVec3,
-        rig: &DatasetRig,
-    ) -> bool {
-        match tool {
-            TrackToolKind::Place => {
-                let ann = session.annotations_mut();
-                let current_active = ann.active_track_id;
-                let Some(tracks) = ann.tracks_mut() else {
-                    return false;
-                };
-                let existing = current_active
-                    .and_then(|tid| tracks.get_track(tid).ok().flatten())
-                    .filter(|tr| tr.channel_id == ch_id && !tr.locked)
-                    .map(|tr| tr.id);
-                let (track_id, created) = match existing {
-                    Some(tid) => (tid, false),
-                    None => match tracks.create_track(ch_id, None, None) {
-                        Ok(tr) => (tr.id, true),
-                        Err(_) => return false,
-                    },
-                };
-                let ok = tracks
-                    .set_point(track_id, t, [tip_ds.x, tip_ds.y, tip_ds.z])
-                    .is_ok();
-                if created {
-                    ann.active_track_id = Some(track_id);
-                }
-                if ok {
-                    session.mark_all_dirty();
-                    true
-                } else {
-                    false
-                }
-            }
-            TrackToolKind::Edit => {
-                let Some(tid) = find_nearest_editable_track(session, ch_id, t, tip_ds, rig) else {
-                    return false;
-                };
-                let ann = session.annotations_mut();
-                ann.active_track_id = Some(tid);
-                ann.drag_track_override = Some((tid, t, tip_ds));
-                self.active_track_drag = Some((tid, t));
-                self.active_placement_seq = rig.placement_seq();
-                session.mark_all_dirty();
-                true
-            }
-            TrackToolKind::Erase => {
-                let Some(tid) = find_nearest_editable_track(session, ch_id, t, tip_ds, rig) else {
-                    return false;
-                };
-                let ok = session
-                    .annotations_mut()
-                    .tracks_mut()
-                    .is_some_and(|tracks| tracks.delete_point(tid, t).is_ok());
-                if ok {
-                    session.mark_all_dirty();
-                }
-                ok
-            }
         }
     }
 }

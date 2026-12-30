@@ -227,6 +227,21 @@ fn vr_rig_grab_twist_cancel_offscreen_menu_laser_keyboard_and_slice_gestures() {
         .is_some()
     );
 
+    let mut scroll_seen = 0.0f32;
+    let mut scroll_hand = right_hand;
+    scroll_hand.thumbstick = [0.85, 0.0];
+    let _ = menu
+        .step_and_render(gpu, Some(hit), &scroll_hand, |ui| {
+            scroll_seen = ui.input(|i| i.smooth_scroll_delta.x);
+            let _ = ui.button("VR Action");
+            ui.text_edit_singleline(&mut text_buf);
+        })
+        .unwrap();
+    assert!(
+        scroll_seen < -1.0,
+        "horizontal thumbstick on menu must emit horizontal scroll delta, got {scroll_seen}"
+    );
+
     let mut slice = VrSliceRig::new(gpu).unwrap();
     slice.begin_place_gesture(&rig);
     assert!(slice.update_from_hand(&right_hand, true) && slice.is_placing());
@@ -471,6 +486,91 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         0
     );
 
+    step_auth(
+        &mut authoring,
+        &mut session,
+        left_idle,
+        hand_with_tip_at(center_room, 0, [0.0, 0.0]),
+    );
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::PaintBrush,
+    )));
+    session.annotations_mut().brush_radius = 1.0;
+    step_auth(
+        &mut authoring,
+        &mut session,
+        left_idle,
+        hand_with_tip_at(center_room, BTN_TRIGGER, [0.0, 0.0]),
+    );
+    step_auth(
+        &mut authoring,
+        &mut session,
+        left_idle,
+        hand_with_tip_at(center_room, 0, [0.0, 0.0]),
+    );
+    assert_eq!(
+        session
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .pick_label_at(seg_ch.id, 0, [32, 32, 32])
+            .unwrap(),
+        label1
+    );
+    assert_eq!(
+        session
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .pick_label_at(seg_ch.id, 0, [32, 32, 34])
+            .unwrap(),
+        0
+    );
+    session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        SegToolKind::ExpandShrink,
+    )));
+    session.annotations_mut().expand_shrink_voxels = 2;
+    let morph_hover = step_auth(
+        &mut authoring,
+        &mut session,
+        left_idle,
+        hand_with_tip_at(center_room, 0, [0.0, 0.0]),
+    );
+    assert!(
+        morph_hover.hover.is_some(),
+        "ExpandShrink tool must show a 3D hover sphere in VR"
+    );
+    assert!(
+        step_auth(
+            &mut authoring,
+            &mut session,
+            left_idle,
+            hand_with_tip_at(center_room, BTN_TRIGGER, [0.0, 0.0])
+        )
+        .mutated
+    );
+    let morph_deadline = Instant::now() + Duration::from_secs(5);
+    while session.annotations().is_seg_job_running() && Instant::now() < morph_deadline {
+        let _ = session.annotations_mut().poll_pending_seg_job();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = session.annotations_mut().poll_pending_seg_job();
+    assert_eq!(
+        session
+            .annotations_mut()
+            .seg_mut()
+            .unwrap()
+            .pick_label_at(seg_ch.id, 0, [32, 32, 34])
+            .unwrap(),
+        label1
+    );
+    step_auth(
+        &mut authoring,
+        &mut session,
+        left_idle,
+        hand_with_tip_at(center_room, 0, [0.0, 0.0]),
+    );
+
     let track_ch = session
         .annotations_mut()
         .tracks_mut()
@@ -507,6 +607,10 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         &mut session,
         left_idle,
         hand_with_tip_at(p1_room, 0, [0.0, 0.0]),
+    );
+    assert!(
+        session.annotations().hovered_track_id.is_some(),
+        "hovering near a track point in VR must populate hovered_track_id"
     );
     session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
         TrackToolKind::Edit,
@@ -572,6 +676,23 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
     let expected_delta = -(VR_SLICE_ANTI_FLICKER_M * rig.um_per_meter());
     assert!(((plane_clip_slice[3] - plane_clip_only[3]) - expected_delta).abs() < 1e-6);
 
+    let slice_origin = slice.to_slice_plane(&rig).origin_world;
+    let eval_clip = |cp: [f64; 4], p: DVec3| cp[0] * p.x + cp[1] * p.y + cp[2] * p.z + cp[3];
+    let near_pt = slice_origin + DVec3::Z * 4.0;
+    let far_pt = slice_origin - DVec3::Z * (VR_SLICE_ANTI_FLICKER_M * rig.um_per_meter() + 4.0);
+    assert!(
+        eval_clip(plane_clip_only, near_pt) < 0.0,
+        "near half toward user must be clipped"
+    );
+    assert!(
+        eval_clip(plane_clip_only, far_pt) > 0.0,
+        "far half behind slice must be kept"
+    );
+    assert!(
+        eval_clip(plane_clip_slice, slice_origin) < 0.0,
+        "ClipAndSlice offset must place cut boundary behind slice quad"
+    );
+
     let before_nudge = slice.to_slice_plane(&rig).origin_world;
     assert!(router.step(&mut InputStepArgs {
         session: &mut session,
@@ -580,12 +701,10 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         allow_shortcuts: true,
         now: t0 + Duration::from_millis(200),
     }));
+    let after_nudge = slice.to_slice_plane(&rig).origin_world;
     assert!(
-        slice
-            .to_slice_plane(&rig)
-            .origin_world
-            .distance(before_nudge)
-            > 1e-4
+        after_nudge.z < before_nudge.z - 1e-4,
+        "pushing stick forward must move slice deeper (-Z): before={before_nudge:?} after={after_nudge:?}"
     );
 
     slice.set_mode(VrSliceMode::Off, &rig);
@@ -609,6 +728,7 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
 
     let mut lighting = session.state().volume_params.lighting;
     lighting.tied_to_camera = false;
+    lighting.direction_view = [-0.6, 0.8, 0.0];
     session.dispatch(ViewerCommand::SetLighting(lighting));
     let pose = VrPoseSnapshot {
         generation: 1,
@@ -621,16 +741,46 @@ fn vr_3d_authoring_admission_gating_brush_fill_tracks_shortcuts_and_slice_offset
         hands: [left_idle, hand_with_tip_at(p2_room, 0, [0.0, 0.0])],
         reference_reset_seq: 0,
     };
+    let quad = compute_menu_quad_pose(&left_idle, Vec3::new(0.0, 1.5, 0.0));
     let overlay = build_scene_overlay(&SceneOverlayInput {
         generation: 1,
         rig: &rig,
         pose: &pose,
-        menu_quad: None,
+        menu_quad: Some(&quad),
+        laser_allowed: true,
         laser_hit: None,
         laser_origin: glam::Vec3::ZERO,
         laser_dir: glam::Vec3::NEG_Z,
         session: &session,
     });
     assert!(overlay.label_indicator.visible && overlay.ceiling_light.visible);
+    assert!(overlay.laser_active);
+    let expected_light =
+        rig.pose().center_room + m4d_vr::detached_room_light_dir(lighting.direction_view) * 0.95;
+    let actual_light = DVec3::new(
+        f64::from(overlay.ceiling_light.pos[0]),
+        f64::from(overlay.ceiling_light.pos[1]),
+        f64::from(overlay.ceiling_light.pos[2]),
+    );
+    assert!(
+        actual_light.distance(expected_light) < 1e-4,
+        "ceiling light indicator must track lighting.direction_view"
+    );
+
+    let suppressed_overlay = build_scene_overlay(&SceneOverlayInput {
+        generation: 1,
+        rig: &rig,
+        pose: &pose,
+        menu_quad: Some(&quad),
+        laser_allowed: false,
+        laser_hit: None,
+        laser_origin: glam::Vec3::ZERO,
+        laser_dir: glam::Vec3::NEG_Z,
+        session: &session,
+    });
+    assert!(
+        !suppressed_overlay.laser_active && !suppressed_overlay.laser_hit_valid,
+        "laser must stay suppressed when laser_allowed is false"
+    );
     session.close_clean();
 }

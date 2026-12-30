@@ -145,7 +145,7 @@ impl VrSliceRig {
         if self.mode == VrSliceMode::Off || !delta_m.is_finite() {
             return;
         }
-        let normal_room = (self.rotation * DVec3::Z).normalize_or_zero();
+        let normal_room = (self.rotation * DVec3::NEG_Z).normalize_or_zero();
         self.origin_room += normal_room * delta_m;
     }
 
@@ -171,7 +171,7 @@ impl VrSliceRig {
             return None;
         }
         let plane = self.to_slice_plane(rig);
-        let n = plane.normal();
+        let n = -plane.normal();
         let offset = if self.mode == VrSliceMode::ClipAndSlice {
             VR_SLICE_ANTI_FLICKER_M * rig.um_per_meter()
         } else {

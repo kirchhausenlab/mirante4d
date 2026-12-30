@@ -102,6 +102,9 @@ pub(crate) fn render_and_send_stereo(
         act.authoring.cancel_all(session);
         act.menu.mark_dirty();
     }
+    if res_report.seg_job_completed {
+        act.menu.mark_dirty();
+    }
     act.last_volume_lod = res_report.volume_lod;
 
     if !res_report.has_published && act.sent_published_in_session {
@@ -132,7 +135,7 @@ pub(crate) fn render_and_send_stereo(
             (-head_fwd_ds.z) as f32,
         ]);
     } else {
-        let room_light = DVec3::new(0.25, 0.90, 0.35).normalize();
+        let room_light = crate::input::detached_room_light_dir(vparams.lighting.direction_view);
         let ds_light = rig.room_dir_to_dataset(room_light);
         vparams.lighting.world_direction_override =
             Some([ds_light.x as f32, ds_light.y as f32, ds_light.z as f32]);
@@ -194,6 +197,8 @@ pub(crate) fn render_and_send_stereo(
     extra_lines.extend(roi_guide_lines);
     track_spheres.extend(roi_handle_spheres);
 
+    let prev_backend = act.stereo.active_backend();
+    let prev_eye_size = act.stereo.active_eye_size();
     let encoded = match act.stereo.render_and_encode(
         gpu,
         renderer,
@@ -229,6 +234,10 @@ pub(crate) fn render_and_send_stereo(
             };
         }
     };
+    if act.stereo.active_backend() != prev_backend || act.stereo.active_eye_size() != prev_eye_size
+    {
+        status_changed = true;
+    }
 
     let mut flags = 0u8;
     if encoded.is_keyframe {

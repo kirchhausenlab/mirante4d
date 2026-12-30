@@ -12,14 +12,15 @@ use crate::tab_modals::{show_duplicate_notice, show_tab_confirm_modal};
 use crate::tabs::{DuplicateNotice, TabConfirmModal, TabConfirmReason, TabContent, TabEntry};
 use crate::temp_save::{RunningDatasetSave, SaveDatasetModal};
 use crate::theme::{UiPalette, apply_theme, install_fonts};
-use crate::vr_ui::{VrDesktopAction, VrMenuTab, draw_vr_desktop_screen, draw_vr_in_headset_menu};
+use crate::vr_desktop_ui::{VrDesktopAction, draw_vr_desktop_screen};
+use crate::vr_ui::{VrMenuTab, draw_vr_in_headset_menu};
 use egui::Rect;
 use m4d_format::telemetry::{GpuAdapterMatch, TelemetryMonitor};
 use m4d_render::{GpuContext, VolumeRenderer};
 use m4d_viewer::{
     ActiveTool, FrameReport, MemoryBudgets, PanelKind, PanelViewports, ViewerCommand, ViewerSession,
 };
-use m4d_vr::{VrController, VrPreferences, WakeupCallback};
+use m4d_vr::{VrController, WakeupCallback};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,6 +93,7 @@ impl AppUi {
             gpu.capabilities.adapter_name.clone(),
             gpu.capabilities.vendor_id,
         ));
+        let vr_prefs = config.vr_prefs;
         Ok(Self {
             config,
             dialogs,
@@ -123,7 +125,7 @@ impl AppUi {
             fonts_installed: false,
             theme_applied: None,
             last_frame_instant: None,
-            vr: VrController::new(VrPreferences::default()),
+            vr: VrController::new(vr_prefs),
             vr_wakeup: None,
             bg_wakeup: None,
             last_pixels_per_point: 1.0,
@@ -239,14 +241,30 @@ impl AppUi {
         self.dialog_ch = DialogChannel::default();
         self.modals = ModalState::default();
         self.duplicate_notice = None;
-        self.roi_interact.clear_all();
         if let Some(session) = self.session.as_mut() {
+            self.roi_interact.cancel_all(session);
+            if session.annotations().has_active_seg_stroke() {
+                let _ = session.annotations_mut().finish_seg_stroke(true);
+                session.mark_all_dirty();
+            }
+            if session
+                .annotations_mut()
+                .drag_track_override
+                .take()
+                .is_some()
+            {
+                session.mark_all_dirty();
+            }
             if session.state().active_tool == ActiveTool::FocusBox {
                 session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Hand));
             } else if session.state().focus_roi.draft_bounds.is_some() {
                 session.dispatch(ViewerCommand::CommitFocusRoiBounds);
             }
+            if session.state().is_interacting {
+                session.dispatch(ViewerCommand::SetInteracting(false));
+            }
         }
+        self.roi_interact.clear_all();
         self.needs_repaint = true;
         Ok(())
     }
@@ -271,6 +289,7 @@ impl AppUi {
             self.vr.stop(self.session.as_mut());
             return true;
         };
+        let prev_prefs = self.vr.preferences();
         let config = &mut self.config;
         let vr_menu_tab = &mut self.vr_menu_tab;
         let outcome = self
@@ -278,6 +297,11 @@ impl AppUi {
             .tick_with_ui(gpu, session, renderer, now, |ui, sess, actions| {
                 draw_vr_in_headset_menu(ui, sess, config, vr_menu_tab, actions, now);
             });
+        let cur_prefs = self.vr.preferences();
+        if cur_prefs != prev_prefs && cur_prefs != self.config.vr_prefs {
+            self.config.vr_prefs = cur_prefs;
+            self.config.save();
+        }
         if outcome.return_to_desktop_requested {
             self.exit_vr();
             return true;
@@ -443,7 +467,9 @@ impl AppUi {
             .session
             .as_ref()
             .is_some_and(|s| s.annotations().is_seg_job_running());
-        if let Some(session) = self.session.as_mut() {
+        if !self.vr.is_active()
+            && let Some(session) = self.session.as_mut()
+        {
             if session.annotations_mut().poll_pending_seg_job() {
                 session.mark_all_dirty();
             }
@@ -589,8 +615,18 @@ impl AppUi {
                 VrDesktopAction::ReturnToDesktop => {
                     self.exit_vr();
                 }
+                VrDesktopAction::RetryFault => {
+                    if self.vr.recover_from_fault() {
+                        self.needs_repaint = true;
+                    }
+                }
                 VrDesktopAction::UpdatePrefs(new_prefs) => {
                     self.vr.set_preferences(new_prefs);
+                    let persisted = self.vr.preferences();
+                    if self.config.vr_prefs != persisted {
+                        self.config.vr_prefs = persisted;
+                        self.config.save();
+                    }
                     self.needs_repaint = true;
                 }
             }

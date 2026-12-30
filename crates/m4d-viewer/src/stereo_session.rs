@@ -39,6 +39,7 @@ pub struct StereoResidencyReport {
     pub needs_redraw: bool,
     pub has_pending_work: bool,
     pub has_published: bool,
+    pub seg_job_completed: bool,
 }
 
 pub fn compile_stereo_frame_plan(
@@ -353,7 +354,8 @@ impl ViewerSession {
         }
 
         let displayed_t = pub_report.displayed_timepoint;
-        if self.annotations.poll_pending_seg_job() {
+        let seg_job_completed = self.annotations.poll_pending_seg_job();
+        if seg_job_completed {
             self.state.mark_all_dirty();
             needs_redraw = true;
         }
@@ -400,6 +402,7 @@ impl ViewerSession {
             needs_redraw,
             has_pending_work,
             has_published: pub_report.has_published,
+            seg_job_completed,
         }
     }
 }

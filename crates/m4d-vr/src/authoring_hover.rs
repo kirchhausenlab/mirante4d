@@ -54,11 +54,10 @@ pub(crate) fn build_authoring_hover(
                     let r = (2.0 * min_sp).max(0.008 * rig.um_per_meter());
                     (r, [1.0, 0.35, 0.30])
                 }
-                SegToolKind::PickLabel => {
+                SegToolKind::PickLabel | SegToolKind::ExpandShrink => {
                     let r = (1.5 * min_sp).max(0.007 * rig.um_per_meter());
                     (r, [0.35, 0.85, 1.0])
                 }
-                SegToolKind::ExpandShrink => return None,
             };
             Some(HoverAid {
                 world_pos: tip_ds,

@@ -80,6 +80,95 @@ fn vr_rois_tab_keyboard_clearance_add_clear_confirm_and_async_measure() {
         body_bottom <= kb_top + 1.0,
         "VR ROIs tab body must respect 232px virtual keyboard clearance (body_bottom={body_bottom}, kb_top={kb_top})"
     );
+    surface.keyboard_mut().close();
+
+    let collect_vr_tab_texts = |sess: &mut ViewerSession,
+                                cfg: &mut AppConfig,
+                                t: VrMenuTab,
+                                acts: &mut VrMenuActions|
+     -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut tab_local = t;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(512.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_vr_in_headset_menu(ui, sess, cfg, &mut tab_local, acts, now);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(txt) => Some(txt.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let rois_texts = collect_vr_tab_texts(&mut session, &mut cfg, VrMenuTab::Rois, &mut actions);
+    assert!(
+        !rois_texts.iter().any(|s| s == "Labels"),
+        "dead 2D Labels checkbox must not appear in VR ROIs tab: {rois_texts:?}"
+    );
+
+    let settings_texts =
+        collect_vr_tab_texts(&mut session, &mut cfg, VrMenuTab::Settings, &mut actions);
+    assert!(settings_texts.iter().any(|s| s == "Bitrate"));
+    assert!(settings_texts.iter().any(|s| s == "75% scale while moving"));
+    assert!(
+        !settings_texts
+            .iter()
+            .any(|s| s == "Hover marker" || s == "3D resolution scale"),
+        "desktop-only settings must stay hidden in VR Settings tab: {settings_texts:?}"
+    );
+
+    let seg_ch = session.create_seg_channel("VR Seg").unwrap();
+    session.dispatch(m4d_viewer::ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Segmentation(seg_ch.id),
+    ));
+    session.dispatch(m4d_viewer::ViewerCommand::SetActiveTool(ActiveTool::Seg(
+        m4d_viewer::SegToolKind::PaintBrush,
+    )));
+    let seg_texts = collect_vr_tab_texts(&mut session, &mut cfg, VrMenuTab::Channel, &mut actions);
+    assert!(
+        !seg_texts.iter().any(|s| s == "2D"),
+        "dead 2D brush toggle must stay hidden in VR Seg tab: {seg_texts:?}"
+    );
+
+    let tr_ch = session.create_track_channel("VR Tracks").unwrap();
+    let tr_rec = session
+        .annotations_mut()
+        .tracks_mut()
+        .unwrap()
+        .create_track(tr_ch.id, Some("Cell 1"), None)
+        .unwrap();
+    session.annotations_mut().active_track_id = Some(tr_rec.id);
+    session.dispatch(m4d_viewer::ViewerCommand::SetSelection(
+        m4d_viewer::ChannelSelection::Tracks(tr_ch.id),
+    ));
+    let tr_texts = collect_vr_tab_texts(&mut session, &mut cfg, VrMenuTab::Channel, &mut actions);
+    assert!(
+        !tr_texts.iter().any(|s| s == "+ Point at Cursor"),
+        "desktop 2D cursor button must stay hidden in VR Tracks tab: {tr_texts:?}"
+    );
+
+    session.dispatch(m4d_viewer::ViewerCommand::CopyClipToFocusRoi);
+    session.dispatch(m4d_viewer::ViewerCommand::SetFocusRoiActive(true));
+    let render_texts =
+        collect_vr_tab_texts(&mut session, &mut cfg, VrMenuTab::Render, &mut actions);
+    assert!(
+        render_texts.iter().any(|s| s == "Exit Focus"),
+        "VR Render tab must expose Exit Focus when Focus View is active: {render_texts:?}"
+    );
+    session.dispatch(m4d_viewer::ViewerCommand::ClearFocusRoi);
 
     session
         .annotations_mut()
@@ -186,6 +275,36 @@ fn vr_rois_tab_keyboard_clearance_add_clear_confirm_and_async_measure() {
     ))
     .unwrap();
 
+    let _ = ws
+        .get_mut()
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(25)));
+    let mut initial_menu_seq = 0u32;
+    for _ in 0..30 {
+        app.app.tick_vr(app.gpu, Instant::now());
+        while let Ok(Message::Binary(b)) = ws.read() {
+            if let Ok(ServerMessage::MenuTexture { menu_seq, .. }) = decode_server_message(&b) {
+                initial_menu_seq = initial_menu_seq.max(menu_seq);
+            }
+        }
+        if initial_menu_seq > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(initial_menu_seq > 0);
+    ws.send(Message::Binary(
+        encode_client_message(&ClientMessage::FrameAck {
+            generation: gen_id,
+            frame_seq: 1,
+            shown_timepoint: 0,
+            shown_placement_seq: 1,
+            menu_seq: initial_menu_seq,
+        })
+        .into(),
+    ))
+    .unwrap();
+
     app.app
         .session_mut()
         .unwrap()
@@ -208,12 +327,20 @@ fn vr_rois_tab_keyboard_clearance_add_clear_confirm_and_async_measure() {
             .start_measure_active_roi(false)
     );
 
+    let mut refreshed_menu_seq = initial_menu_seq;
     for _ in 0..80 {
+        app.step();
         app.app.tick_vr(app.gpu, Instant::now());
+        while let Ok(Message::Binary(b)) = ws.read() {
+            if let Ok(ServerMessage::MenuTexture { menu_seq, .. }) = decode_server_message(&b) {
+                refreshed_menu_seq = refreshed_menu_seq.max(menu_seq);
+            }
+        }
         if app
             .app
             .session()
             .is_some_and(|s| !s.annotations().measure_results.rows.is_empty())
+            && refreshed_menu_seq > initial_menu_seq
         {
             break;
         }
@@ -228,6 +355,10 @@ fn vr_rois_tab_keyboard_clearance_add_clear_confirm_and_async_measure() {
             .rows
             .is_empty(),
         "VrController::tick_with_ui must poll pending ROI measure job while in VR"
+    );
+    assert!(
+        refreshed_menu_seq > initial_menu_seq,
+        "desktop draw_ui must not steal VR measure job completion from triggering a wrist menu refresh"
     );
     app.click_exact_text("Return to desktop");
     app.settle(5);

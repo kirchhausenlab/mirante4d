@@ -435,6 +435,21 @@ fn lan_host_enforces_supports_ar_suspended_mode_sync_and_codec_fallback() {
         "SessionEvent(1) while hidden must not leave Suspended"
     );
 
+    ws.send(Message::Binary(
+        encode_client_message(&ClientMessage::RequestIdr {
+            generation: gen_id,
+            reason: IDR_REASON_CODEC_FALLBACK,
+        })
+        .into(),
+    ))
+    .unwrap();
+    for _ in 0..8 {
+        vr.tick(gpu, &mut session, &mut renderer, now);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(vr.status().state, VrSessionState::Suspended);
+    assert!(!vr.recover_from_fault());
+
     vr.stop(Some(&mut session));
     session.close_clean();
 }

@@ -34,6 +34,7 @@ pub struct VrInputRouter {
     last_scrub_at: Option<Instant>,
     last_label_step_at: Option<Instant>,
     last_tick_at: Option<Instant>,
+    last_undo_or_redo: bool,
 }
 
 impl VrInputRouter {
@@ -41,7 +42,12 @@ impl VrInputRouter {
         *self = Self::default();
     }
 
+    pub fn did_undo_or_redo(&self) -> bool {
+        self.last_undo_or_redo
+    }
+
     pub fn step(&mut self, args: &mut InputStepArgs<'_>) -> bool {
+        self.last_undo_or_redo = false;
         let dt = self
             .last_tick_at
             .map(|prev| {
@@ -123,9 +129,11 @@ impl VrInputRouter {
         }
 
         if primary_rising && apply_undo(args.session) {
+            self.last_undo_or_redo = true;
             changed = true;
         }
         if secondary_rising && apply_redo(args.session) {
+            self.last_undo_or_redo = true;
             changed = true;
         }
 
@@ -182,10 +190,24 @@ pub struct SceneOverlayInput<'a> {
     pub rig: &'a DatasetRig,
     pub pose: &'a VrPoseSnapshot,
     pub menu_quad: Option<&'a MenuQuadPose>,
+    pub laser_allowed: bool,
     pub laser_hit: Option<LaserHit>,
     pub laser_origin: Vec3,
     pub laser_dir: Vec3,
     pub session: &'a ViewerSession,
+}
+
+pub fn detached_room_light_dir(direction: [f32; 3]) -> DVec3 {
+    let v = DVec3::new(
+        f64::from(direction[0]),
+        f64::from(direction[1]),
+        f64::from(direction[2]),
+    );
+    if v.is_finite() && v.length_squared() > 1e-12 {
+        v.normalize()
+    } else {
+        DVec3::new(0.25, 0.90, 0.35).normalize()
+    }
 }
 
 pub fn active_annotation_color_srgb(session: &ViewerSession) -> Option<[f32; 3]> {
@@ -272,18 +294,19 @@ pub fn build_scene_overlay(input: &SceneOverlayInput<'_>) -> SceneOverlayPacket 
         None => (false, [0.0; 3], [0.0, 0.0, 0.0, 1.0], VR_MENU_SIZE_M),
     };
 
-    let laser_active = menu_visible && input.pose.hands[1].connected;
+    let laser_active = menu_visible && input.laser_allowed && input.pose.hands[1].connected;
     let (laser_hit_pos, laser_hit_valid) = match input.laser_hit {
-        Some(h) => (h.hit_world.to_array(), true),
-        None => (
+        Some(h) if laser_active => (h.hit_world.to_array(), true),
+        _ => (
             (input.laser_origin + input.laser_dir * 1.2).to_array(),
             false,
         ),
     };
 
-    let light_tied = input.session.state().volume_params.lighting.tied_to_camera;
-    let ceiling_light = if !light_tied {
-        let p = input.rig.pose().center_room + DVec3::new(0.25, 0.90, 0.35);
+    let lighting = input.session.state().volume_params.lighting;
+    let ceiling_light = if !lighting.tied_to_camera {
+        let dir = detached_room_light_dir(lighting.direction_view);
+        let p = input.rig.pose().center_room + dir * 0.95;
         IndicatorSphere {
             visible: true,
             pos: [p.x as f32, p.y as f32, p.z as f32],

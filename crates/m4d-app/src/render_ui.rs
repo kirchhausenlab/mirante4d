@@ -205,6 +205,29 @@ pub fn show_render_tab(
         ui.add_space(6.0);
         ui.separator();
         show_focus_section(ui, session, atlas_slot_capacity);
+    } else {
+        let focus = session.state().focus_roi;
+        if focus.has_box || focus.active {
+            ui.add_space(6.0);
+            ui.separator();
+            section_heading(ui, "Focus View");
+            let third_w = ((ui.available_width() - 8.0) / 3.0).max(52.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let focus_lbl = if focus.active { "Exit Focus" } else { "Focus" };
+                if segmented_button(ui, focus_lbl, focus.active, third_w).clicked() {
+                    session.dispatch(ViewerCommand::SetFocusRoiActive(!focus.active));
+                }
+                if segmented_button(ui, "Wireframe", focus.show_box, third_w).clicked() {
+                    session.dispatch(ViewerCommand::SetFocusRoiShowBox(!focus.show_box));
+                }
+                ui.add_enabled_ui(focus.has_box, |ui| {
+                    if segmented_button(ui, "Clear", false, third_w).clicked() {
+                        session.dispatch(ViewerCommand::ClearFocusRoi);
+                    }
+                });
+            });
+        }
     }
 }
 
@@ -256,24 +279,24 @@ pub fn show_settings_tab(
         ) {
             session.dispatch(ViewerCommand::SetMovementSpeed(speed));
         }
-    }
 
-    let mut hover_on = session.state().show_hover_aid;
-    if ui.checkbox(&mut hover_on, "Hover marker").changed() {
-        session.dispatch(ViewerCommand::SetShowHoverAid(hover_on));
-        config.show_hover_aid = hover_on;
-        config.save();
-    }
-    let mut hover_r = session.state().hover_radius_voxels;
-    if labeled_slider_f32(
-        ui,
-        "Hover radius",
-        &mut hover_r,
-        1.0..=10.0,
-        |v| format!("{v:.1} vox"),
-        false,
-    ) {
-        session.dispatch(ViewerCommand::SetHoverRadius(hover_r));
+        let mut hover_on = session.state().show_hover_aid;
+        if ui.checkbox(&mut hover_on, "Hover marker").changed() {
+            session.dispatch(ViewerCommand::SetShowHoverAid(hover_on));
+            config.show_hover_aid = hover_on;
+            config.save();
+        }
+        let mut hover_r = session.state().hover_radius_voxels;
+        if labeled_slider_f32(
+            ui,
+            "Hover radius",
+            &mut hover_r,
+            1.0..=10.0,
+            |v| format!("{v:.1} vox"),
+            false,
+        ) {
+            session.dispatch(ViewerCommand::SetHoverRadius(hover_r));
+        }
     }
 
     ui.add_space(6.0);
@@ -323,41 +346,43 @@ pub fn show_settings_tab(
             });
     });
 
-    labeled_row(ui, "3D resolution scale", |ui| {
-        let cur_lbl = if (res_scale - 0.25).abs() < 0.05 {
-            "25%"
-        } else if (res_scale - 0.50).abs() < 0.05 {
-            "50%"
-        } else if (res_scale - 0.75).abs() < 0.05 {
-            "75%"
-        } else {
-            "100%"
-        };
-        egui::ComboBox::from_id_salt("res-scale")
-            .width(120.0)
-            .selected_text(cur_lbl)
-            .show_ui(ui, |ui| {
-                for (val, lbl) in [
-                    (0.25f32, "25%"),
-                    (0.50, "50%"),
-                    (0.75, "75%"),
-                    (1.0, "100%"),
-                ] {
-                    if selectable_item(ui, (res_scale - val).abs() < 0.05, lbl).clicked() {
-                        session.dispatch(ViewerCommand::SetResolutionScale(val));
+    if surface == UiSurface::Desktop {
+        labeled_row(ui, "3D resolution scale", |ui| {
+            let cur_lbl = if (res_scale - 0.25).abs() < 0.05 {
+                "25%"
+            } else if (res_scale - 0.50).abs() < 0.05 {
+                "50%"
+            } else if (res_scale - 0.75).abs() < 0.05 {
+                "75%"
+            } else {
+                "100%"
+            };
+            egui::ComboBox::from_id_salt("res-scale")
+                .width(120.0)
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for (val, lbl) in [
+                        (0.25f32, "25%"),
+                        (0.50, "50%"),
+                        (0.75, "75%"),
+                        (1.0, "100%"),
+                    ] {
+                        if selectable_item(ui, (res_scale - val).abs() < 0.05, lbl).clicked() {
+                            session.dispatch(ViewerCommand::SetResolutionScale(val));
+                        }
                     }
-                }
-            });
-    });
+                });
+        });
 
-    let mut motion_scale = session.state().interactive_res_scale;
-    if ui
-        .checkbox(&mut motion_scale, "75% scale while moving 3D")
-        .changed()
-    {
-        session.dispatch(ViewerCommand::SetInteractiveResScale(motion_scale));
-        config.interactive_motion_scale = motion_scale;
-        config.save();
+        let mut motion_scale = session.state().interactive_res_scale;
+        if ui
+            .checkbox(&mut motion_scale, "75% scale while moving 3D")
+            .changed()
+        {
+            session.dispatch(ViewerCommand::SetInteractiveResScale(motion_scale));
+            config.interactive_motion_scale = motion_scale;
+            config.save();
+        }
     }
 
     let mut spv = vp.samples_per_voxel;

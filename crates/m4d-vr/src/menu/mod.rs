@@ -7,6 +7,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use glam::{Quat, Vec3};
 use m4d_render::{GpuContext, RenderError, align_bytes_per_row, read_staging_buffer};
 use m4d_video_enc::lossless::compress_zstd_mt;
+use std::time::Instant;
 
 pub const VR_MENU_WIDTH: u32 = 1024;
 pub const VR_MENU_HEIGHT: u32 = 1280;
@@ -104,6 +105,7 @@ pub struct VrMenuSurface {
     last_pointer: Option<Pos2>,
     pending_reset_events: Vec<Event>,
     last_hash: u64,
+    created_at: Instant,
 }
 
 impl VrMenuSurface {
@@ -161,6 +163,7 @@ impl VrMenuSurface {
             last_pointer: None,
             pending_reset_events: Vec::new(),
             last_hash: 0,
+            created_at: Instant::now(),
         })
     }
 
@@ -262,10 +265,22 @@ impl VrMenuSurface {
                 self.prev_trigger_down = trigger_down;
                 self.dirty = true;
             }
-            if right_hand.thumbstick[1].abs() > 0.2 {
+            let sx = if right_hand.thumbstick[0].is_finite() && right_hand.thumbstick[0].abs() > 0.2
+            {
+                -right_hand.thumbstick[0] * 24.0
+            } else {
+                0.0
+            };
+            let sy = if right_hand.thumbstick[1].is_finite() && right_hand.thumbstick[1].abs() > 0.2
+            {
+                -right_hand.thumbstick[1] * 24.0
+            } else {
+                0.0
+            };
+            if sx != 0.0 || sy != 0.0 {
                 events.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -right_hand.thumbstick[1] * 24.0),
+                    delta: Vec2::new(sx, sy),
                     phase: egui::TouchPhase::Move,
                     modifiers: Modifiers::NONE,
                     source: egui::MouseWheelSource::Wheel,
@@ -303,6 +318,7 @@ impl VrMenuSurface {
                 Pos2::ZERO,
                 Vec2::new(logical_w, logical_h),
             )),
+            time: Some(self.created_at.elapsed().as_secs_f64()),
             events,
             ..Default::default()
         };

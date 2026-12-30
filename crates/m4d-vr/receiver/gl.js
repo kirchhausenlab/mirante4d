@@ -81,10 +81,33 @@ void main() { fragColor = texture(uMenuTex, vUv); }`;
 const ID3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 
 function link(gl, vsSrc, fsSrc) {
-  const mk = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s; };
-  const p = gl.createProgram(), vs = mk(gl.VERTEX_SHADER, vsSrc), fs = mk(gl.FRAGMENT_SHADER, fsSrc);
+  const mk = (t, src) => {
+    const s = gl.createShader(t);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s) || "shader compile failed";
+      gl.deleteShader(s);
+      throw new Error(log);
+    }
+    return s;
+  };
+  const vs = mk(gl.VERTEX_SHADER, vsSrc);
+  let fs;
+  try {
+    fs = mk(gl.FRAGMENT_SHADER, fsSrc);
+  } catch (err) {
+    gl.deleteShader(vs);
+    throw err;
+  }
+  const p = gl.createProgram();
   gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
   gl.deleteShader(vs); gl.deleteShader(fs);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p) || "program link failed";
+    gl.deleteProgram(p);
+    throw new Error(log);
+  }
   return p;
 }
 
@@ -243,10 +266,9 @@ export class XrGlRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     if (videoFrame) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
-      const cw = videoFrame.codedWidth || w, ch = videoFrame.codedHeight || h;
-      const vw = videoFrame.visibleRect ? videoFrame.visibleRect.width : w;
-      const vh = videoFrame.visibleRect ? videoFrame.visibleRect.height : h;
-      this.visScale = [vw / Math.max(cw, 1), vh / Math.max(ch, 1)];
+      const tw = videoFrame.displayWidth || (videoFrame.visibleRect ? videoFrame.visibleRect.width : w) || w;
+      const th = videoFrame.displayHeight || (videoFrame.visibleRect ? videoFrame.visibleRect.height : h) || h;
+      this.visScale = [Math.min(1, w / Math.max(tw, 1)), Math.min(1, h / Math.max(th, 1))];
     } else if (rgba) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
       this.visScale = [1, 1];

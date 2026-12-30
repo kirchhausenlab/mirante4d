@@ -1,5 +1,6 @@
 use m4d_render::Filtering;
 use m4d_viewer::{BackgroundPreset, MeasureConfig, MemoryBudgets};
+use m4d_vr::VrPreferences;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub struct AppConfig {
     pub interactive_motion_scale: bool,
     #[serde(default)]
     pub measure_config: MeasureConfig,
+    #[serde(default)]
+    pub vr_prefs: VrPreferences,
     #[serde(skip)]
     config_path: Option<PathBuf>,
 }
@@ -53,6 +56,7 @@ impl Default for AppConfig {
             show_crosshairs: true,
             interactive_motion_scale: true,
             measure_config: MeasureConfig::default(),
+            vr_prefs: VrPreferences::default(),
             config_path: None,
         }
     }

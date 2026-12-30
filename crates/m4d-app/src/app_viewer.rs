@@ -169,6 +169,7 @@ impl AppUi {
                                                     ui,
                                                     session,
                                                     active_drag_or_stroke,
+                                                    UiSurface::Desktop,
                                                 );
                                             }
                                             ChannelSelection::Tracks(_) => {

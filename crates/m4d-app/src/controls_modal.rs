@@ -97,17 +97,21 @@ pub(crate) fn show_controls_window(
                             (
                                 "Volume & Slice",
                                 &[
-                                    ("Hold Trigger", "Grab and rotate dataset"),
-                                    ("Both Triggers", "Scale dataset"),
-                                    ("Right Stick", "Move and turn"),
-                                    ("Left Grip", "Cancel active edit or pin"),
+                                    ("Both Triggers", "Grab, rotate, and scale dataset"),
+                                    ("Right Grip (slice active)", "Reposition 6-DoF slice plane"),
+                                    ("Right Stick ↑ / ↓", "Nudge slice depth or cycle labels"),
+                                    ("Right Stick ← / →", "Step timepoint"),
+                                    ("Left Grip", "Cancel active grab, edit, or pin"),
                                 ],
                             ),
                             (
                                 "ROIs & Annotations",
                                 &[
-                                    ("Trigger (tool active)", "Paint, erase, fill, pick, or ROI"),
-                                    ("Trigger on handle", "Resize ROI or thickness"),
+                                    (
+                                        "Right Trigger (tool active)",
+                                        "Paint, erase, fill, morph, pick, track, or ROI",
+                                    ),
+                                    ("Right Trigger on handle", "Resize ROI or line thickness"),
                                     ("Right Grip / near + Trigger", "Show and spin ROI rings"),
                                     ("Right A / B", "Undo / Redo"),
                                 ],
@@ -115,8 +119,9 @@ pub(crate) fn show_controls_window(
                             (
                                 "Menu",
                                 &[
-                                    ("Menu / Left Wrist", "Toggle in-headset menu"),
-                                    ("Point + Trigger", "Interact with controls"),
+                                    ("Left X / Y", "Toggle in-headset wrist menu"),
+                                    ("Right Laser + Trigger", "Interact with menu controls"),
+                                    ("Right Stick (on menu)", "Scroll menu"),
                                 ],
                             ),
                         ];

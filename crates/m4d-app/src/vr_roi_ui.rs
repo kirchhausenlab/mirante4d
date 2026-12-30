@@ -5,6 +5,7 @@ use m4d_viewer::{ActiveTool, RoiToolKind, ViewerCommand, ViewerSession};
 
 pub enum VrRoiUiAction {
     ConfirmClearAll,
+    Error(String),
 }
 
 pub fn draw_vr_rois_tab(
@@ -47,7 +48,10 @@ pub fn draw_vr_rois_tab(
             .add_enabled(active_opt.is_some(), egui::Button::new("Add"))
             .clicked()
         {
-            let _ = session.annotations_mut().add_active_roi_to_manager();
+            match session.annotations_mut().add_active_roi_to_manager() {
+                Ok(_) => session.mark_all_dirty(),
+                Err(err) => action = Some(VrRoiUiAction::Error(err.to_string())),
+            }
         }
         if ui
             .add_enabled(
@@ -56,12 +60,20 @@ pub fn draw_vr_rois_tab(
             )
             .clicked()
         {
-            let _ = session.annotations_mut().update_linked_roi_from_active();
+            match session.annotations_mut().update_linked_roi_from_active() {
+                Ok(_) => session.mark_all_dirty(),
+                Err(err) => action = Some(VrRoiUiAction::Error(err.to_string())),
+            }
         }
+        let measure_lbl = if measure_busy {
+            "Measuring…"
+        } else {
+            "Measure"
+        };
         if ui
             .add_enabled(
                 !measure_busy && active_opt.is_some(),
-                egui::Button::new("Measure"),
+                egui::Button::new(measure_lbl),
             )
             .clicked()
         {
@@ -79,11 +91,6 @@ pub fn draw_vr_rois_tab(
         let mut show_all = session.annotations().show_all_rois;
         if ui.checkbox(&mut show_all, "Show All").changed() {
             session.annotations_mut().show_all_rois = show_all;
-            session.mark_all_dirty();
-        }
-        let mut show_lbl = session.annotations().show_roi_labels;
-        if ui.checkbox(&mut show_lbl, "Labels").changed() {
-            session.annotations_mut().show_roi_labels = show_lbl;
             session.mark_all_dirty();
         }
     });

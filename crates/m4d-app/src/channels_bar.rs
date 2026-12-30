@@ -54,7 +54,7 @@ pub fn show_channels_bar(
     tab_id: u64,
 ) -> Option<TopBarAction> {
     let strip_avail_w = ui.available_width();
-    if surface == UiSurface::Desktop && strip_avail_w < 1.0 {
+    if strip_avail_w < 1.0 {
         return None;
     }
 
@@ -167,37 +167,14 @@ pub fn show_channels_bar(
 
     let seg_busy = session.annotations().is_seg_job_running();
 
-    if surface == UiSurface::Vr {
-        egui::ScrollArea::horizontal()
-            .id_salt("channels-strip-vr")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_height(tab_h);
-                    ui.spacing_mut().item_spacing.x = TAB_GAP;
-                    draw_channel_tabs_and_plus(
-                        ui,
-                        session,
-                        &pal,
-                        &specs,
-                        &seg_channels,
-                        &tr_channels,
-                        &label_font,
-                        &val_font,
-                        tab_h,
-                        seg_busy,
-                        false,
-                        &mut action,
-                    );
-                });
-            });
-        return action;
-    }
-
     let total_content_w: f32 =
         specs.iter().map(|s| s.total_w).sum::<f32>() + TAB_GAP * (specs.len() as f32) + plus_w;
 
-    let row_h = ui.available_height().max(tab_h);
+    let row_h = if surface == UiSurface::Desktop {
+        ui.available_height().max(tab_h)
+    } else {
+        tab_h
+    };
     let (_, strip_rect) = ui.allocate_space(Vec2::new(strip_avail_w, row_h));
     let item_top = strip_rect.center().y - tab_h * 0.5;
 

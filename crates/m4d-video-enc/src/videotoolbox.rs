@@ -48,12 +48,12 @@ unsafe extern "C" fn vt_output_callback(
         return;
     }
     let fns = &ctx.fns;
-    let mut out = Vec::new();
     let mut nal_len = 4 as c_int;
     let fmt = unsafe { (fns.cm_get_fmt)(sample_buffer) };
+    let mut ps_count = 0usize;
+    let mut ps_query_ok = false;
     if !fmt.is_null() {
-        let mut count = 0usize;
-        let query_ok = unsafe {
+        ps_query_ok = unsafe {
             match ctx.codec {
                 VideoCodec::H264 => {
                     (fns.cm_h264_ps)(
@@ -61,7 +61,7 @@ unsafe extern "C" fn vt_output_callback(
                         0,
                         ptr::null_mut(),
                         ptr::null_mut(),
-                        &mut count,
+                        &mut ps_count,
                         &mut nal_len,
                     ) == 0
                 }
@@ -71,47 +71,16 @@ unsafe extern "C" fn vt_output_callback(
                         0,
                         ptr::null_mut(),
                         ptr::null_mut(),
-                        &mut count,
+                        &mut ps_count,
                         &mut nal_len,
                     ) == 0
                 }
                 VideoCodec::LosslessZstd => false,
             }
         };
-        if query_ok && nal_len != 4 {
+        if ps_query_ok && nal_len != 4 {
             record_error(-1);
             return;
-        }
-        if query_ok && count > 0 {
-            for idx in 0..count {
-                let mut ps_ptr: *const u8 = ptr::null();
-                let mut ps_len = 0usize;
-                let st = unsafe {
-                    match ctx.codec {
-                        VideoCodec::H264 => (fns.cm_h264_ps)(
-                            fmt,
-                            idx,
-                            &mut ps_ptr,
-                            &mut ps_len,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                        ),
-                        VideoCodec::Hevc => (fns.cm_hevc_ps)(
-                            fmt,
-                            idx,
-                            &mut ps_ptr,
-                            &mut ps_len,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                        ),
-                        VideoCodec::LosslessZstd => -1,
-                    }
-                };
-                if st == 0 && !ps_ptr.is_null() && ps_len > 0 {
-                    out.extend_from_slice(&[0, 0, 0, 1]);
-                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(ps_ptr, ps_len) });
-                }
-            }
         }
     }
 
@@ -143,6 +112,7 @@ unsafe extern "C" fn vt_output_callback(
         &copied
     };
 
+    let mut nals = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
     let mut key = false;
     let mut nal_count = 0usize;
@@ -166,8 +136,8 @@ unsafe extern "C" fn vt_output_callback(
         if is_idr {
             key = true;
         }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
+        nals.extend_from_slice(&[0, 0, 0, 1]);
+        nals.extend_from_slice(nal);
         nal_count += 1;
         pos += len;
     }
@@ -175,6 +145,43 @@ unsafe extern "C" fn vt_output_callback(
         record_error(-1);
         return;
     }
+
+    let out = if key && ps_query_ok && ps_count > 0 && !fmt.is_null() {
+        let mut prefixed = Vec::with_capacity(nals.len() + 128);
+        for idx in 0..ps_count {
+            let mut ps_ptr: *const u8 = ptr::null();
+            let mut ps_len = 0usize;
+            let st = unsafe {
+                match ctx.codec {
+                    VideoCodec::H264 => (fns.cm_h264_ps)(
+                        fmt,
+                        idx,
+                        &mut ps_ptr,
+                        &mut ps_len,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ),
+                    VideoCodec::Hevc => (fns.cm_hevc_ps)(
+                        fmt,
+                        idx,
+                        &mut ps_ptr,
+                        &mut ps_len,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ),
+                    VideoCodec::LosslessZstd => -1,
+                }
+            };
+            if st == 0 && !ps_ptr.is_null() && ps_len > 0 {
+                prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                prefixed.extend_from_slice(unsafe { std::slice::from_raw_parts(ps_ptr, ps_len) });
+            }
+        }
+        prefixed.extend_from_slice(&nals);
+        prefixed
+    } else {
+        nals
+    };
 
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.output = out;

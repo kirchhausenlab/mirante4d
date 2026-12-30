@@ -5,6 +5,15 @@ export const MSG_PAIR_RESP = 0x81, MSG_STEREO_FRAME = 0x82, MSG_MENU_TEX = 0x83;
 export const MSG_SCENE_OVERLAY = 0x84, MSG_CTRL_CMD = 0x85;
 export const CODEC_ZSTD_RGBA8 = 0, CODEC_H264 = 1, CODEC_HEVC = 2;
 export const H264_CODEC = "avc1.640034";
+export const H264_CODEC_CANDIDATES = [
+  "avc1.640034",
+  "avc1.640033",
+  "avc1.640032",
+  "avc1.64002a",
+  "avc1.4d4033",
+  "avc1.4d402a",
+  "avc1.42e02a",
+];
 export const HEVC_CODEC = "hvc1.1.6.L153.90";
 export const HEVC_CODEC_CANDIDATES = [
   "hvc1.1.6.L156.90",
@@ -57,7 +66,8 @@ export function encodePoseInput(p) {
   dv.setUint8(o++, PROTO_VER); dv.setUint8(o++, MSG_POSE_INPUT);
   dv.setUint32(o, p.generation, true); o += 4;
   dv.setUint32(o, p.poseSeq, true); o += 4;
-  dv.setBigUint64(o, BigInt(Math.floor(p.timestampUs)), true); o += 8;
+  const tsUs = Number.isFinite(p.timestampUs) && p.timestampUs > 0 ? Math.floor(p.timestampUs) : 0;
+  dv.setBigUint64(o, BigInt(tsUs), true); o += 8;
   dv.setUint8(o++, p.modeAr ? 1 : 0);
   p.headPos.forEach(f32); p.headRot.forEach(f32);
   for (const eye of p.eyes) {
@@ -186,6 +196,9 @@ export class FramePipelineDecoder {
     this.pendingVideo = new Map();
     this.decoder = null;
     this.activeCodec = null;
+    this.activeWidth = 0;
+    this.activeHeight = 0;
+    this.h264Codec = H264_CODEC;
     this.hevcCodec = HEVC_CODEC;
     this.consecutiveDecodeErrors = 0;
     this.errorCodec = null;
@@ -223,6 +236,10 @@ export class FramePipelineDecoder {
         this.tryEmit(m.seq);
       }
     };
+  }
+
+  setH264Codec(codec) {
+    if (codec) this.h264Codec = codec;
   }
 
   setHevcCodec(codec) {
@@ -310,12 +327,33 @@ export class FramePipelineDecoder {
       try { old.close(); } catch (_) {}
     }
     this.activeCodec = null;
+    this.activeWidth = 0;
+    this.activeHeight = 0;
     this.awaitingOutput = false;
     this.lastSubmitMs = 0;
   }
 
-  ensureVideoDecoder(codec) {
-    if (this.decoder && this.activeCodec === codec && this.decoder.state === "configured") return true;
+  ensureVideoDecoder(codec, width, height) {
+    const codecStr = codec === CODEC_HEVC ? this.hevcCodec : this.h264Codec;
+    if (this.decoder && this.activeCodec === codec && this.decoder.state === "configured") {
+      if (this.activeWidth === width && this.activeHeight === height) return true;
+      try {
+        this.decoder.configure({
+          codec: codecStr,
+          codedWidth: width,
+          codedHeight: height,
+          optimizeForLatency: true,
+          hardwareAcceleration: "prefer-hardware",
+        });
+        this.activeWidth = width;
+        this.activeHeight = height;
+        return true;
+      } catch (_) {
+        this.resetDecoder();
+        this.reportDecodeFailure(codec, IDR_REASON_DECODE_ERROR);
+        return false;
+      }
+    }
     this.resetDecoder();
     this.activeCodec = codec;
     this.awaitingKeyframe = true;
@@ -353,10 +391,14 @@ export class FramePipelineDecoder {
       });
       this.decoder = dec;
       dec.configure({
-        codec: codec === CODEC_HEVC ? this.hevcCodec : H264_CODEC,
+        codec: codecStr,
+        codedWidth: width,
+        codedHeight: height,
         optimizeForLatency: true,
         hardwareAcceleration: "prefer-hardware",
       });
+      this.activeWidth = width;
+      this.activeHeight = height;
       return true;
     } catch (_) {
       this.resetDecoder();
@@ -412,12 +454,13 @@ export class FramePipelineDecoder {
       }
     } else {
       if (typeof VideoDecoder === "undefined") return;
-      const needsInit = !this.decoder || this.activeCodec !== msg.codec || this.decoder.state !== "configured";
+      const dimsChanged = this.activeWidth !== totalW || this.activeHeight !== msg.eyeHeight;
+      const needsInit = !this.decoder || this.activeCodec !== msg.codec || this.decoder.state !== "configured" || dimsChanged;
       if ((needsInit || this.awaitingKeyframe) && !isKey) {
         this.requestIdrThrottled(IDR_REASON_AWAITING_KEY);
         return;
       }
-      if (needsInit && !this.ensureVideoDecoder(msg.codec)) return;
+      if (needsInit && !this.ensureVideoDecoder(msg.codec, totalW, msg.eyeHeight)) return;
     }
 
     while (this.ring.size >= 12) this.dropSeq(this.ring.keys().next().value);

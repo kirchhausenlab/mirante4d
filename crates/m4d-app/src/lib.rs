@@ -53,6 +53,7 @@ mod viewer_input;
 mod viewer_menus;
 mod viewer_overlays;
 mod viewer_ui;
+mod vr_desktop_ui;
 mod vr_roi_ui;
 mod vr_ui;
 mod widgets;

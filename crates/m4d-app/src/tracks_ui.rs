@@ -190,36 +190,50 @@ pub fn show_tracks_panel(
             }
         });
         let cur_t = session.state().timepoint;
-        let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .add_enabled(
-                    !tr.locked,
-                    egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)),
-                )
-                .clicked()
-            {
-                let c = session.state().slices.cursor_world;
-                if let Some(tracks) = session.annotations_mut().tracks_mut() {
-                    let _ = tracks.set_point(tr.id, cur_t, [c.x, c.y, c.z]);
+        if surface == UiSurface::Desktop {
+            let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .add_enabled(
+                        !tr.locked,
+                        egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)),
+                    )
+                    .clicked()
+                {
+                    let c = session.state().slices.cursor_world;
+                    if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                        let _ = tracks.set_point(tr.id, cur_t, [c.x, c.y, c.z]);
+                    }
+                    session.mark_all_dirty();
                 }
-                session.mark_all_dirty();
-            }
-            if ui
-                .add_enabled(
-                    !tr.locked,
-                    egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)),
-                )
-                .on_hover_text("Clear object at this timepoint")
-                .clicked()
-            {
-                if let Some(tracks) = session.annotations_mut().tracks_mut() {
-                    let _ = tracks.delete_point(tr.id, cur_t);
+                if ui
+                    .add_enabled(
+                        !tr.locked,
+                        egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)),
+                    )
+                    .on_hover_text("Clear object at this timepoint")
+                    .clicked()
+                {
+                    if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                        let _ = tracks.delete_point(tr.id, cur_t);
+                    }
+                    session.mark_all_dirty();
                 }
-                session.mark_all_dirty();
+            });
+        } else if ui
+            .add_enabled(
+                !tr.locked,
+                egui::Button::new("Clear at T").min_size(egui::vec2(ui.available_width(), 24.0)),
+            )
+            .on_hover_text("Clear object at this timepoint")
+            .clicked()
+        {
+            if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                let _ = tracks.delete_point(tr.id, cur_t);
             }
-        });
+            session.mark_all_dirty();
+        }
     }
 
     ui.add_space(6.0);

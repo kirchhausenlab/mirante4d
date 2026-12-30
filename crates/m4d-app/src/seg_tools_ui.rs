@@ -1,4 +1,4 @@
-use crate::theme::UiPalette;
+use crate::theme::{UiPalette, UiSurface};
 use crate::widgets::{
     labeled_row, labeled_slider_f32, labeled_slider_i32, segmented_button, selectable_item,
     show_dual_range_slider,
@@ -19,6 +19,7 @@ pub(crate) fn show_seg_tool_options(
     min_sp: f64,
     phys_unit: PhysicalUnit,
     active_lbl_editable: bool,
+    surface: UiSurface,
 ) {
     let um_per_unit = phys_unit.micrometers_per_unit();
     let unit_sym = phys_unit.symbol();
@@ -27,15 +28,17 @@ pub(crate) fn show_seg_tool_options(
     match active_tool {
         ActiveTool::Seg(SegToolKind::PaintBrush | SegToolKind::EraseBrush) => {
             let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if segmented_button(ui, "2D", !ann.brush_3d, half_w).clicked() {
-                    ann.brush_3d = false;
-                }
-                if segmented_button(ui, "3D", ann.brush_3d, half_w).clicked() {
-                    ann.brush_3d = true;
-                }
-            });
+            if surface == UiSurface::Desktop {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if segmented_button(ui, "2D", !ann.brush_3d, half_w).clicked() {
+                        ann.brush_3d = false;
+                    }
+                    if segmented_button(ui, "3D", ann.brush_3d, half_w).clicked() {
+                        ann.brush_3d = true;
+                    }
+                });
+            }
             let was_phys = ann.brush_physical;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
