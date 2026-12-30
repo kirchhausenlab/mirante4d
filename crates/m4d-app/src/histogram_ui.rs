@@ -1,9 +1,8 @@
 use crate::intensity_window::HistogramScale;
 use crate::theme::UiPalette;
+use crate::tooltips::{allocate_hover_exact_size, with_tooltip};
 use crate::widgets::SLIDER_TRACK_PAD;
-use egui::{
-    Color32, CornerRadius, Mesh, Pos2, Sense, Shape, Stroke, StrokeKind, Vec2, epaint::Vertex,
-};
+use egui::{Color32, CornerRadius, Mesh, Pos2, Shape, Stroke, StrokeKind, Vec2, epaint::Vertex};
 use m4d_render::{ChannelAppearance, Colormap, RenderMode, sample_colormap_srgb};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -83,7 +82,11 @@ pub fn draw_histogram(
     pal: &UiPalette,
 ) {
     let desired = Vec2::new(ui.available_width().max(120.0), 84.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, resp) = allocate_hover_exact_size(ui, desired);
+    with_tooltip(
+        resp,
+        "Channel intensity histogram and display transfer curve",
+    );
     let painter = ui.painter_at(rect);
     painter.rect(
         rect,

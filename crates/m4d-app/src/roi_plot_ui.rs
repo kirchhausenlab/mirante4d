@@ -1,5 +1,8 @@
+use crate::tooltips::{
+    InteractiveSense, tip_allocate_interactive, tip_button_enabled, tip_checkbox, tip_combo_box,
+};
 use crate::widgets::selectable_value_item;
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 use m4d_annotations::RoiShape;
 use m4d_viewer::{PlotData, PlotMetric, ViewerCommand, ViewerSession};
 
@@ -138,6 +141,7 @@ pub fn show_roi_plot_window(
                     &mut plot_state.mode,
                     RoiPlotMode::LineProfile,
                     "Profile",
+                    "Plot intensity along the active Line ROI",
                 );
                 if multi_t {
                     selectable_value_item(
@@ -145,15 +149,24 @@ pub fn show_roi_plot_window(
                         &mut plot_state.mode,
                         RoiPlotMode::TimeSeries,
                         "Time Series",
+                        "Plot ROI measurement values across timepoints",
                     );
                 }
                 ui.separator();
                 if plot_state.mode == RoiPlotMode::LineProfile {
-                    ui.checkbox(&mut plot_state.live, "Live")
-                        .on_hover_text("Auto-update while editing ROI or changing T");
-                    if ui
-                        .add_enabled(active_is_line, egui::Button::new("Refresh"))
-                        .clicked()
+                    tip_checkbox(
+                        ui,
+                        &mut plot_state.live,
+                        "Live",
+                        "Auto-update while editing ROI or changing T",
+                    );
+                    if tip_button_enabled(
+                        ui,
+                        active_is_line,
+                        "Refresh",
+                        "Recompute intensity profile along the active Line ROI",
+                    )
+                    .clicked()
                         && session.request_active_line_profile()
                     {
                         plot_state.last_live_shape =
@@ -163,27 +176,38 @@ pub fn show_roi_plot_window(
                         plot_state.last_live_all_ch =
                             session.annotations().measure_config.measure_all_channels;
                     }
-                    ui.checkbox(&mut plot_state.log_y, "Log Y");
+                    tip_checkbox(
+                        ui,
+                        &mut plot_state.log_y,
+                        "Log Y",
+                        "Use logarithmic vertical axis",
+                    );
                 } else {
-                    egui::ComboBox::from_id_salt("ts-metric")
-                        .width(96.0)
-                        .selected_text(metric_label(plot_state.metric))
-                        .show_ui(ui, |ui| {
+                    tip_combo_box(
+                        ui,
+                        "ts-metric",
+                        metric_label(plot_state.metric),
+                        Some(96.0),
+                        "Select measurement metric to plot over time",
+                        |ui| {
                             for m in PlotMetric::ALL {
                                 selectable_value_item(
                                     ui,
                                     &mut plot_state.metric,
                                     m,
                                     metric_label(m),
+                                    "Plot this measurement metric over time",
                                 );
                             }
-                        });
-                    if ui
-                        .add_enabled(
-                            !measure_busy && (has_active_roi || has_saved_rois),
-                            egui::Button::new("Measure over T"),
-                        )
-                        .clicked()
+                        },
+                    );
+                    if tip_button_enabled(
+                        ui,
+                        !measure_busy && (has_active_roi || has_saved_rois),
+                        "Measure over T",
+                        "Measure ROI across all timepoints",
+                    )
+                    .clicked()
                     {
                         if has_active_roi {
                             session.start_measure_active_roi(true);
@@ -230,16 +254,24 @@ pub fn show_roi_plot_window(
             };
 
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(plot_data.is_some(), egui::Button::new("Copy TSV"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    plot_data.is_some(),
+                    "Copy TSV",
+                    "Copy plot values as tab-separated text",
+                )
+                .clicked()
                     && let Some(pd) = plot_data
                 {
                     ui.ctx().copy_text(format_plot_tsv(pd));
                 }
-                if ui
-                    .add_enabled(plot_data.is_some(), egui::Button::new("Export CSV..."))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    plot_data.is_some(),
+                    "Export CSV...",
+                    "Export plot values to a CSV file",
+                )
+                .clicked()
                 {
                     action = Some(RoiPlotAction::ExportCsv);
                 }
@@ -256,70 +288,95 @@ pub fn show_roi_plot_window(
                 ui.available_width().max(240.0),
                 (ui.available_height() - 10.0).max(160.0),
             );
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-
-            let Some(pd) = plot_data else {
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "No data",
-                    FontId::proportional(12.0),
-                    ui.visuals().weak_text_color(),
-                );
-                return;
-            };
-
-            if let Some((hover_frac, hover_x)) = draw_chart(
-                &painter,
-                rect,
-                pd,
-                plot_state.log_y && plot_state.mode == RoiPlotMode::LineProfile,
-                resp.hover_pos(),
-                ui.visuals().text_color(),
-            ) {
-                match plot_state.mode {
-                    RoiPlotMode::LineProfile => {
-                        let endpoints = match (pd.line_p0, pd.line_p1) {
-                            (Some(p0), Some(p1)) => Some((p0, p1)),
-                            _ => session.annotations().active_roi().and_then(|a| {
-                                if let RoiShape::Line { p0, p1, .. } = a.shape {
-                                    Some((p0, p1))
-                                } else {
-                                    None
-                                }
-                            }),
-                        };
-                        if let Some((p0, p1)) = endpoints {
-                            let a = glam::DVec3::from_array(p0);
-                            let b = glam::DVec3::from_array(p1);
-                            plot_state.hovered_line_world = Some(a.lerp(b, f64::from(hover_frac)));
-                        }
-                    }
-                    RoiPlotMode::TimeSeries => {
-                        if resp.clicked() && session.state().timepoint_count > 1 {
-                            let max_t = session.state().timepoint_count.saturating_sub(1);
-                            let t = if let Some(first) = pd.series.first()
-                                && !pd.timepoints.is_empty()
-                                && first.xs.len() == pd.timepoints.len()
-                            {
-                                first
-                                    .xs
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|(_, a), (_, b)| {
-                                        (*a - hover_x).abs().total_cmp(&(*b - hover_x).abs())
-                                    })
-                                    .map_or(0, |(idx, _)| pd.timepoints[idx].min(max_t))
-                            } else {
-                                ((hover_frac * max_t as f32).round() as u32).min(max_t)
-                            };
-                            session.playback_mut().pause();
-                            session.dispatch(ViewerCommand::SetTimepoint(t));
-                        }
-                    }
+            let plot_tip = match plot_state.mode {
+                RoiPlotMode::LineProfile => {
+                    "Hover along the profile to inspect values and highlight position on the line"
                 }
+                RoiPlotMode::TimeSeries => "Hover to inspect values; click to jump to timepoint",
+            };
+            let (jump_t, _) = tip_allocate_interactive(
+                ui,
+                size,
+                InteractiveSense::ClickAndDrag,
+                plot_tip,
+                |ui, rect, resp| {
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+                    let mut jump_t: Option<u32> = None;
+
+                    if let Some(pd) = plot_data {
+                        if let Some((hover_frac, hover_x)) = draw_chart(
+                            &painter,
+                            rect,
+                            pd,
+                            plot_state.log_y && plot_state.mode == RoiPlotMode::LineProfile,
+                            resp.hover_pos(),
+                            ui.visuals().text_color(),
+                        ) {
+                            match plot_state.mode {
+                                RoiPlotMode::LineProfile => {
+                                    let endpoints = match (pd.line_p0, pd.line_p1) {
+                                        (Some(p0), Some(p1)) => Some((p0, p1)),
+                                        _ => session.annotations().active_roi().and_then(|a| {
+                                            if let RoiShape::Line { p0, p1, .. } = a.shape {
+                                                Some((p0, p1))
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                    };
+                                    if let Some((p0, p1)) = endpoints {
+                                        let a = glam::DVec3::from_array(p0);
+                                        let b = glam::DVec3::from_array(p1);
+                                        plot_state.hovered_line_world =
+                                            Some(a.lerp(b, f64::from(hover_frac)));
+                                    }
+                                }
+                                RoiPlotMode::TimeSeries => {
+                                    if resp.clicked() && session.state().timepoint_count > 1 {
+                                        let max_t =
+                                            session.state().timepoint_count.saturating_sub(1);
+                                        let t = if let Some(first) = pd.series.first()
+                                            && !pd.timepoints.is_empty()
+                                            && first.xs.len() == pd.timepoints.len()
+                                        {
+                                            first
+                                                .xs
+                                                .iter()
+                                                .enumerate()
+                                                .min_by(|(_, a), (_, b)| {
+                                                    (*a - hover_x)
+                                                        .abs()
+                                                        .total_cmp(&(*b - hover_x).abs())
+                                                })
+                                                .map_or(0, |(idx, _)| pd.timepoints[idx].min(max_t))
+                                        } else {
+                                            ((hover_frac * max_t as f32).round() as u32).min(max_t)
+                                        };
+                                        jump_t = Some(t);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "No data",
+                            FontId::proportional(12.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+
+                    (
+                        jump_t,
+                        egui::WidgetInfo::labeled(egui::Role::GenericContainer, true, "ROI plot"),
+                    )
+                },
+            );
+            if let Some(t) = jump_t {
+                session.playback_mut().pause();
+                session.dispatch(ViewerCommand::SetTimepoint(t));
             }
         });
 

@@ -3,6 +3,10 @@ use crate::icons::{Icon, icon_button};
 use crate::import_state::{ImportUiAction, ImportWizardState, parse_seed_list};
 use crate::import_ui::card_frame;
 use crate::theme::{UiPalette, section_heading, semibold_text};
+use crate::tooltips::{
+    tip_button, tip_checkbox, tip_checkbox_enabled, tip_collapsing_header_id, tip_small_button,
+    tip_text_edit_singleline,
+};
 use crate::widgets::{segmented_button, show_slider_u32};
 use egui::{Rect, RichText};
 use m4d_packaging::{ChannelSourceKind, SourceDataset, resolve_background_seeds};
@@ -20,7 +24,7 @@ pub(crate) fn show_channels_section(
     ui.horizontal(|ui| {
         section_heading(ui, &format!("Channels ({})", state.channels.len()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Add new channel").clicked() {
+            if tip_button(ui, "Add new channel", "Add another input channel source").clicked() {
                 state.add_channel();
             }
         });
@@ -107,16 +111,18 @@ pub(crate) fn show_channels_section(
                 ui.label(
                     semibold_text(format!("Channel {}", idx + 1), 13.0).color(pal.text_primary),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut row.label)
-                        .hint_text(&label_placeholder)
-                        .desired_width(160.0),
+                tip_text_edit_singleline(
+                    ui,
+                    &mut row.label,
+                    |te| te.hint_text(&label_placeholder).desired_width(160.0),
+                    "Channel display name",
                 );
                 if segmented_button(
                     ui,
                     "Intensity",
                     row.kind == ChannelSourceKind::Intensity,
                     80.0,
+                    "Import source as an intensity image channel",
                 )
                 .clicked()
                 {
@@ -127,6 +133,7 @@ pub(crate) fn show_channels_section(
                     "Segmentation",
                     row.kind == ChannelSourceKind::Segmentation,
                     96.0,
+                    "Import source as a discrete segmentation label channel",
                 )
                 .clicked()
                 {
@@ -160,10 +167,14 @@ pub(crate) fn show_channels_section(
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Folder...").clicked() {
+                    if tip_small_button(ui, "Folder...", "Select a folder of source image files")
+                        .clicked()
+                    {
                         *action = Some(ImportUiAction::PickChannelFolder(row.id));
                     }
-                    if ui.small_button("Files...").clicked() {
+                    if tip_small_button(ui, "Files...", "Select one or more source image files")
+                        .clicked()
+                    {
                         *action = Some(ImportUiAction::PickChannelFiles(row.id));
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -219,7 +230,12 @@ pub(crate) fn show_channels_section(
                     && insp.timepoint_count == 1
                     && max_t > 1
                 {
-                    ui.checkbox(&mut row.repeat_across_time, "Repeat across time");
+                    tip_checkbox(
+                        ui,
+                        &mut row.repeat_across_time,
+                        "Repeat across time",
+                        "Reuse this single-timepoint segmentation across all timepoints",
+                    );
                 }
             }
 
@@ -227,10 +243,13 @@ pub(crate) fn show_channels_section(
                 && shared_owner.is_none_or(|owner| owner == idx);
             if show_bg {
                 let has_detected = !row.detected_padding.is_empty();
-                egui::CollapsingHeader::new("Background mask")
-                    .id_salt(("bg-mask", row.id, &row.source_paths))
-                    .default_open(has_detected)
-                    .show(ui, |ui| {
+                tip_collapsing_header_id(
+                    ui,
+                    ("bg-mask", row.id, &row.source_paths),
+                    "Background mask",
+                    has_detected,
+                    "Configure background padding values to mask out during packaging",
+                    |ui| {
                         if has_detected {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Detected padding");
@@ -246,18 +265,40 @@ pub(crate) fn show_channels_section(
                                     } else {
                                         format!("{} ({pct_str})", format_padding_value(cand.value))
                                     };
-                                    ui.checkbox(checked, label);
+                                    tip_checkbox(
+                                        ui,
+                                        checked,
+                                        label,
+                                        "Mask out voxels with this detected padding value",
+                                    );
                                 }
                             });
                         }
                         ui.horizontal(|ui| {
                             ui.label("Custom values");
-                            ui.text_edit_singleline(&mut row.bg_values_text);
+                            tip_text_edit_singleline(
+                                ui,
+                                &mut row.bg_values_text,
+                                |te| te,
+                                "Comma-separated background values to mask out",
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label("Seeds (x,y,z; ...)");
-                            let changed = ui.text_edit_singleline(&mut row.bg_seeds_text).changed();
-                            if (changed || ui.small_button("Resolve").clicked())
+                            let changed = tip_text_edit_singleline(
+                                ui,
+                                &mut row.bg_seeds_text,
+                                |te| te,
+                                "Voxel coordinates (x,y,z; ...) to sample background values",
+                            )
+                            .changed();
+                            if (changed
+                                || tip_small_button(
+                                    ui,
+                                    "Resolve",
+                                    "Sample intensity values at the specified seed voxels",
+                                )
+                                .clicked())
                                 && !row.source_paths.is_empty()
                             {
                                 let seeds = parse_seed_list(&row.bg_seeds_text);
@@ -308,6 +349,7 @@ pub(crate) fn show_channels_section(
                                 0..=8,
                                 110.0,
                                 "Mask dilation",
+                                "Dilate the background mask by this many voxels",
                             );
                             ui.label(
                                 RichText::new(format!("{}", row.bg_dilation))
@@ -315,15 +357,16 @@ pub(crate) fn show_channels_section(
                                     .size(11.5)
                                     .color(pal.text_primary),
                             );
-                            ui.add_enabled(
+                            tip_checkbox_enabled(
+                                ui,
                                 !row.source_paths.is_empty(),
-                                egui::Checkbox::new(
-                                    &mut row.bg_share,
-                                    "Use this mask for all other intensity channels",
-                                ),
+                                &mut row.bg_share,
+                                "Use this mask for all other intensity channels",
+                                "Apply this channel's background mask to every intensity channel",
                             );
                         });
-                    });
+                    },
+                );
             }
         });
         ui.add_space(6.0);

@@ -1,6 +1,10 @@
 use crate::annotation_list::{AnnotationListEvent, AnnotationListItem, show_annotation_list};
 use crate::icons::{Icon, icon_button, toolbar_icon_button};
 use crate::theme::{UiPalette, UiSurface, section_heading};
+use crate::tooltips::{
+    tip_button, tip_button_enabled_min_size, tip_button_min_size, tip_checkbox, tip_small_button,
+    tip_text_edit_singleline,
+};
 use crate::widgets::{
     labeled_slider_f32, labeled_slider_u32, segmented_button, show_color_swatch_popover,
 };
@@ -12,6 +16,7 @@ pub enum TracksUiAction {
     OpenImportFromSegModal,
     ImportCsv,
     ConfirmClearAll(u32),
+    ConfirmRemoveChannel(u32),
     Error(String),
 }
 
@@ -26,10 +31,12 @@ pub fn show_tracks_panel(
     let channels = session.annotations().track_channels();
     let Some(active_ch_id) = session.annotations().active_track_channel else {
         ui.horizontal(|ui| {
-            if ui.button("Add tracks channel").clicked() {
+            if tip_button(ui, "Add tracks channel", "Create a new tracks channel").clicked() {
                 let _ = session.create_track_channel("Tracks 1");
             }
-            if surface == UiSurface::Desktop && ui.button("Import CSV").clicked() {
+            if surface == UiSurface::Desktop
+                && tip_button(ui, "Import CSV", "Import tracks from a CSV file").clicked()
+            {
                 action = Some(TracksUiAction::ImportCsv);
             }
         });
@@ -41,15 +48,22 @@ pub fn show_tracks_panel(
 
     ui.horizontal(|ui| {
         let edit_w = (ui.available_width() - 60.0).max(110.0);
-        if ui
-            .add(egui::TextEdit::singleline(&mut ch.name).desired_width(edit_w))
-            .changed()
+        if tip_text_edit_singleline(
+            ui,
+            &mut ch.name,
+            |te| te.desired_width(edit_w),
+            "Rename tracks channel",
+        )
+        .changed()
             && !ch.name.trim().is_empty()
             && let Some(tracks) = session.annotations_mut().tracks_mut()
         {
             let _ = tracks.rename_channel(ch.id, ch.name.trim());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
+                action = Some(TracksUiAction::ConfirmRemoveChannel(ch.id));
+            }
             let eye = if ch.visible { Icon::Eye } else { Icon::EyeOff };
             if icon_button(ui, eye, 24.0, ch.visible, true, "Toggle visibility").clicked() {
                 ch.visible = !ch.visible;
@@ -57,9 +71,6 @@ pub fn show_tracks_panel(
                     let _ = tracks.update_channel_style(&ch);
                 }
                 session.mark_all_dirty();
-            }
-            if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
-                let _ = session.delete_track_channel(ch.id);
             }
         });
     });
@@ -69,10 +80,12 @@ pub fn show_tracks_panel(
     ui.horizontal(|ui| {
         section_heading(ui, "Objects");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Clear all").clicked() {
+            if tip_small_button(ui, "Clear all", "Delete all objects in this tracks channel")
+                .clicked()
+            {
                 action = Some(TracksUiAction::ConfirmClearAll(ch.id));
             }
-            if ui.small_button("Add object").clicked()
+            if tip_small_button(ui, "Add object", "Create a new tracked object").clicked()
                 && let Some(tracks) = session.annotations_mut().tracks_mut()
                 && let Ok(tr) = tracks.create_track(ch.id, None, None)
             {
@@ -173,9 +186,13 @@ pub fn show_tracks_panel(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let edit_w = (ui.available_width() - 36.0).max(110.0);
-            if ui
-                .add(egui::TextEdit::singleline(&mut tr.name).desired_width(edit_w))
-                .changed()
+            if tip_text_edit_singleline(
+                ui,
+                &mut tr.name,
+                |te| te.desired_width(edit_w),
+                "Rename selected track object",
+            )
+            .changed()
                 && let Some(tracks) = session.annotations_mut().tracks_mut()
             {
                 let _ = tracks.update_track_metadata(&tr);
@@ -194,12 +211,14 @@ pub fn show_tracks_panel(
             let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if ui
-                    .add_enabled(
-                        !tr.locked,
-                        egui::Button::new("+ Point at Cursor").min_size(egui::vec2(half_w, 24.0)),
-                    )
-                    .clicked()
+                if tip_button_enabled_min_size(
+                    ui,
+                    !tr.locked,
+                    "+ Point at Cursor",
+                    egui::vec2(half_w, 24.0),
+                    "Add or move this object's point to the current 3D slice cursor at this timepoint",
+                )
+                .clicked()
                 {
                     let c = session.state().slices.cursor_world;
                     if let Some(tracks) = session.annotations_mut().tracks_mut() {
@@ -207,13 +226,14 @@ pub fn show_tracks_panel(
                     }
                     session.mark_all_dirty();
                 }
-                if ui
-                    .add_enabled(
-                        !tr.locked,
-                        egui::Button::new("Clear at T").min_size(egui::vec2(half_w, 24.0)),
-                    )
-                    .on_hover_text("Clear object at this timepoint")
-                    .clicked()
+                if tip_button_enabled_min_size(
+                    ui,
+                    !tr.locked,
+                    "Clear at T",
+                    egui::vec2(half_w, 24.0),
+                    "Clear object at this timepoint",
+                )
+                .clicked()
                 {
                     if let Some(tracks) = session.annotations_mut().tracks_mut() {
                         let _ = tracks.delete_point(tr.id, cur_t);
@@ -221,13 +241,14 @@ pub fn show_tracks_panel(
                     session.mark_all_dirty();
                 }
             });
-        } else if ui
-            .add_enabled(
-                !tr.locked,
-                egui::Button::new("Clear at T").min_size(egui::vec2(ui.available_width(), 24.0)),
-            )
-            .on_hover_text("Clear object at this timepoint")
-            .clicked()
+        } else if tip_button_enabled_min_size(
+            ui,
+            !tr.locked,
+            "Clear at T",
+            egui::vec2(ui.available_width(), 24.0),
+            "Clear object at this timepoint",
+        )
+        .clicked()
         {
             if let Some(tracks) = session.annotations_mut().tracks_mut() {
                 let _ = tracks.delete_point(tr.id, cur_t);
@@ -329,6 +350,7 @@ pub fn show_tracks_panel(
                 "Place",
                 active_tool == ActiveTool::Track(TrackToolKind::Place),
                 half_w,
+                "Place a new track point with Ctrl+Left click",
             )
             .clicked()
             {
@@ -341,6 +363,7 @@ pub fn show_tracks_panel(
                 "Edit",
                 active_tool == ActiveTool::Track(TrackToolKind::Edit),
                 half_w,
+                "Drag existing track points with Ctrl+Left drag",
             )
             .clicked()
             {
@@ -356,9 +379,13 @@ pub fn show_tracks_panel(
     section_heading(ui, "Display");
     let mut style_ch = false;
     ui.horizontal(|ui| {
-        style_ch |= ui
-            .checkbox(&mut ch.override_color, "Override color")
-            .changed();
+        style_ch |= tip_checkbox(
+            ui,
+            &mut ch.override_color,
+            "Override color",
+            "Use one shared color for all objects in this tracks channel",
+        )
+        .changed();
         if ch.override_color {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 style_ch |=
@@ -370,25 +397,52 @@ pub fn show_tracks_panel(
     let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if segmented_button(ui, "All past", ch.all_past, half_w).clicked() {
+        if segmented_button(
+            ui,
+            "All past",
+            ch.all_past,
+            half_w,
+            "Show complete trajectory history up to the current timepoint",
+        )
+        .clicked()
+        {
             ch.all_past = true;
             style_ch = true;
         }
-        if segmented_button(ui, "Tail", !ch.all_past, half_w).clicked() {
+        if segmented_button(
+            ui,
+            "Tail",
+            !ch.all_past,
+            half_w,
+            "Show only a fixed number of trailing frames",
+        )
+        .clicked()
+        {
             ch.all_past = false;
             style_ch = true;
         }
     });
     if !ch.all_past {
         let mut tail = ch.trail_length;
-        if labeled_slider_u32(ui, "Tail frames", &mut tail, 0..=200, |v| format!("{v}")) {
+        if labeled_slider_u32(
+            ui,
+            "Tail frames",
+            &mut tail,
+            0..=200,
+            |v| format!("{v}"),
+            "Number of previous timepoints included in the track tail",
+        ) {
             ch.trail_length = tail;
             style_ch = true;
         }
     }
-    style_ch |= ui
-        .checkbox(&mut ch.show_past_centroids, "Show past centroids")
-        .changed();
+    style_ch |= tip_checkbox(
+        ui,
+        &mut ch.show_past_centroids,
+        "Show past centroids",
+        "Draw markers at previous track positions along the trail",
+    )
+    .changed();
 
     let min_sp = session
         .manifest()
@@ -406,6 +460,7 @@ pub fn show_tracks_panel(
         r_min..=r_max,
         |v| format!("{v:.2}"),
         false,
+        "Radius of rendered track centroid spheres",
     ) {
         ch.point_radius = pr;
         style_ch = true;
@@ -419,6 +474,7 @@ pub fn show_tracks_panel(
         0.5..=6.0,
         |v| format!("{v:.1} px"),
         false,
+        "Stroke thickness of rendered track trajectories",
     ) {
         ch.line_width = lw;
         style_ch = true;
@@ -434,12 +490,13 @@ pub fn show_tracks_panel(
     if surface == UiSurface::Desktop && !session.annotations().seg_channels().is_empty() {
         ui.add_space(6.0);
         ui.separator();
-        if ui
-            .add(
-                egui::Button::new("Import from segmentation...")
-                    .min_size(egui::vec2(ui.available_width(), 24.0)),
-            )
-            .clicked()
+        if tip_button_min_size(
+            ui,
+            "Import from segmentation...",
+            egui::vec2(ui.available_width(), 24.0),
+            "Generate object tracks from segmentation label centroids over time",
+        )
+        .clicked()
         {
             action = Some(TracksUiAction::OpenImportFromSegModal);
         }

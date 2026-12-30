@@ -347,7 +347,7 @@ impl SegmentationStore {
             0,
         )?;
         tx.execute(
-            "INSERT INTO channels (id, name, visible, opacity, read_only) VALUES (?1, ?2, 1, 0.55, 0)",
+            "INSERT INTO channels (id, name, visible, opacity, read_only) VALUES (?1, ?2, 1, 1.0, 0)",
             params![dst_id, new_name],
         )?;
         tx.execute(
@@ -374,7 +374,7 @@ impl SegmentationStore {
             id: dst_id,
             name: new_name.to_string(),
             visible: true,
-            opacity: 0.55,
+            opacity: 1.0,
             read_only: false,
         })
     }

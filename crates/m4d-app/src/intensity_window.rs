@@ -215,35 +215,6 @@ pub fn channel_value_reserve(ch: &ChannelInfo) -> String {
     }
 }
 
-pub fn physical_coord_reserve(
-    extent_um: f64,
-    spacing_um: f64,
-    unit: m4d_format::PhysicalUnit,
-) -> String {
-    let sym = unit.symbol();
-    let scale = 1.0 / unit.micrometers_per_unit();
-    let ext = (extent_um * scale).abs();
-    let sp = (spacing_um * scale).abs();
-    let res = (sp * 0.1).max(1e-12);
-    if !ext.is_finite() || !res.is_finite() || ext >= 1e8 || (ext > 0.0 && ext < 1e-7) {
-        return format!("(00000000. {sym})");
-    }
-    let hi = (ext + sp).max(res);
-    if hi >= 1e8 {
-        return format!("(00000000. {sym})");
-    }
-    let context_exp = res.log10().floor() as i32;
-    let hi_exp = hi.max(1.0).log10().floor() as i32;
-    let int_digits = if hi >= 1.0 { (hi_exp as usize) + 1 } else { 1 };
-    let max_frac = (7 - hi_exp.max(0)).max(0) as usize;
-    let frac = ((-context_exp).max(0) as usize).min(max_frac);
-    if frac > 0 {
-        format!("({}.{} {sym})", "0".repeat(int_digits), "0".repeat(frac))
-    } else {
-        format!("({} {sym})", "0".repeat(int_digits))
-    }
-}
-
 pub const MIN_CONTRAST: f64 = 0.004;
 
 pub fn min_source_width(ch: &ChannelInfo) -> f64 {

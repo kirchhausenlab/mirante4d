@@ -79,9 +79,6 @@ impl AppUi {
         session.dispatch(ViewerCommand::SetFiltering(self.config.default_filtering));
         session.dispatch(ViewerCommand::SetBackground(self.config.default_background));
         session.dispatch(ViewerCommand::SetShowHoverAid(self.config.show_hover_aid));
-        session.dispatch(ViewerCommand::SetShowCrosshairs(
-            self.config.show_crosshairs,
-        ));
         session.dispatch(ViewerCommand::SetInteractiveResScale(
             self.config.interactive_motion_scale,
         ));

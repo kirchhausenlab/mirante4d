@@ -4,11 +4,13 @@ use crate::drop_zone::{SingleDrop, is_m4d_dir, read_dropped_paths};
 use crate::icons::{Icon, icon_button};
 use crate::import_state::ImportUiAction;
 use crate::import_ui::show_import_wizard;
-use crate::resource_ui::{memory_popup_id, resources_popup_id};
+use crate::resource_ui::resources_popup_id;
 use crate::start_ui::{OpenDatasetState, OpenPreviewState, StartAction, show_start_screen};
 use crate::tabs::TabContent;
 use crate::theme::UiPalette;
-use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, TextureId, Vec2};
+use crate::tooltips::{InteractiveSense, allocate_hover_exact_size, tip_button, tip_interact};
+use crate::viewer_bar::TOP_ROW_HEIGHT;
+use egui::{CornerRadius, Pos2, Rect, Stroke, TextureId, Vec2};
 use m4d_render::{GpuContext, OffscreenTarget};
 use m4d_viewer::ViewerSession;
 
@@ -395,7 +397,6 @@ impl AppUi {
                         import_wizard.open = true;
                     }
                     egui::Popup::close_id(ctx, resources_popup_id());
-                    egui::Popup::close_id(ctx, memory_popup_id());
                     self.dialog_ch = DialogChannel::default();
                     self.status_error = None;
                     self.duplicate_notice = None;
@@ -414,57 +415,73 @@ pub(crate) fn draw_sidebar_tabs(
 ) {
     let total_w = ui.available_width().max(90.0);
     let tab_w = total_w / 3.0;
-    let tab_h = 34.0;
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, tab_h), Sense::hover());
+    let tab_h = TOP_ROW_HEIGHT;
+    let (bar_rect, _) = allocate_hover_exact_size(ui, Vec2::new(total_w, tab_h));
 
+    let dyn_tip = match dyn_label {
+        "Seg" => "Segmentation channel controls",
+        "Tracks" => "Tracks channel controls",
+        _ => "Intensity channel display controls",
+    };
     let tabs = [
-        (SidebarTab::Dynamic, dyn_label),
-        (SidebarTab::Render, "Render"),
-        (SidebarTab::Settings, "Settings"),
+        (SidebarTab::Dynamic, dyn_label, dyn_tip),
+        (
+            SidebarTab::Render,
+            "Render",
+            "3D view, clipping, and focus view controls",
+        ),
+        (
+            SidebarTab::Settings,
+            "Settings",
+            "Units, navigation, interpolation, playback, and lighting settings",
+        ),
     ];
-    for (i, (tab, lbl)) in tabs.into_iter().enumerate() {
+    for (i, (tab, lbl, tip)) in tabs.into_iter().enumerate() {
         let r = Rect::from_min_size(
             Pos2::new(bar_rect.left() + i as f32 * tab_w, bar_rect.top()),
             Vec2::new(tab_w, tab_h),
         );
-        let resp = ui.interact(r, ui.scope_id().with(("sidebar-tab", i)), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, lbl));
         let is_active = *active == tab;
-        let bg = if is_active {
-            pal.surface
-        } else if resp.hovered() {
-            pal.control_hover
-        } else {
-            pal.background
-        };
-        ui.painter().rect_filled(r, 0.0, bg);
-        let fg = if is_active || resp.hovered() {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        let font = if is_active {
-            egui::FontId::new(12.5, crate::theme::semibold_family())
-        } else {
-            egui::FontId::proportional(12.5)
-        };
-        ui.painter()
-            .text(r.center(), egui::Align2::CENTER_CENTER, lbl, font, fg);
-        if is_active {
-            let line = Rect::from_min_max(
-                Pos2::new(r.left(), r.bottom() - 2.0),
-                Pos2::new(r.right(), r.bottom()),
-            );
-            ui.painter().rect_filled(line, 0.0, pal.indicator);
-        } else {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(r.left(), r.bottom()),
-                    Pos2::new(r.right(), r.bottom()),
-                ],
-                Stroke::new(1.0, pal.border),
-            );
-        }
+        let ((), resp) = tip_interact(
+            ui,
+            r,
+            ui.scope_id().with(("sidebar-tab", i)),
+            InteractiveSense::Click,
+            tip,
+            |ui, resp| {
+                let bg = if is_active {
+                    pal.surface
+                } else if resp.hovered() {
+                    pal.control_hover
+                } else {
+                    pal.background
+                };
+                ui.painter().rect_filled(r, 0.0, bg);
+                let fg = if is_active || resp.hovered() {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                };
+                let font = if is_active {
+                    egui::FontId::new(12.5, crate::theme::semibold_family())
+                } else {
+                    egui::FontId::proportional(12.5)
+                };
+                ui.painter()
+                    .text(r.center(), egui::Align2::CENTER_CENTER, lbl, font, fg);
+                if is_active {
+                    let line = Rect::from_min_max(
+                        Pos2::new(r.left(), r.bottom() - 2.0),
+                        Pos2::new(r.right(), r.bottom()),
+                    );
+                    ui.painter().rect_filled(line, 0.0, pal.indicator);
+                }
+                (
+                    (),
+                    egui::WidgetInfo::labeled(egui::Role::Tab, ui.is_enabled(), lbl),
+                )
+            },
+        );
         if resp.clicked() {
             *active = tab;
         }
@@ -473,7 +490,7 @@ pub(crate) fn draw_sidebar_tabs(
 
 pub(crate) fn draw_hairline(ui: &mut egui::Ui, color: egui::Color32) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    let (rect, _) = allocate_hover_exact_size(ui, Vec2::new(w, 1.0));
     ui.painter().rect_filled(rect, 0.0, color);
 }
 
@@ -505,7 +522,13 @@ pub(crate) fn draw_recovery_modal(
                 };
                 ui.label(msg);
                 ui.horizontal(|ui| {
-                    if ui.button("Recover Latest").clicked() {
+                    if tip_button(
+                        ui,
+                        "Recover Latest",
+                        "Restore the most recent unsaved annotation session",
+                    )
+                    .clicked()
+                    {
                         match session.annotations_mut().recover_session(0) {
                             Ok(()) => {
                                 let init_error = session.annotations_mut().take_init_error();
@@ -518,7 +541,13 @@ pub(crate) fn draw_recovery_modal(
                             }
                         }
                     }
-                    if ui.button("Discard").clicked() {
+                    if tip_button(
+                        ui,
+                        "Discard",
+                        "Discard unsaved recovery sessions and start fresh",
+                    )
+                    .clicked()
+                    {
                         match session
                             .annotations_mut()
                             .discard_recoverable_and_start_fresh()

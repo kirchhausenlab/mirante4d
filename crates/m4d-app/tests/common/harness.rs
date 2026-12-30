@@ -81,9 +81,12 @@ pub struct E2eApp {
     pub height: u32,
     pub pixels_per_point: f32,
     pub clock: Instant,
+    last_step_clock: Instant,
+    egui_time: f64,
     pub last_texts: Vec<(String, Rect)>,
     pub last_clipped_texts: Vec<(String, Rect, Rect)>,
     pub last_accessible: Vec<(String, Rect)>,
+    pub last_accessible_nodes: Vec<(egui::Role, Option<String>, Option<String>, Rect)>,
     pub last_cursor_icon: egui::CursorIcon,
     last_pointer: Option<Pos2>,
 }
@@ -134,6 +137,7 @@ impl E2eApp {
             wgpu::TextureFormat::Rgba8Unorm,
             egui_wgpu::RendererOptions::default(),
         );
+        let init_clock = Instant::now();
         Self {
             gpu,
             app,
@@ -146,10 +150,13 @@ impl E2eApp {
             width,
             height,
             pixels_per_point: 1.0,
-            clock: Instant::now(),
+            clock: init_clock,
+            last_step_clock: init_clock,
+            egui_time: 0.0,
             last_texts: Vec::new(),
             last_clipped_texts: Vec::new(),
             last_accessible: Vec::new(),
+            last_accessible_nodes: Vec::new(),
             last_cursor_icon: egui::CursorIcon::Default,
             last_pointer: None,
         }
@@ -195,6 +202,12 @@ impl E2eApp {
         modifiers: Modifiers,
         dropped_files: Vec<Arc<dyn egui::DroppedFile + Send + Sync>>,
     ) {
+        let dt = now
+            .saturating_duration_since(self.last_step_clock)
+            .as_secs_f64()
+            .max(1.0 / 60.0);
+        self.egui_time += dt;
+        self.last_step_clock = now;
         self.clock = now;
         events.insert(0, Event::ModifiersChanged(modifiers));
         let mut raw = RawInput {
@@ -202,6 +215,7 @@ impl E2eApp {
                 Pos2::ZERO,
                 egui::vec2(self.width as f32, self.height as f32),
             )),
+            time: Some(self.egui_time),
             events,
             dropped_files,
             ..Default::default()
@@ -229,14 +243,21 @@ impl E2eApp {
             }
         }
         self.last_accessible.clear();
+        self.last_accessible_nodes.clear();
         if let Some(ref update) = full_output.platform_output.accesskit_update {
             for (_, node) in &update.nodes {
-                if let (Some(label), Some(b)) = (node.label(), node.bounds()) {
+                if let Some(b) = node.bounds() {
                     let r = Rect::from_min_max(
                         Pos2::new(b.x0 as f32, b.y0 as f32),
                         Pos2::new(b.x1 as f32, b.y1 as f32),
                     );
-                    self.last_accessible.push((label.to_string(), r));
+                    let label = node.label().map(str::to_string);
+                    let desc = node.description().map(str::to_string);
+                    if let Some(ref lbl) = label {
+                        self.last_accessible.push((lbl.clone(), r));
+                    }
+                    self.last_accessible_nodes
+                        .push((node.role(), label, desc, r));
                 }
             }
         }
@@ -355,6 +376,21 @@ impl E2eApp {
             .iter()
             .find(|(t, _)| t == exact)
             .map(|(_, r)| *r)
+    }
+
+    pub fn find_accessible_description(&self, exact: &str) -> Option<&str> {
+        self.last_accessible_nodes
+            .iter()
+            .find(|(_, lbl, _, _)| lbl.as_deref() == Some(exact))
+            .and_then(|(_, _, desc, _)| desc.as_deref())
+    }
+
+    pub fn hover_for_tooltip(&mut self, pos: Pos2) {
+        self.clock += Duration::from_millis(200);
+        self.move_pointer(pos);
+        self.clock += Duration::from_secs(1);
+        self.step();
+        self.step();
     }
 
     pub fn click_accessible(&mut self, exact: &str) {

@@ -418,6 +418,9 @@ impl AppUi {
                 SegUiAction::ConfirmClearAll(ch_id) => {
                     self.modals.confirm = Some(ConfirmAction::ClearAllSeg(ch_id));
                 }
+                SegUiAction::ConfirmRemoveChannel(ch_id) => {
+                    self.modals.confirm = Some(ConfirmAction::RemoveSegChannel(ch_id));
+                }
                 SegUiAction::MeasureLabel => {
                     if let Some(session) = self.session.as_mut()
                         && session.start_measure_seg_labels(false, false)
@@ -476,6 +479,9 @@ impl AppUi {
                 ),
                 TracksUiAction::ConfirmClearAll(ch_id) => {
                     self.modals.confirm = Some(ConfirmAction::ClearAllTracks(ch_id));
+                }
+                TracksUiAction::ConfirmRemoveChannel(ch_id) => {
+                    self.modals.confirm = Some(ConfirmAction::RemoveTrackChannel(ch_id));
                 }
                 TracksUiAction::Error(err) => {
                     self.status_error = Some(err);

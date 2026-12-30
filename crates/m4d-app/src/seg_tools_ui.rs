@@ -1,6 +1,10 @@
 use crate::theme::{UiPalette, UiSurface};
+use crate::tooltips::{
+    tip_button_enabled_min_size, tip_checkbox, tip_combo_box, tip_drag_value, tip_small_button,
+    with_tooltip,
+};
 use crate::widgets::{
-    labeled_row, labeled_slider_f32, labeled_slider_i32, segmented_button, selectable_item,
+    labeled_row_tip, labeled_slider_f32, labeled_slider_i32, segmented_button, selectable_item,
     show_dual_range_slider,
 };
 use egui::RichText;
@@ -31,10 +35,26 @@ pub(crate) fn show_seg_tool_options(
             if surface == UiSurface::Desktop {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if segmented_button(ui, "2D", !ann.brush_3d, half_w).clicked() {
+                    if segmented_button(
+                        ui,
+                        "2D",
+                        !ann.brush_3d,
+                        half_w,
+                        "Paint or erase only on the active 2D slice plane",
+                    )
+                    .clicked()
+                    {
                         ann.brush_3d = false;
                     }
-                    if segmented_button(ui, "3D", ann.brush_3d, half_w).clicked() {
+                    if segmented_button(
+                        ui,
+                        "3D",
+                        ann.brush_3d,
+                        half_w,
+                        "Paint or erase a 3D sphere across slices",
+                    )
+                    .clicked()
+                    {
                         ann.brush_3d = true;
                     }
                 });
@@ -42,10 +62,26 @@ pub(crate) fn show_seg_tool_options(
             let was_phys = ann.brush_physical;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if segmented_button(ui, "Voxel", !ann.brush_physical, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Voxel",
+                    !ann.brush_physical,
+                    half_w,
+                    "Measure brush diameter in voxels",
+                )
+                .clicked()
+                {
                     ann.brush_physical = false;
                 }
-                if segmented_button(ui, "Physical", ann.brush_physical, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Physical",
+                    ann.brush_physical,
+                    half_w,
+                    "Measure brush diameter in physical units",
+                )
+                .clicked()
+                {
                     ann.brush_physical = true;
                 }
             });
@@ -83,6 +119,7 @@ pub(crate) fn show_seg_tool_options(
                     }
                 },
                 false,
+                "Brush diameter",
             ) {
                 ann.brush_radius = if is_phys {
                     (f64::from(diameter) * um_per_unit * 0.5).max(min_sp * 0.5)
@@ -91,9 +128,19 @@ pub(crate) fn show_seg_tool_options(
                 };
             }
             if active_tool == ActiveTool::Seg(SegToolKind::PaintBrush) {
-                ui.checkbox(&mut ann.brush_overwrite_others, "Overwrite other labels");
+                tip_checkbox(
+                    ui,
+                    &mut ann.brush_overwrite_others,
+                    "Overwrite other labels",
+                    "Allow brush strokes to overwrite existing unlocked labels",
+                );
             } else {
-                ui.checkbox(&mut ann.erase_any_label, "Erase any label");
+                tip_checkbox(
+                    ui,
+                    &mut ann.erase_any_label,
+                    "Erase any label",
+                    "Erase any unlocked label instead of only the selected label",
+                );
             }
         }
         ActiveTool::Seg(SegToolKind::PaintFill) => {
@@ -102,37 +149,58 @@ pub(crate) fn show_seg_tool_options(
                     None => "Auto (picked)".to_string(),
                     Some(i) => intensity_labels.get(i).cloned().unwrap_or_default(),
                 };
-                labeled_row(ui, "Source", |ui| {
-                    egui::ComboBox::from_id_salt("fill-src-ch")
-                        .width(136.0)
-                        .selected_text(cur_lbl)
-                        .show_ui(ui, |ui| {
+                let src_tip = "Intensity channel sampled for flood-fill thresholding";
+                labeled_row_tip(ui, "Source", src_tip, |ui| {
+                    tip_combo_box(ui, "fill-src-ch", cur_lbl, Some(136.0), src_tip, |ui| {
+                        if selectable_item(
+                            ui,
+                            ann.fill_source_channel.is_none(),
+                            "Auto (picked)",
+                            "Use the intensity channel active at the seed voxel",
+                        )
+                        .clicked()
+                        {
+                            ann.fill_source_channel = None;
+                        }
+                        for (idx, name) in intensity_labels.iter().enumerate() {
+                            let ch_tip = format!("Sample intensity from channel {name}");
                             if selectable_item(
                                 ui,
-                                ann.fill_source_channel.is_none(),
-                                "Auto (picked)",
+                                ann.fill_source_channel == Some(idx),
+                                name,
+                                &ch_tip,
                             )
                             .clicked()
                             {
-                                ann.fill_source_channel = None;
+                                ann.fill_source_channel = Some(idx);
                             }
-                            for (idx, name) in intensity_labels.iter().enumerate() {
-                                if selectable_item(ui, ann.fill_source_channel == Some(idx), name)
-                                    .clicked()
-                                {
-                                    ann.fill_source_channel = Some(idx);
-                                }
-                            }
-                        });
+                        }
+                    });
                 });
             }
             let half_w = ((ui.available_width() - 4.0) * 0.5).max(60.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if segmented_button(ui, "Relative", !ann.fill_absolute_mode, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Relative",
+                    !ann.fill_absolute_mode,
+                    half_w,
+                    "Fill voxels within a percentage tolerance of the seed intensity",
+                )
+                .clicked()
+                {
                     ann.fill_absolute_mode = false;
                 }
-                if segmented_button(ui, "Absolute", ann.fill_absolute_mode, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Absolute",
+                    ann.fill_absolute_mode,
+                    half_w,
+                    "Fill voxels within an explicit min–max intensity range",
+                )
+                .clicked()
+                {
                     ann.fill_absolute_mode = true;
                 }
             });
@@ -140,27 +208,43 @@ pub(crate) fn show_seg_tool_options(
                 ann.fill_abs_low_pct = ann.fill_abs_low_pct.clamp(0.0, 100.0);
                 ann.fill_abs_high_pct = ann.fill_abs_high_pct.clamp(ann.fill_abs_low_pct, 100.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Min").size(11.5).color(pal.text_secondary));
-                    ui.add(
-                        egui::DragValue::new(&mut ann.fill_abs_low_pct)
-                            .range(0.0..=100.0)
-                            .speed(0.5)
-                            .suffix("%"),
+                    let min_tip = "Minimum intensity percentage for absolute flood fill";
+                    let max_tip = "Maximum intensity percentage for absolute flood fill";
+                    with_tooltip(
+                        ui.label(RichText::new("Min").size(11.5).color(pal.text_secondary)),
+                        min_tip,
+                    );
+                    tip_drag_value(
+                        ui,
+                        &mut ann.fill_abs_low_pct,
+                        |dv| dv.range(0.0..=100.0).speed(0.5).suffix("%"),
+                        min_tip,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut ann.fill_abs_high_pct)
-                                .range(0.0..=100.0)
-                                .speed(0.5)
-                                .suffix("%"),
+                        tip_drag_value(
+                            ui,
+                            &mut ann.fill_abs_high_pct,
+                            |dv| dv.range(0.0..=100.0).speed(0.5).suffix("%"),
+                            max_tip,
                         );
-                        ui.label(RichText::new("Max").size(11.5).color(pal.text_secondary));
+                        with_tooltip(
+                            ui.label(RichText::new("Max").size(11.5).color(pal.text_secondary)),
+                            max_tip,
+                        );
                     });
                 });
                 let mut f_lo = ann.fill_abs_low_pct;
                 let mut f_hi = ann.fill_abs_high_pct;
-                if show_dual_range_slider(ui, "seg-fill-abs", &mut f_lo, &mut f_hi, 0.0, 100.0)
-                    .is_some()
+                if show_dual_range_slider(
+                    ui,
+                    "seg-fill-abs",
+                    &mut f_lo,
+                    &mut f_hi,
+                    0.0,
+                    100.0,
+                    "Drag handles to adjust absolute flood-fill intensity range",
+                )
+                .is_some()
                 {
                     ann.fill_abs_low_pct = f_lo;
                     ann.fill_abs_high_pct = f_hi;
@@ -174,46 +258,79 @@ pub(crate) fn show_seg_tool_options(
                     0.5..=100.0,
                     |v| format!("{v:.0}%"),
                     false,
+                    "Intensity tolerance around the seed voxel value",
                 ) {
                     ann.fill_tolerance_pct = pct;
                 }
-                ui.checkbox(&mut ann.fill_invert, "Invert");
+                tip_checkbox(
+                    ui,
+                    &mut ann.fill_invert,
+                    "Invert",
+                    "Match voxels outside the threshold instead of inside",
+                );
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut ann.fill_max_radius_enabled, "Max radius");
+                tip_checkbox(
+                    ui,
+                    &mut ann.fill_max_radius_enabled,
+                    "Max radius",
+                    "Limit flood fill to a maximum distance from the seed voxel",
+                );
                 if ann.fill_max_radius_enabled {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut ann.fill_max_radius)
-                                .range(1..=512)
-                                .suffix(" vox"),
+                        tip_drag_value(
+                            ui,
+                            &mut ann.fill_max_radius,
+                            |dv| dv.range(1..=512).suffix(" vox"),
+                            "Maximum flood-fill radius in voxels",
                         );
                     });
                 }
             });
-            ui.checkbox(&mut ann.fill_overwrite_others, "Overwrite other labels");
+            tip_checkbox(
+                ui,
+                &mut ann.fill_overwrite_others,
+                "Overwrite other labels",
+                "Allow flood fill to overwrite existing unlocked labels",
+            );
             show_fill_scope_row(ui, &mut ann.fill_scope);
         }
         ActiveTool::Seg(SegToolKind::EraseFill) => {
-            ui.checkbox(&mut ann.erase_any_label, "Erase any label");
+            tip_checkbox(
+                ui,
+                &mut ann.erase_any_label,
+                "Erase any label",
+                "Flood-erase any unlocked label instead of only the selected label",
+            );
             show_fill_scope_row(ui, &mut ann.fill_scope);
         }
         ActiveTool::Seg(SegToolKind::ExpandShrink) => {
             let mut vox = ann.expand_shrink_voxels;
-            if labeled_slider_i32(ui, "Voxels", &mut vox, -20..=20, |v| format!("{v:+}")) {
+            if labeled_slider_i32(
+                ui,
+                "Voxels",
+                &mut vox,
+                -20..=20,
+                |v| format!("{v:+}"),
+                "Positive values expand (dilate) and negative values shrink (erode) the selected label",
+            ) {
                 ann.expand_shrink_voxels = vox;
             }
-            ui.checkbox(
+            tip_checkbox(
+                ui,
                 &mut ann.expand_shrink_overwrite_others,
                 "Overwrite other labels",
+                "Allow label expansion to overwrite other unlocked labels",
             );
             let busy = ann.is_seg_job_running();
-            if ui
-                .add_enabled(
-                    !busy && ann.expand_shrink_voxels != 0 && active_lbl_editable,
-                    egui::Button::new("Apply").min_size(egui::vec2(ui.available_width(), 24.0)),
-                )
-                .clicked()
+            if tip_button_enabled_min_size(
+                ui,
+                !busy && ann.expand_shrink_voxels != 0 && active_lbl_editable,
+                "Apply",
+                egui::vec2(ui.available_width(), 24.0),
+                "Run morphological expand or shrink on the selected label",
+            )
+            .clicked()
                 && ann.start_expand_shrink(cur_t).unwrap_or(false)
             {
                 session.mark_all_dirty();
@@ -238,7 +355,7 @@ pub(crate) fn show_seg_tool_options(
         ui.horizontal(|ui| {
             ui.label(RichText::new(text).size(11.5).color(pal.warn));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Cancel").clicked() {
+                if tip_small_button(ui, "Cancel", "Cancel the running segmentation job").clicked() {
                     session.annotations_mut().cancel_pending_seg_job();
                 }
             });
@@ -253,13 +370,29 @@ fn show_fill_scope_row(ui: &mut egui::Ui, scope: &mut FillScope) {
     let w = ((ui.available_width() - 12.0) * 0.25).max(40.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (s, lbl) in [
-            (FillScope::Volume3D, "3D"),
-            (FillScope::SliceXy, "XY"),
-            (FillScope::SliceXz, "XZ"),
-            (FillScope::SliceYz, "YZ"),
+        for (s, lbl, tip) in [
+            (
+                FillScope::Volume3D,
+                "3D",
+                "Flood fill across the full 3D volume",
+            ),
+            (
+                FillScope::SliceXy,
+                "XY",
+                "Restrict flood fill to the current XY slice",
+            ),
+            (
+                FillScope::SliceXz,
+                "XZ",
+                "Restrict flood fill to the current XZ slice",
+            ),
+            (
+                FillScope::SliceYz,
+                "YZ",
+                "Restrict flood fill to the current YZ slice",
+            ),
         ] {
-            if segmented_button(ui, lbl, *scope == s, w).clicked() {
+            if segmented_button(ui, lbl, *scope == s, w, tip).clicked() {
                 *scope = s;
             }
         }

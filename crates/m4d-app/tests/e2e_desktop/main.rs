@@ -17,4 +17,5 @@ mod tabs_focus_and_resources;
 mod temporary_datasets;
 mod top_menu_overhaul;
 mod tracks_and_playback;
+mod ui_overhaul_and_tooltips;
 mod ui_polish;

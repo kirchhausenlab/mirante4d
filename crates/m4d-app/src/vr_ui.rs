@@ -1,9 +1,11 @@
 use crate::channel_ui::show_channel_panel;
 use crate::channels_bar::show_channels_bar;
 use crate::config::{AppConfig, ThemeMode};
-use crate::render_ui::{show_render_tab, show_settings_tab};
+use crate::render_ui::show_render_tab;
 use crate::seg_ui::{SegUiAction, show_seg_panel};
+use crate::settings_ui::show_settings_tab;
 use crate::theme::{UiPalette, UiSurface, apply_theme, install_fonts, section_heading};
+use crate::tooltips::{allocate_hover_exact_size, tip_button, tip_small_button};
 use crate::tracks_ui::{TracksUiAction, show_tracks_panel};
 use crate::viewer_bar::{TopBarAction, measure_text_width};
 use crate::vr_desktop_ui::draw_vr_stream_settings;
@@ -24,47 +26,62 @@ pub enum VrMenuTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum VrClearConfirm {
-    Seg(u32),
-    Tracks(u32),
-    Rois,
+enum VrConfirm {
+    ClearSeg(u32),
+    ClearTracks(u32),
+    ClearRois,
+    RemoveSegChannel(u32),
+    RemoveTrackChannel(u32),
 }
 
 fn confirm_matches_state(
-    confirm: Option<VrClearConfirm>,
+    confirm: Option<VrConfirm>,
     tab: VrMenuTab,
     selection: ChannelSelection,
 ) -> bool {
     match (confirm, tab, selection) {
-        (Some(VrClearConfirm::Seg(id)), VrMenuTab::Channel, ChannelSelection::Segmentation(c)) => {
-            id == c
-        }
-        (Some(VrClearConfirm::Tracks(id)), VrMenuTab::Channel, ChannelSelection::Tracks(c)) => {
-            id == c
-        }
-        (Some(VrClearConfirm::Rois), VrMenuTab::Rois, _) => true,
+        (
+            Some(VrConfirm::ClearSeg(id) | VrConfirm::RemoveSegChannel(id)),
+            VrMenuTab::Channel,
+            ChannelSelection::Segmentation(c),
+        ) => id == c,
+        (
+            Some(VrConfirm::ClearTracks(id) | VrConfirm::RemoveTrackChannel(id)),
+            VrMenuTab::Channel,
+            ChannelSelection::Tracks(c),
+        ) => id == c,
+        (Some(VrConfirm::ClearRois), VrMenuTab::Rois, _) => true,
         _ => false,
     }
 }
 
 fn draw_vr_menu_tabs(ui: &mut egui::Ui, tab: &mut VrMenuTab, dyn_lbl: &str) {
     let items = [
-        (VrMenuTab::Channel, dyn_lbl),
-        (VrMenuTab::Rois, "ROIs"),
-        (VrMenuTab::Render, "Render"),
-        (VrMenuTab::Settings, "Settings"),
+        (VrMenuTab::Channel, dyn_lbl, "Active channel controls"),
+        (VrMenuTab::Rois, "ROIs", "ROI tools and saved ROIs"),
+        (
+            VrMenuTab::Render,
+            "Render",
+            "VR slice, clipping, and rendering options",
+        ),
+        (
+            VrMenuTab::Settings,
+            "Settings",
+            "VR stream and viewer settings",
+        ),
     ];
     let n = items.len() as f32;
     let w = ((ui.available_width() - (n - 1.0) * 4.0) / n).max(48.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (t, lbl) in items {
+        for (t, lbl, tip) in items {
             let active = *tab == t;
             if toggle_button(
                 ui,
                 RichText::new(lbl).size(12.0),
                 active,
                 Vec2::new(w, 26.0),
+                tip,
             )
             .clicked()
             {
@@ -99,14 +116,20 @@ pub fn draw_vr_in_headset_menu(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if ui.button("Reset placement").clicked() {
+        if tip_button(
+            ui,
+            "Reset placement",
+            "Recenter the 3D volume in front of your headset",
+        )
+        .clicked()
+        {
             actions.reset_placement = true;
         }
-        let theme_lbl = match config.theme {
-            ThemeMode::Dark => "Light",
-            ThemeMode::Light => "Dark",
+        let (theme_lbl, theme_tip) = match config.theme {
+            ThemeMode::Dark => ("Light", "Switch UI to light theme"),
+            ThemeMode::Light => ("Dark", "Switch UI to dark theme"),
         };
-        if ui.button(theme_lbl).clicked() {
+        if tip_button(ui, theme_lbl, theme_tip).clicked() {
             config.theme = match config.theme {
                 ThemeMode::Dark => ThemeMode::Light,
                 ThemeMode::Light => ThemeMode::Dark,
@@ -117,7 +140,13 @@ pub fn draw_vr_in_headset_menu(
             config.save();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Return to desktop").clicked() {
+            if tip_button(
+                ui,
+                "Return to desktop",
+                "End VR session and return to desktop view",
+            )
+            .clicked()
+            {
                 actions.return_to_desktop = true;
             }
         });
@@ -125,10 +154,10 @@ pub fn draw_vr_in_headset_menu(
 
     let confirm_key = ui.make_persistent_id("vr_clear_confirm");
     let error_key = ui.make_persistent_id("vr_menu_error");
-    let mut pending_clear = ctx.data_mut(|d| d.get_temp::<VrClearConfirm>(confirm_key));
+    let mut pending_confirm = ctx.data_mut(|d| d.get_temp::<VrConfirm>(confirm_key));
     let mut menu_error = ctx.data_mut(|d| d.get_temp::<String>(error_key));
     if actions.return_to_desktop {
-        pending_clear = None;
+        pending_confirm = None;
         menu_error = None;
     }
 
@@ -142,7 +171,12 @@ pub fn draw_vr_in_headset_menu(
         let counter_w =
             measure_text_width(ui.painter(), &format!("{t_count}/{t_count}"), &val_font) + 4.0;
         ui.horizontal(|ui| {
-            if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
+            let (play_lbl, play_tip) = if playing {
+                ("Stop", "Stop timepoint playback")
+            } else {
+                ("Play", "Start timepoint playback")
+            };
+            if tip_button(ui, play_lbl, play_tip).clicked() {
                 session.toggle_playback(now);
             }
             let slider_w =
@@ -156,6 +190,7 @@ pub fn draw_vr_in_headset_menu(
                         1..=t_count,
                         slider_w,
                         "Current timepoint",
+                        "Scrub current timepoint",
                     )
                 })
                 .inner
@@ -165,8 +200,7 @@ pub fn draw_vr_in_headset_menu(
                 session.dispatch(ViewerCommand::SetTimepoint(next_t));
                 session.playback_mut().on_manual_seek(next_t, now);
             }
-            let (cnt_rect, _) =
-                ui.allocate_exact_size(Vec2::new(counter_w, 22.0), egui::Sense::hover());
+            let (cnt_rect, _) = allocate_hover_exact_size(ui, Vec2::new(counter_w, 22.0));
             ui.painter().text(
                 Pos2::new(cnt_rect.right(), cnt_rect.center().y),
                 Align2::RIGHT_CENTER,
@@ -218,8 +252,8 @@ pub fn draw_vr_in_headset_menu(
     {
         session.dispatch(ViewerCommand::CommitFocusRoiBounds);
     }
-    if !confirm_matches_state(pending_clear, *tab, session.state().selection) {
-        pending_clear = None;
+    if !confirm_matches_state(pending_confirm, *tab, session.state().selection) {
+        pending_confirm = None;
     }
 
     if let Some(err_txt) = menu_error.clone() {
@@ -232,7 +266,7 @@ pub fn draw_vr_in_headset_menu(
                 ui.horizontal(|ui| {
                     ui.colored_label(pal.error, err_txt);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if tip_small_button(ui, "Dismiss", "Dismiss this error message").clicked() {
                             menu_error = None;
                         }
                     });
@@ -241,23 +275,45 @@ pub fn draw_vr_in_headset_menu(
         ui.add_space(4.0);
     }
 
-    if let Some(confirm) = pending_clear {
+    if let Some(confirm) = pending_confirm {
         egui::Frame::new()
             .fill(pal.surface)
             .stroke(Stroke::new(1.0, pal.warn))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                let prompt = match confirm {
-                    VrClearConfirm::Seg(_) => "Clear all labels in this channel?",
-                    VrClearConfirm::Tracks(_) => "Clear all tracks in this channel?",
-                    VrClearConfirm::Rois => "Clear all unlocked ROIs?",
+                let (prompt, btn_lbl, btn_tip) = match confirm {
+                    VrConfirm::ClearSeg(_) => (
+                        "Clear all labels in this channel?",
+                        "Confirm Clear",
+                        "Permanently clear all labels in this channel",
+                    ),
+                    VrConfirm::ClearTracks(_) => (
+                        "Clear all tracks in this channel?",
+                        "Confirm Clear",
+                        "Permanently clear all tracks in this channel",
+                    ),
+                    VrConfirm::ClearRois => (
+                        "Clear all unlocked ROIs?",
+                        "Confirm Clear",
+                        "Permanently clear all unlocked ROIs",
+                    ),
+                    VrConfirm::RemoveSegChannel(_) => (
+                        "Remove this segmentation channel?",
+                        "Confirm Remove",
+                        "Permanently remove this segmentation channel",
+                    ),
+                    VrConfirm::RemoveTrackChannel(_) => (
+                        "Remove this tracks channel?",
+                        "Confirm Remove",
+                        "Permanently remove this tracks channel",
+                    ),
                 };
                 ui.colored_label(pal.warn, prompt);
                 ui.horizontal(|ui| {
-                    if ui.button("Confirm Clear").clicked() {
+                    if tip_button(ui, btn_lbl, btn_tip).clicked() {
                         match confirm {
-                            VrClearConfirm::Seg(ch_id) => {
+                            VrConfirm::ClearSeg(ch_id) => {
                                 if let Err(err) = session
                                     .annotations_mut()
                                     .clear_all_labels_for_channel(ch_id)
@@ -267,7 +323,7 @@ pub fn draw_vr_in_headset_menu(
                                     session.mark_all_dirty();
                                 }
                             }
-                            VrClearConfirm::Tracks(ch_id) => {
+                            VrConfirm::ClearTracks(ch_id) => {
                                 if let Some(tracks) = session.annotations_mut().tracks_mut()
                                     && let Err(err) = tracks.clear_all_tracks(ch_id)
                                 {
@@ -281,7 +337,7 @@ pub fn draw_vr_in_headset_menu(
                                 ann.drag_track_override = None;
                                 session.mark_all_dirty();
                             }
-                            VrClearConfirm::Rois => {
+                            VrConfirm::ClearRois => {
                                 if let Some(store) = session.annotations_mut().rois_mut() {
                                     if let Err(err) = store.clear_unlocked() {
                                         menu_error = Some(err.to_string());
@@ -290,11 +346,21 @@ pub fn draw_vr_in_headset_menu(
                                     }
                                 }
                             }
+                            VrConfirm::RemoveSegChannel(ch_id) => {
+                                if let Err(err) = session.delete_seg_channel(ch_id) {
+                                    menu_error = Some(err.to_string());
+                                }
+                            }
+                            VrConfirm::RemoveTrackChannel(ch_id) => {
+                                if let Err(err) = session.delete_track_channel(ch_id) {
+                                    menu_error = Some(err.to_string());
+                                }
+                            }
                         }
-                        pending_clear = None;
+                        pending_confirm = None;
                     }
-                    if ui.button("Cancel").clicked() {
-                        pending_clear = None;
+                    if tip_button(ui, "Cancel", "Cancel without making changes").clicked() {
+                        pending_confirm = None;
                     }
                 });
             });
@@ -332,7 +398,10 @@ pub fn draw_vr_in_headset_menu(
                                 }
                             }
                             SegUiAction::ConfirmClearAll(ch_id) => {
-                                pending_clear = Some(VrClearConfirm::Seg(ch_id));
+                                pending_confirm = Some(VrConfirm::ClearSeg(ch_id));
+                            }
+                            SegUiAction::ConfirmRemoveChannel(ch_id) => {
+                                pending_confirm = Some(VrConfirm::RemoveSegChannel(ch_id));
                             }
                             SegUiAction::MeasureLabel => {
                                 session.start_measure_seg_labels(false, false);
@@ -353,7 +422,10 @@ pub fn draw_vr_in_headset_menu(
                     if let Some(tr_act) = show_tracks_panel(ui, session, UiSurface::Vr) {
                         match tr_act {
                             TracksUiAction::ConfirmClearAll(ch_id) => {
-                                pending_clear = Some(VrClearConfirm::Tracks(ch_id));
+                                pending_confirm = Some(VrConfirm::ClearTracks(ch_id));
+                            }
+                            TracksUiAction::ConfirmRemoveChannel(ch_id) => {
+                                pending_confirm = Some(VrConfirm::RemoveTrackChannel(ch_id));
                             }
                             TracksUiAction::Error(err) => {
                                 menu_error = Some(err);
@@ -367,7 +439,7 @@ pub fn draw_vr_in_headset_menu(
                 if let Some(roi_act) = draw_vr_rois_tab(ui, session, &pal) {
                     match roi_act {
                         VrRoiUiAction::ConfirmClearAll => {
-                            pending_clear = Some(VrClearConfirm::Rois);
+                            pending_confirm = Some(VrConfirm::ClearRois);
                         }
                         VrRoiUiAction::Error(err) => {
                             menu_error = Some(err);
@@ -385,14 +457,27 @@ pub fn draw_vr_in_headset_menu(
                         VrSliceMode::ClipOnly,
                         VrSliceMode::SliceOnly,
                     ] {
-                        if segmented_button(ui, mode.label(), actions.slice_mode == mode, 82.0)
-                            .clicked()
+                        let tip = format!("Set VR slice mode to {}", mode.label());
+                        if segmented_button(
+                            ui,
+                            mode.label(),
+                            actions.slice_mode == mode,
+                            82.0,
+                            &tip,
+                        )
+                        .clicked()
                         {
                             actions.slice_mode = mode;
                         }
                     }
                 });
-                if ui.button("Place slice").clicked() {
+                if tip_button(
+                    ui,
+                    "Place slice",
+                    "Position the interactive VR slice plane in front of the headset",
+                )
+                .clicked()
+                {
                     actions.place_slice = true;
                 }
                 ui.separator();
@@ -406,13 +491,13 @@ pub fn draw_vr_in_headset_menu(
             }
         });
 
-    if !confirm_matches_state(pending_clear, *tab, session.state().selection) {
-        pending_clear = None;
+    if !confirm_matches_state(pending_confirm, *tab, session.state().selection) {
+        pending_confirm = None;
     }
-    if let Some(confirm) = pending_clear {
+    if let Some(confirm) = pending_confirm {
         ctx.data_mut(|d| d.insert_temp(confirm_key, confirm));
     } else {
-        ctx.data_mut(|d| d.remove::<VrClearConfirm>(confirm_key));
+        ctx.data_mut(|d| d.remove::<VrConfirm>(confirm_key));
     }
     if let Some(err) = menu_error {
         ctx.data_mut(|d| d.insert_temp(error_key, err));

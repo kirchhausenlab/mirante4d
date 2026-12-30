@@ -3,6 +3,10 @@ use crate::import_state::{
     DestinationMode, FinishedImport, ImportUiAction, ImportWizardState, phase_label,
 };
 use crate::theme::{UiPalette, section_heading, semibold_text};
+use crate::tooltips::{
+    tip_button, tip_button_enabled, tip_button_enabled_min_size, tip_checkbox, tip_combo_box,
+    tip_drag_value, tip_text_edit_multiline, tip_text_edit_singleline,
+};
 use crate::widgets::{labeled_row, segmented_button, selectable_value_item};
 use egui::{CornerRadius, Rect, RichText, Stroke};
 use m4d_format::{IntensityType, PhysicalUnit};
@@ -35,12 +39,13 @@ pub fn show_import_wizard(
                             semibold_text("Set up a new dataset", 18.0).color(pal.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    state.running.is_none() && state.pending_warnings.is_none(),
-                                    egui::Button::new("Back"),
-                                )
-                                .clicked()
+                            if tip_button_enabled(
+                                ui,
+                                state.running.is_none() && state.pending_warnings.is_none(),
+                                "Back",
+                                "Return to start screen",
+                            )
+                            .clicked()
                             {
                                 action = Some(ImportUiAction::Close);
                             }
@@ -61,20 +66,32 @@ pub fn show_import_wizard(
                                 }
                             }
                             ui.add_space(10.0);
-                            let accept_lbl = if state
+                            let (accept_lbl, accept_tip) = if state
                                 .pending_warnings
                                 .as_ref()
                                 .is_some_and(|pw| pw.temp_guard.is_some())
                             {
-                                "Open Dataset"
+                                (
+                                    "Open Dataset",
+                                    "Accept warnings and open the packaged dataset",
+                                )
                             } else {
-                                "Publish Package"
+                                (
+                                    "Publish Package",
+                                    "Accept warnings and publish the .m4d package",
+                                )
                             };
                             ui.horizontal(|ui| {
-                                if ui.button(accept_lbl).clicked() {
+                                if tip_button(ui, accept_lbl, accept_tip).clicked() {
                                     accept = true;
                                 }
-                                if ui.button("Decline").clicked() {
+                                if tip_button(
+                                    ui,
+                                    "Decline",
+                                    "Discard the packaged dataset and adjust import settings",
+                                )
+                                .clicked()
+                                {
                                     decline = true;
                                 }
                             });
@@ -122,7 +139,7 @@ pub fn show_import_wizard(
                                 ui.label("Starting...");
                             }
                             ui.add_space(10.0);
-                            if ui.button("Cancel").clicked() {
+                            if tip_button(ui, "Cancel", "Cancel dataset packaging").clicked() {
                                 run.cancel.store(true, Ordering::Relaxed);
                             }
                         });
@@ -143,7 +160,13 @@ pub fn show_import_wizard(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Open dataset").clicked() {
+                                        if tip_button(
+                                            ui,
+                                            "Open dataset",
+                                            "Open the newly packaged dataset in the viewer",
+                                        )
+                                        .clicked()
+                                        {
                                             open_clicked = true;
                                         }
                                     },
@@ -207,6 +230,7 @@ fn show_destination_card(
                 "Temporary",
                 state.destination_mode == DestinationMode::Temporary,
                 110.0,
+                "Package into a temporary directory deleted on close",
             )
             .clicked()
             {
@@ -217,6 +241,7 @@ fn show_destination_card(
                 "Save to folder",
                 state.destination_mode == DestinationMode::Saved,
                 110.0,
+                "Save the packaged .m4d dataset to a chosen folder",
             )
             .clicked()
             {
@@ -229,12 +254,19 @@ fn show_destination_card(
             let pkg_placeholder = state.placeholder_package_file_name();
             ui.horizontal(|ui| {
                 ui.label("Package name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.package_file_name)
-                        .hint_text(&pkg_placeholder)
-                        .desired_width(240.0),
+                tip_text_edit_singleline(
+                    ui,
+                    &mut state.package_file_name,
+                    |te| te.hint_text(&pkg_placeholder).desired_width(240.0),
+                    "Output .m4d package directory name",
                 );
-                if ui.button("Choose destination directory").clicked() {
+                if tip_button(
+                    ui,
+                    "Choose destination directory",
+                    "Browse for the parent directory for the .m4d package",
+                )
+                .clicked()
+                {
                     *action = Some(ImportUiAction::PickDestinationDir);
                 }
             });
@@ -253,12 +285,13 @@ fn show_destination_card(
                     );
                 } else if std::fs::symlink_metadata(p).is_ok() {
                     let mut confirmed = state.is_overwrite_confirmed(p);
-                    if ui
-                        .checkbox(
-                            &mut confirmed,
-                            format!("Confirm destructive overwrite of {}", p.display()),
-                        )
-                        .changed()
+                    if tip_checkbox(
+                        ui,
+                        &mut confirmed,
+                        format!("Confirm destructive overwrite of {}", p.display()),
+                        "Confirm replacing the existing .m4d package at this path",
+                    )
+                    .changed()
                     {
                         state.set_overwrite_confirmed(p, confirmed);
                     }
@@ -275,17 +308,19 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
         section_heading(ui, "Dataset");
         ui.add_space(4.0);
         labeled_row(ui, "Name", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.dataset_name)
-                    .hint_text(&name_placeholder)
-                    .desired_width(460.0),
+            tip_text_edit_singleline(
+                ui,
+                &mut state.dataset_name,
+                |te| te.hint_text(&name_placeholder).desired_width(460.0),
+                "Display name stored in the dataset manifest",
             );
         });
         labeled_row(ui, "Description", |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut state.dataset_description)
-                    .desired_rows(3)
-                    .desired_width(460.0),
+            tip_text_edit_multiline(
+                ui,
+                &mut state.dataset_description,
+                |te| te.desired_rows(3).desired_width(460.0),
+                "Optional dataset notes stored in the manifest",
             );
         });
         labeled_row(ui, "Quantization", |ui| {
@@ -295,6 +330,7 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
                     "8-bit",
                     state.target_intensity == IntensityType::U8,
                     76.0,
+                    "Quantize intensity bricks to 8-bit unsigned integers",
                 )
                 .clicked()
                 {
@@ -305,6 +341,7 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
                     "16-bit",
                     state.target_intensity == IntensityType::U16,
                     76.0,
+                    "Quantize intensity bricks to 16-bit unsigned integers",
                 )
                 .clicked()
                 {
@@ -314,20 +351,36 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
         });
         labeled_row(ui, "Voxel spacing", |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut state.spacing_known, "Known");
+                tip_checkbox(
+                    ui,
+                    &mut state.spacing_known,
+                    "Known",
+                    "Specify physical voxel spacing along X, Y, and Z",
+                );
                 let prev_unit = state.spacing_unit;
-                egui::ComboBox::from_id_salt("spacing-unit")
-                    .selected_text(state.spacing_unit.symbol())
-                    .show_ui(ui, |ui| {
+                tip_combo_box(
+                    ui,
+                    "spacing-unit",
+                    state.spacing_unit.symbol(),
+                    None,
+                    "Physical unit for voxel spacing entry",
+                    |ui| {
                         for u in [
                             PhysicalUnit::Angstrom,
                             PhysicalUnit::Nanometer,
                             PhysicalUnit::Micrometer,
                             PhysicalUnit::Millimeter,
                         ] {
-                            selectable_value_item(ui, &mut state.spacing_unit, u, u.symbol());
+                            selectable_value_item(
+                                ui,
+                                &mut state.spacing_unit,
+                                u,
+                                u.symbol(),
+                                "Select voxel spacing physical unit",
+                            );
                         }
-                    });
+                    },
+                );
                 if state.spacing_unit != prev_unit {
                     let ratio = prev_unit.micrometers_per_unit()
                         / state.spacing_unit.micrometers_per_unit();
@@ -341,22 +394,25 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
             labeled_row(ui, "", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("X");
-                    ui.add(
-                        egui::DragValue::new(&mut state.spacing_xyz[0])
-                            .range(1e-6..=1e6)
-                            .speed(0.01),
+                    tip_drag_value(
+                        ui,
+                        &mut state.spacing_xyz[0],
+                        |dv| dv.range(1e-6..=1e6).speed(0.01),
+                        "Physical voxel spacing along X",
                     );
                     ui.label("Y");
-                    ui.add(
-                        egui::DragValue::new(&mut state.spacing_xyz[1])
-                            .range(1e-6..=1e6)
-                            .speed(0.01),
+                    tip_drag_value(
+                        ui,
+                        &mut state.spacing_xyz[1],
+                        |dv| dv.range(1e-6..=1e6).speed(0.01),
+                        "Physical voxel spacing along Y",
                     );
                     ui.label("Z");
-                    ui.add(
-                        egui::DragValue::new(&mut state.spacing_xyz[2])
-                            .range(1e-6..=1e6)
-                            .speed(0.01),
+                    tip_drag_value(
+                        ui,
+                        &mut state.spacing_xyz[2],
+                        |dv| dv.range(1e-6..=1e6).speed(0.01),
+                        "Physical voxel spacing along Z",
                     );
                 });
             });
@@ -408,17 +464,22 @@ fn show_review_card(
             ));
         }
         ui.add_space(6.0);
-        let btn_lbl = if exists {
-            "Overwrite and process dataset"
-        } else {
-            "Process dataset"
-        };
-        if ui
-            .add_enabled(
-                can_run,
-                egui::Button::new(semibold_text(btn_lbl, 13.0)).min_size(egui::vec2(180.0, 32.0)),
+        let (btn_lbl, btn_tip) = if exists {
+            (
+                "Overwrite and process dataset",
+                "Overwrite the existing package and build the .m4d dataset",
             )
-            .clicked()
+        } else {
+            ("Process dataset", "Package source stacks into .m4d format")
+        };
+        if tip_button_enabled_min_size(
+            ui,
+            can_run,
+            semibold_text(btn_lbl, 13.0),
+            egui::vec2(180.0, 32.0),
+            btn_tip,
+        )
+        .clicked()
         {
             state.start();
         }

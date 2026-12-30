@@ -1,27 +1,31 @@
+use crate::channels_bar::show_channels_bar;
 use crate::icons::{Icon, IconButtonSpec, toolbar_icon_button, toolbar_icon_button_styled};
-use crate::intensity_window::{format_compact_number, integer_reserve, physical_coord_reserve};
-use crate::lod_readouts::{build_transient_readouts, draw_transient_readouts};
-use crate::roi_icons::roi_tool_button;
-use crate::theme::{UiPalette, semibold_family};
-use crate::viewer_bar::{measure_text_width, truncate_to_width};
+use crate::intensity_window::integer_reserve;
+use crate::theme::{UiPalette, UiSurface, semibold_family};
+use crate::tooltips::{allocate_hover_exact_size, with_tooltip};
+use crate::viewer_bar::{
+    TOP_ROW_HEIGHT, TopBarAction, configure_row_scroll_style, draw_dataset_name_button,
+    estimate_dataset_name_button_w, measure_text_width,
+};
 use crate::widgets::{show_slider_u32, toggle_button};
-use egui::{
-    Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2,
-};
-use m4d_format::{PhysicalUnit, dataset_physical_extent};
-use m4d_viewer::{
-    ActiveTool, FrameReport, PlaybackDirection, PlaybackPhase, RoiToolKind, ViewerCommand,
-    ViewerSession,
-};
+use egui::{Align, Align2, Color32, FontId, Layout, Pos2, RichText, UiBuilder, Vec2};
+use m4d_viewer::{PlaybackDirection, PlaybackPhase, ViewerCommand, ViewerSession};
 use std::time::Instant;
 
-struct AxisReadout {
+pub(crate) struct VoxelAxisReadout {
     label: &'static str,
+    label_tip: &'static str,
     label_w: f32,
     voxel_text: String,
     voxel_w: f32,
-    phys_text: Option<String>,
-    phys_w: f32,
+}
+
+pub(crate) struct MouseReadout {
+    head_w: f32,
+    axes: [VoxelAxisReadout; 3],
+    has_hover_inside: bool,
+    pub(crate) hovered_label: Option<String>,
+    pub(crate) total_w: f32,
 }
 
 pub(crate) struct ReadoutFonts {
@@ -38,316 +42,155 @@ pub(crate) fn readout_fonts() -> ReadoutFonts {
     }
 }
 
-const ROI_GAP: f32 = 4.0;
-const DIV_W: f32 = 10.0;
-const EDGE_PAD: f32 = 10.0;
-const MIN_MIDDLE_SLACK: f32 = 160.0;
-
-pub fn show_readouts_bar(
+pub fn show_top_menu_row2(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
-    report: &FrameReport,
-    is_cpu_fallback: bool,
+    active_tab_id: u64,
+    is_temporary: bool,
     now: Instant,
-) {
+) -> Option<TopBarAction> {
+    let mut action = None;
     let pal = UiPalette::from_visuals(ui.visuals());
-    let avail_w = ui.available_width().max(120.0);
-    let row_h = 30.0;
+    let row_w = ui.available_width().max(120.0);
+    let row_h = TOP_ROW_HEIGHT;
     let fonts = readout_fonts();
     let painter = ui.painter();
 
     let t_count = session.state().timepoint_count;
     let cur_t = session.state().timepoint;
     let any_visible = session.state().channels.iter().any(|c| c.visible);
+    let seg_busy = session.annotations().is_seg_job_running();
+    let stroke_active = session.annotations().has_active_seg_stroke();
+
+    let max_ds_btn_w = (row_w * 0.18).clamp(72.0, 200.0);
+    let ds_est_w = estimate_dataset_name_button_w(ui, session, max_ds_btn_w, is_temporary);
+
     let counter_w = if t_count > 1 {
         (measure_text_width(painter, &format!("{t_count}/{t_count}"), &fonts.val) + 4.0).ceil()
     } else {
         0.0
     };
     let dir_pad = (ui.spacing().button_padding.x * 2.0 + 2.0).max(16.0);
+    let dir_font = FontId::proportional(11.5);
     let dir_btn_w = if t_count > 1 {
-        (measure_text_width(painter, "Forward", &fonts.label).max(measure_text_width(
-            painter,
-            "Reverse",
-            &fonts.label,
-        )) + dir_pad)
+        (measure_text_width(painter, "Reverse", &dir_font) + dir_pad)
             .ceil()
             .max(58.0)
     } else {
         0.0
     };
-
-    let (mouse_head_w, axis_readouts, has_hover_inside, hovered_label, mouse_w) =
-        build_mouse_readouts(painter, session, &fonts);
-
-    let roi_group_w = 24.0 * 3.0 + ROI_GAP * 2.0 + DIV_W;
-    let non_slider_left_w = if t_count > 1 {
-        (24.0 + 3.0 + 24.0 + 3.0 + 24.0 + 4.0 + 4.0 + counter_w + 4.0 + dir_btn_w + DIV_W)
-            + roi_group_w
+    let pb_fixed_w = if t_count > 1 {
+        24.0 + 3.0 + 24.0 + 3.0 + 24.0 + 4.0 + 4.0 + counter_w + 4.0 + dir_btn_w
     } else {
-        roi_group_w
+        0.0
     };
-    let (slider_w, left_w) = if t_count > 1 {
-        let sw = (avail_w - non_slider_left_w - mouse_w - MIN_MIDDLE_SLACK).clamp(110.0, 280.0);
-        (sw, non_slider_left_w + sw)
+    let slider_w = if t_count > 1 {
+        (row_w - ds_est_w - 8.0 - pb_fixed_w - 8.0 - 140.0).clamp(64.0, 240.0)
     } else {
-        (0.0, non_slider_left_w)
+        0.0
     };
-
-    let transient = build_transient_readouts(painter, session, report, is_cpu_fallback, &fonts);
-    let normal_mode = avail_w >= left_w + mouse_w + EDGE_PAD + transient.required_interactive_w;
-
-    let prev_floating = ui.spacing().scroll.floating;
-    ui.spacing_mut().scroll.floating = true;
-    let mut scroll_area = egui::ScrollArea::horizontal()
-        .id_salt("readouts-strip")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
-    if normal_mode {
-        scroll_area = scroll_area.horizontal_scroll_offset(0.0);
-    }
-    scroll_area.show(ui, |ui| {
-        if normal_mode {
-            let (_, row_rect) = ui.allocate_space(Vec2::new(avail_w, row_h));
-
-            let left_rect = Rect::from_min_max(
-                row_rect.min,
-                Pos2::new(row_rect.left() + left_w, row_rect.bottom()),
-            );
-            let mut left_ui = ui.new_child(
-                UiBuilder::new()
-                    .id_salt("readouts-left")
-                    .max_rect(left_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-            left_ui.spacing_mut().item_spacing.x = 0.0;
-            draw_left_cluster(
-                &mut left_ui,
-                session,
-                &pal,
-                &fonts,
-                row_h,
-                cur_t,
-                t_count,
-                slider_w,
-                counter_w,
-                dir_btn_w,
-                any_visible,
-                now,
-            );
-
-            let mouse_rect = Rect::from_min_max(
-                Pos2::new(row_rect.right() - mouse_w, row_rect.top()),
-                row_rect.max,
-            );
-            let mut mouse_ui = ui.new_child(
-                UiBuilder::new()
-                    .id_salt("readouts-mouse")
-                    .max_rect(mouse_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            mouse_ui.set_clip_rect(mouse_rect.intersect(ui.clip_rect()));
-            mouse_ui.spacing_mut().item_spacing.x = 0.0;
-            draw_mouse_readouts(
-                &mut mouse_ui,
-                &pal,
-                &fonts,
-                row_h,
-                mouse_head_w,
-                &axis_readouts,
-                has_hover_inside,
-            );
-
-            let middle_rect = Rect::from_min_max(
-                Pos2::new(row_rect.left() + left_w + 4.0, row_rect.top()),
-                Pos2::new(mouse_rect.left() - 6.0, row_rect.bottom()),
-            );
-            if middle_rect.width() >= 1.0 {
-                let mut mid_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt("readouts-middle")
-                        .max_rect(middle_rect)
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                mid_ui.set_clip_rect(middle_rect.intersect(ui.clip_rect()));
-                mid_ui.spacing_mut().item_spacing.x = 0.0;
-                let hovered_reserve = hovered_label
-                    .as_ref()
-                    .map(|lbl| measure_text_width(mid_ui.painter(), lbl, &fonts.val).ceil() + 7.0)
-                    .unwrap_or(0.0);
-                let optional_right_x =
-                    (middle_rect.right() - hovered_reserve).max(middle_rect.left());
-                let left_used_x = draw_transient_readouts(
-                    &mut mid_ui,
-                    session,
-                    &transient,
-                    &pal,
-                    &fonts,
-                    row_h,
-                    Some(optional_right_x),
-                );
-                if let Some(ref lbl) = hovered_label {
-                    let label_left = if left_used_x > middle_rect.left() + 0.5 {
-                        left_used_x + 6.0
-                    } else {
-                        middle_rect.left()
-                    };
-                    let label_avail = middle_rect.right() - label_left;
-                    if label_avail >= 16.0 {
-                        let (disp, _) =
-                            truncate_to_width(mid_ui.painter(), lbl, &fonts.val, label_avail);
-                        let disp_w = measure_text_width(mid_ui.painter(), &disp, &fonts.val)
-                            .ceil()
-                            .min(label_avail);
-                        let label_rect = Rect::from_min_max(
-                            Pos2::new(
-                                (middle_rect.right() - disp_w).max(label_left),
-                                middle_rect.top(),
-                            ),
-                            Pos2::new(middle_rect.right(), middle_rect.bottom()),
-                        );
-                        let painter = mid_ui.painter_at(label_rect.intersect(mid_ui.clip_rect()));
-                        painter.text(
-                            Pos2::new(label_rect.right(), label_rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            &disp,
-                            fonts.val.clone(),
-                            pal.indicator,
-                        );
-                        let resp = mid_ui.interact(
-                            label_rect,
-                            mid_ui.make_persistent_id("readouts-hovered-label"),
-                            Sense::hover(),
-                        );
-                        resp.on_hover_text("Segmentation label under pointer");
-                    }
-                }
-            }
+    let est_ch_w = row_w
+        - ds_est_w
+        - if t_count > 1 {
+            8.0 + pb_fixed_w + slider_w
         } else {
-            ui.horizontal(|ui| {
-                ui.set_height(row_h);
+            0.0
+        }
+        - 8.0;
+    let scroll_row2 = est_ch_w < 72.0;
+
+    let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, row_h));
+    let mut row_host = ui.new_child(
+        UiBuilder::new()
+            .id_salt("topbar-row2-host")
+            .max_rect(row_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    row_host.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+    configure_row_scroll_style(&mut row_host);
+
+    let mut scroll = egui::ScrollArea::horizontal()
+        .id_salt("topbar-row2-scroll")
+        .min_scrolled_width(0.0)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+    if !scroll_row2 {
+        scroll = scroll.horizontal_scroll_offset(0.0);
+    }
+    scroll.show(&mut row_host, |ui| {
+        let row_end_x = ui.cursor().left() + row_w;
+        ui.allocate_ui_with_layout(
+            Vec2::new(if scroll_row2 { 0.0 } else { row_w }, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(row_h);
                 ui.spacing_mut().item_spacing.x = 0.0;
-                draw_left_cluster(
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+
+                if let Some(ds_act) = draw_dataset_name_button(
                     ui,
                     session,
                     &pal,
-                    &fonts,
-                    row_h,
-                    cur_t,
-                    t_count,
-                    slider_w,
-                    counter_w,
-                    dir_btn_w,
-                    any_visible,
-                    now,
-                );
-                if transient.has_any {
-                    ui.add_space(4.0);
-                    draw_transient_readouts(ui, session, &transient, &pal, &fonts, row_h, None);
-                    draw_bar_divider(ui, row_h, pal.border);
+                    max_ds_btn_w,
+                    is_temporary,
+                    !seg_busy && !stroke_active,
+                ) {
+                    action = Some(ds_act);
                 }
-                if let Some(ref lbl) = hovered_label {
-                    if !transient.has_any {
-                        ui.add_space(4.0);
-                    }
-                    let lbl_w = measure_text_width(ui.painter(), lbl, &fonts.val).ceil() + 1.0;
-                    paint_fixed_slot(
+
+                if t_count > 1 {
+                    ui.add_space(8.0);
+                    draw_playback_controls(
                         ui,
-                        lbl_w,
+                        session,
+                        &pal,
+                        &fonts,
                         row_h,
-                        lbl,
-                        &fonts.val,
-                        pal.indicator,
-                        Align2::LEFT_CENTER,
-                        "Segmentation label under pointer",
+                        cur_t,
+                        t_count,
+                        slider_w,
+                        counter_w,
+                        dir_btn_w,
+                        any_visible,
+                        now,
                     );
-                    ui.add_space(6.0);
-                } else if !transient.has_any {
-                    ui.add_space(4.0);
                 }
-                draw_mouse_readouts(
-                    ui,
-                    &pal,
-                    &fonts,
-                    row_h,
-                    mouse_head_w,
-                    &axis_readouts,
-                    has_hover_inside,
-                );
-            });
-        }
-    });
-    ui.spacing_mut().scroll.floating = prev_floating;
-}
 
-#[allow(clippy::too_many_arguments)]
-fn draw_left_cluster(
-    ui: &mut egui::Ui,
-    session: &mut ViewerSession,
-    pal: &UiPalette,
-    fonts: &ReadoutFonts,
-    row_h: f32,
-    cur_t: u32,
-    t_count: u32,
-    slider_w: f32,
-    counter_w: f32,
-    dir_btn_w: f32,
-    any_visible: bool,
-    now: Instant,
-) {
-    if t_count > 1 {
-        draw_playback_controls(
-            ui,
-            session,
-            pal,
-            fonts,
-            row_h,
-            cur_t,
-            t_count,
-            slider_w,
-            counter_w,
-            dir_btn_w,
-            any_visible,
-            now,
+                ui.add_space(8.0);
+                let ch_box_w = if scroll_row2 {
+                    120.0
+                } else {
+                    (row_end_x - ui.cursor().left()).max(0.0)
+                };
+                if ch_box_w >= 1.0 {
+                    let (_, ch_rect) = ui.allocate_space(Vec2::new(ch_box_w, row_h));
+                    let mut ch_ui = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt("topbar-channels")
+                            .max_rect(ch_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    ch_ui.set_clip_rect(ch_rect.intersect(ui.clip_rect()));
+                    ch_ui.spacing_mut().item_spacing.x = 0.0;
+                    if let Some(ch_act) =
+                        show_channels_bar(&mut ch_ui, session, UiSurface::Desktop, active_tab_id)
+                    {
+                        action = Some(ch_act);
+                    }
+                }
+            },
         );
-        draw_bar_divider(ui, row_h, pal.border);
-    }
+    });
 
-    let active_tool = session.state().active_tool;
-    for (i, (kind, tip)) in [
-        (RoiToolKind::Line, "Line ROI (Ctrl+Left)"),
-        (RoiToolKind::Box, "Box ROI (Ctrl+Left)"),
-        (RoiToolKind::Ellipsoid, "Ellipse ROI (Ctrl+Left)"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if i > 0 {
-            ui.add_space(ROI_GAP);
-        }
-        let selected = active_tool == ActiveTool::Roi(kind);
-        if roi_tool_button(ui, kind, selected, 24.0, tip).clicked() {
-            let next = if selected {
-                ActiveTool::Hand
-            } else {
-                ActiveTool::Roi(kind)
-            };
-            session.dispatch(ViewerCommand::SetActiveTool(next));
-        }
-    }
-    draw_bar_divider(ui, row_h, pal.border);
+    action
 }
 
-fn build_mouse_readouts(
+pub(crate) fn build_mouse_readouts(
     painter: &egui::Painter,
     session: &ViewerSession,
     fonts: &ReadoutFonts,
-) -> (f32, Vec<AxisReadout>, bool, Option<String>, f32) {
+) -> MouseReadout {
     let m = session.manifest();
     let dims = m.dimensions_xyz;
-    let unit = session.state().effective_physical_unit(m);
-    let extent_um = dataset_physical_extent(m);
-    let spacing_um = m.effective_spacing_micrometers();
     let hover = session.state().hover.as_ref().filter(|h| h.hit);
     let hover_inside = hover.filter(|h| {
         let vx = h.voxel_pos.x.floor() as i64;
@@ -372,101 +215,109 @@ fn build_mouse_readouts(
         (lid != 0).then(|| format!("[{}]", session.annotations().label_display_name(lid)))
     });
 
-    let em_dash_w = measure_text_width(painter, "—", &fonts.val);
-    let paren_dash_w = measure_text_width(painter, "(—)", &fonts.val);
-    let mouse_head_w = measure_text_width(painter, "Mouse", &fonts.bold).ceil() + 1.0;
+    let head_w = measure_text_width(painter, "Mouse", &fonts.bold).ceil() + 1.0;
+
+    let build_axis = |axis: usize, lbl: &'static str, tip: &'static str| -> VoxelAxisReadout {
+        let label_w = measure_text_width(painter, lbl, &fonts.label).ceil() + 1.0;
+        let max_idx = dims[axis].saturating_sub(1);
+        let reserve = integer_reserve(f64::from(max_idx));
+        let voxel_w = measure_text_width(painter, &reserve, &fonts.val)
+            .max(measure_text_width(painter, "—", &fonts.val))
+            .ceil()
+            + 1.0;
+        let voxel_text = match hover_inside {
+            Some(h) => {
+                let v = match axis {
+                    0 => h.voxel_pos.x.floor() as i64,
+                    1 => h.voxel_pos.y.floor() as i64,
+                    _ => h.voxel_pos.z.floor() as i64,
+                };
+                v.to_string()
+            }
+            None => "—".to_string(),
+        };
+        VoxelAxisReadout {
+            label: lbl,
+            label_tip: tip,
+            label_w,
+            voxel_text,
+            voxel_w,
+        }
+    };
 
     let axes = [
-        (0usize, "x", extent_um.x, spacing_um[0]),
-        (1usize, "y", extent_um.y, spacing_um[1]),
-        (2usize, "z", extent_um.z, spacing_um[2]),
+        build_axis(0, "x", "X voxel coordinate"),
+        build_axis(1, "y", "Y voxel coordinate"),
+        build_axis(2, "z", "Z voxel coordinate"),
     ];
-    let readouts: Vec<AxisReadout> = axes
-        .into_iter()
-        .map(|(axis, lbl, ext_u, sp_u)| {
-            let label_w = measure_text_width(painter, lbl, &fonts.label).ceil() + 1.0;
-            let vox_reserve = integer_reserve(f64::from(dims[axis].saturating_sub(1)));
-            let voxel_w = measure_text_width(painter, &vox_reserve, &fonts.val)
-                .max(em_dash_w)
-                .ceil()
-                + 2.0;
-            let voxel_text = match hover_inside {
-                Some(h) => {
-                    let v = match axis {
-                        0 => h.voxel_pos.x.floor() as i64,
-                        1 => h.voxel_pos.y.floor() as i64,
-                        _ => h.voxel_pos.z.floor() as i64,
-                    };
-                    v.to_string()
-                }
-                None => "—".to_string(),
-            };
-            let (phys_text, phys_w) = if let Some(u) = unit {
-                let mut pw = paren_dash_w;
-                for cand in [
-                    PhysicalUnit::Angstrom,
-                    PhysicalUnit::Nanometer,
-                    PhysicalUnit::Micrometer,
-                    PhysicalUnit::Millimeter,
-                ] {
-                    let reserve = physical_coord_reserve(ext_u, sp_u, cand);
-                    pw = pw.max(measure_text_width(painter, &reserve, &fonts.val));
-                }
-                if u == PhysicalUnit::Centimeter {
-                    let reserve = physical_coord_reserve(ext_u, sp_u, u);
-                    pw = pw.max(measure_text_width(painter, &reserve, &fonts.val));
-                }
-                let pw = pw.ceil() + 2.0;
-                let txt = match hover_inside {
-                    Some(h) => {
-                        let w_um = match axis {
-                            0 => h.world_pos.x,
-                            1 => h.world_pos.y,
-                            _ => h.world_pos.z,
-                        };
-                        let scale = 1.0 / u.micrometers_per_unit();
-                        let res = (sp_u * scale * 0.1).max(1e-12);
-                        format!(
-                            "({} {})",
-                            format_compact_number(w_um * scale, Some(res)),
-                            u.symbol()
-                        )
-                    }
-                    None => "(—)".to_string(),
-                };
-                (Some(txt), pw)
-            } else {
-                (None, 0.0)
-            };
-            AxisReadout {
-                label: lbl,
-                label_w,
-                voxel_text,
-                voxel_w,
-                phys_text,
-                phys_w,
-            }
-        })
-        .collect();
 
-    let mut mouse_w = mouse_head_w + 5.0;
-    for (i, ax) in readouts.iter().enumerate() {
+    let mut total_w = head_w + 6.0;
+    for (i, ax) in axes.iter().enumerate() {
         if i > 0 {
-            mouse_w += 4.0;
+            total_w += 6.0;
         }
-        mouse_w += ax.label_w + 2.0 + ax.voxel_w;
-        if ax.phys_text.is_some() {
-            mouse_w += 3.0 + ax.phys_w;
-        }
+        total_w += ax.label_w + 2.0 + ax.voxel_w;
     }
 
-    (
-        mouse_head_w,
-        readouts,
-        hover_inside.is_some(),
+    MouseReadout {
+        head_w,
+        axes,
+        has_hover_inside: hover_inside.is_some(),
         hovered_label,
-        mouse_w,
-    )
+        total_w,
+    }
+}
+
+pub(crate) fn draw_mouse_readouts(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    fonts: &ReadoutFonts,
+    row_h: f32,
+    mouse: &MouseReadout,
+) {
+    paint_fixed_slot(
+        ui,
+        mouse.head_w,
+        row_h,
+        "Mouse",
+        &fonts.bold,
+        pal.text_secondary,
+        Align2::LEFT_CENTER,
+        "Pointer position in the volume",
+    );
+    ui.add_space(6.0);
+
+    let vox_color = if mouse.has_hover_inside {
+        pal.text_primary
+    } else {
+        pal.text_muted
+    };
+    for (i, ax) in mouse.axes.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(6.0);
+        }
+        paint_fixed_slot(
+            ui,
+            ax.label_w,
+            row_h,
+            ax.label,
+            &fonts.label,
+            pal.text_muted,
+            Align2::LEFT_CENTER,
+            ax.label_tip,
+        );
+        ui.add_space(2.0);
+        paint_fixed_slot(
+            ui,
+            ax.voxel_w,
+            row_h,
+            &ax.voxel_text,
+            &fonts.val,
+            vox_color,
+            Align2::RIGHT_CENTER,
+            "Pointer position in voxels",
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -536,8 +387,8 @@ fn draw_playback_controls(
                 0..=t_count.saturating_sub(1),
                 slider_w,
                 "Current timepoint",
+                "Scrub current timepoint",
             )
-            .on_hover_text("Current timepoint")
         })
         .inner
         .changed()
@@ -559,107 +410,23 @@ fn draw_playback_controls(
     );
     ui.add_space(4.0);
 
-    let dir = session.playback().direction();
-    let is_rev = dir == PlaybackDirection::Reverse;
-    let dir_lbl = match dir {
-        PlaybackDirection::Forward => "Forward",
-        PlaybackDirection::Reverse => "Reverse",
+    let is_rev = session.playback().direction() == PlaybackDirection::Reverse;
+    let rev_tip = if is_rev {
+        "Reverse playback enabled (click for forward playback)"
+    } else {
+        "Play timepoints in reverse"
     };
     if toggle_button(
         ui,
-        RichText::new(dir_lbl).size(11.5),
+        RichText::new("Reverse").size(11.5),
         is_rev,
         Vec2::new(dir_btn_w, 24.0),
+        rev_tip,
     )
-    .on_hover_text("Toggle playback direction")
     .clicked()
     {
         session.playback_mut().toggle_direction(cur_t, now);
     }
-}
-
-fn draw_mouse_readouts(
-    ui: &mut egui::Ui,
-    pal: &UiPalette,
-    fonts: &ReadoutFonts,
-    row_h: f32,
-    mouse_head_w: f32,
-    axis_readouts: &[AxisReadout],
-    has_hover_inside: bool,
-) {
-    paint_fixed_slot(
-        ui,
-        mouse_head_w,
-        row_h,
-        "Mouse",
-        &fonts.bold,
-        pal.text_secondary,
-        Align2::LEFT_CENTER,
-        "Pointer position in the volume",
-    );
-    ui.add_space(5.0);
-
-    let vox_color = if has_hover_inside {
-        pal.text_primary
-    } else {
-        pal.text_muted
-    };
-    let phys_color = if has_hover_inside {
-        pal.text_secondary
-    } else {
-        pal.text_muted
-    };
-    for (i, ax) in axis_readouts.iter().enumerate() {
-        if i > 0 {
-            ui.add_space(4.0);
-        }
-        paint_fixed_slot(
-            ui,
-            ax.label_w,
-            row_h,
-            ax.label,
-            &fonts.label,
-            pal.text_muted,
-            Align2::LEFT_CENTER,
-            "",
-        );
-        ui.add_space(2.0);
-        paint_fixed_slot(
-            ui,
-            ax.voxel_w,
-            row_h,
-            &ax.voxel_text,
-            &fonts.val,
-            vox_color,
-            Align2::RIGHT_CENTER,
-            "Pointer position in voxels",
-        );
-        if let Some(ref phys) = ax.phys_text {
-            ui.add_space(3.0);
-            paint_fixed_slot(
-                ui,
-                ax.phys_w,
-                row_h,
-                phys,
-                &fonts.val,
-                phys_color,
-                Align2::LEFT_CENTER,
-                "Pointer position in physical units",
-            );
-        }
-    }
-}
-
-pub(crate) fn draw_bar_divider(ui: &mut egui::Ui, row_h: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(DIV_W, row_h), Sense::hover());
-    let x = rect.center().x;
-    ui.painter().line_segment(
-        [
-            Pos2::new(x, rect.top() + 5.0),
-            Pos2::new(x, rect.bottom() - 5.0),
-        ],
-        Stroke::new(1.0, color),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,7 +440,7 @@ pub(crate) fn paint_fixed_slot(
     align: Align2,
     tooltip: &str,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(1.0), height), Sense::hover());
+    let (rect, resp) = allocate_hover_exact_size(ui, Vec2::new(width.max(1.0), height));
     let anchor = match align {
         Align2::RIGHT_CENTER => Pos2::new(rect.right(), rect.center().y),
         Align2::CENTER_CENTER => rect.center(),
@@ -682,6 +449,6 @@ pub(crate) fn paint_fixed_slot(
     ui.painter_at(rect)
         .text(anchor, align, text, font.clone(), color);
     if !tooltip.is_empty() {
-        resp.on_hover_text(tooltip);
+        with_tooltip(resp, tooltip);
     }
 }

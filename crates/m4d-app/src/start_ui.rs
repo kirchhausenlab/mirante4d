@@ -2,8 +2,12 @@ use crate::config::AppConfig;
 use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
 use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
+use crate::tooltips::{
+    InteractiveSense, allocate_hover_exact_size, tip_allocate_interactive, tip_button,
+    tip_button_sized, tip_button_truncate, tip_small_button,
+};
 use crate::widgets::emphasized_button;
-use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use m4d_format::{Manifest, PackageReader, PhysicalUnit};
 use std::path::PathBuf;
 
@@ -87,7 +91,7 @@ pub fn show_start_screen(
             ui.set_width(stage_w);
 
             ui.vertical_centered(|ui| {
-                let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                let (emblem_rect, _) = allocate_hover_exact_size(ui, Vec2::splat(56.0));
                 paint_brand_emblem(ui.painter(), emblem_rect, &pal);
                 ui.add_space(8.0);
                 let mut job = egui::text::LayoutJob::default();
@@ -137,6 +141,7 @@ pub fn show_start_screen(
                     Icon::Layers,
                     "Set up a new dataset",
                     Vec2::new(card_w, 76.0),
+                    "Import microscopy stacks and package into .m4d",
                 )
                 .clicked()
                 {
@@ -148,6 +153,7 @@ pub fn show_start_screen(
                     Icon::FolderOpen,
                     "Open a dataset",
                     Vec2::new(card_w, 76.0),
+                    "Inspect and load an existing .m4d dataset package",
                 )
                 .clicked()
                 {
@@ -214,7 +220,13 @@ pub fn show_start_screen(
                                                                     path.clone(),
                                                                 ));
                                                         }
-                                                        if ui.small_button("Load").clicked() {
+                                                        if tip_small_button(
+                                                            ui,
+                                                            "Load",
+                                                            "Load this recent dataset",
+                                                        )
+                                                        .clicked()
+                                                        {
                                                             action =
                                                                 Some(StartAction::LoadPreviewed(
                                                                     path.clone(),
@@ -225,13 +237,10 @@ pub fn show_start_screen(
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(&name)
-                                                                            .truncate(),
-                                                                    )
-                                                                    .on_hover_text(&full_path)
-                                                                    .clicked()
+                                                                if tip_button_truncate(
+                                                                    ui, &name, &full_path,
+                                                                )
+                                                                .clicked()
                                                                 {
                                                                     action = Some(
                                                                         StartAction::PreviewPath(
@@ -296,49 +305,60 @@ fn action_card(
     icon: Icon,
     title: &str,
     size: Vec2,
+    tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
-    if ui.is_rect_visible(rect) {
-        let bg = if resp.hovered() {
-            pal.highlight
-        } else {
-            pal.surface
-        };
-        let border = if resp.hovered() {
-            pal.indicator
-        } else {
-            pal.border
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(4),
-            bg,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
-        );
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y - 14.0),
-            Vec2::splat(28.0),
-        );
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            icon,
-            if resp.hovered() {
-                pal.text_primary
-            } else {
-                pal.indicator
-            },
-        );
-        ui.painter().text(
-            Pos2::new(icon_rect.right() + 14.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            title,
-            FontId::new(14.5, semibold_family()),
-            pal.text_primary,
-        );
-    }
+    let (_, resp) = tip_allocate_interactive(
+        ui,
+        size,
+        InteractiveSense::Click,
+        tooltip,
+        |ui, rect, resp| {
+            if ui.is_rect_visible(rect) {
+                let bg = if resp.hovered() {
+                    pal.highlight
+                } else {
+                    pal.surface
+                };
+                let border = if resp.hovered() {
+                    pal.indicator
+                } else {
+                    pal.border
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(4),
+                    bg,
+                    Stroke::new(1.0, border),
+                    StrokeKind::Inside,
+                );
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 18.0, rect.center().y - 14.0),
+                    Vec2::splat(28.0),
+                );
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    icon,
+                    if resp.hovered() {
+                        pal.text_primary
+                    } else {
+                        pal.indicator
+                    },
+                );
+                ui.painter().text(
+                    Pos2::new(icon_rect.right() + 14.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    FontId::new(14.5, semibold_family()),
+                    pal.text_primary,
+                );
+            }
+            (
+                (),
+                egui::WidgetInfo::labeled(egui::Role::Button, true, title),
+            )
+        },
+    );
     resp
 }
 
@@ -359,7 +379,7 @@ fn show_open_dataset_screen(
             ui.horizontal(|ui| {
                 ui.label(semibold_text("Open a dataset", 18.0).color(pal.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Back").clicked() {
+                    if tip_button(ui, "Back", "Return to start screen").clicked() {
                         action = Some(StartAction::CancelPreview);
                     }
                 });
@@ -490,14 +510,19 @@ fn show_open_dataset_screen(
                         ui,
                         semibold_text("Load dataset", 13.0),
                         Vec2::new(160.0, 34.0),
+                        "Open the selected dataset in the viewer",
                     )
                     .clicked()
                     {
                         action = Some(StartAction::LoadPreviewed(prev.path.clone()));
                     }
-                    if ui
-                        .add_sized([140.0, 34.0], egui::Button::new("Choose another"))
-                        .clicked()
+                    if tip_button_sized(
+                        ui,
+                        [140.0, 34.0],
+                        "Choose another",
+                        "Browse for a different .m4d dataset",
+                    )
+                    .clicked()
                     {
                         action = Some(StartAction::BrowsePackage);
                     }

@@ -5,7 +5,7 @@ use crate::config::{AppConfig, ThemeMode};
 use crate::dialogs::{DialogChannel, DialogProvider, NativeDialogProvider};
 use crate::drop_zone::{SingleDrop, is_m4d_dir, paint_viewer_drop_overlay, read_single_drop};
 use crate::modals::ModalState;
-use crate::resource_ui::{ResourceViewData, memory_popup_id, resources_popup_id};
+use crate::resource_ui::{ResourceViewData, resources_popup_id};
 use crate::roi_interact_state::RoiInteractState;
 use crate::roi_plot_ui::RoiPlotState;
 use crate::tab_modals::{show_duplicate_notice, show_tab_confirm_modal};
@@ -54,6 +54,7 @@ pub struct AppUi {
     pub(crate) last_report: FrameReport,
     pub(crate) status_error: Option<String>,
     pub(crate) sidebar_tab: SidebarTab,
+    pub(crate) sidebar_clamped: bool,
     pub(crate) vr_menu_tab: VrMenuTab,
     pub(crate) roi_interact: RoiInteractState,
     pub(crate) roi_manager_open: bool,
@@ -116,6 +117,7 @@ impl AppUi {
             last_report: FrameReport::default(),
             status_error: None,
             sidebar_tab: SidebarTab::Dynamic,
+            sidebar_clamped: false,
             vr_menu_tab: VrMenuTab::Channel,
             roi_interact: RoiInteractState::default(),
             roi_manager_open: false,
@@ -575,7 +577,6 @@ impl AppUi {
         let blocking_overlay = self.has_blocking_overlay();
         if self.vr.is_active() || blocking_overlay {
             egui::Popup::close_id(&ctx, resources_popup_id());
-            egui::Popup::close_id(&ctx, memory_popup_id());
         }
 
         let (mut telemetry_open, pending_toggle_theme) = if !self.vr.is_active() {
@@ -587,7 +588,6 @@ impl AppUi {
         let blocking_overlay = self.has_blocking_overlay();
         if blocking_overlay {
             egui::Popup::close_id(&ctx, resources_popup_id());
-            egui::Popup::close_id(&ctx, memory_popup_id());
             telemetry_open = false;
         }
         self.telemetry_visible = telemetry_open;

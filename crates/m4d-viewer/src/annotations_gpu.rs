@@ -120,7 +120,7 @@ impl AnnotationBridge {
             .list_channels()
             .ok()
             .and_then(|list| list.into_iter().find(|c| c.id == ch_id));
-        let (visible, opacity) = ch_info.map_or((false, 0.55), |c| (c.visible, c.opacity));
+        let (visible, opacity) = ch_info.map_or((false, 1.0), |c| (c.visible, c.opacity));
         let clamped_opacity = opacity.clamp(0.0, 1.0);
         let mut updated = {
             let atlas = renderer.label_atlas();

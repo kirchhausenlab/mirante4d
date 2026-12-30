@@ -10,25 +10,25 @@ fn issue14_focus_draft_sidebar_commit_dual_slider_start_popup_and_track_pulse_wa
     let mut app = E2eApp::new(1280, 900);
     app.step();
 
-    let mem_btn = app
+    let res_btn = app
         .last_accessible
         .iter()
-        .find(|(t, _)| t == "Memory settings")
-        .expect("Start memory settings button")
+        .find(|(t, _)| t == "System resources")
+        .expect("Start system resources button")
         .1
         .center();
-    app.click_pos(mem_btn);
+    app.click_pos(res_btn);
     app.step();
     app.step();
     assert!(
-        app.find_exact_text("Memory").is_some(),
-        "Memory settings popup must open on Start screen"
+        app.find_exact_text("System resources").is_some(),
+        "System resources popup must open on Start screen"
     );
     app.click_exact_text("Set up a new dataset");
     app.step();
     assert!(
-        app.find_exact_text("Memory").is_none(),
-        "Opening Import wizard from Start screen must close memory settings popup"
+        app.find_exact_text("System resources").is_none(),
+        "Opening Import wizard from Start screen must close system resources popup"
     );
 
     app.open_package(&fx.series_4d_4);

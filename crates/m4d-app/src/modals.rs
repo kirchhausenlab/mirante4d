@@ -1,6 +1,10 @@
 use crate::controls_modal::show_controls_window;
 use crate::set_measurements_modal::show_set_measurements_modal;
 use crate::theme::{UiPalette, semibold_text};
+use crate::tooltips::{
+    tip_button, tip_checkbox, tip_combo_box, tip_drag_value, tip_hyperlink_to,
+    tip_text_edit_singleline,
+};
 use crate::widgets::{segmented_button, selectable_value_item};
 use egui::RichText;
 use m4d_annotations::TiffExportLayout;
@@ -34,12 +38,13 @@ pub struct CopySegModal {
     pub new_name: String,
 }
 
-#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
     ClearAllSeg(u32),
     ClearAllTracks(u32),
     ClearAllRois,
+    RemoveSegChannel(u32),
+    RemoveTrackChannel(u32),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,28 +151,42 @@ pub fn show_modals(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.label("Developed by ");
-                    ui.hyperlink_to(
+                    tip_hyperlink_to(
+                        ui,
                         "Jose Inacio Costa-Filho",
                         "https://github.com/josedacostafilho",
+                        "Open author GitHub profile",
                     );
                     ui.label(" in the ");
-                    ui.hyperlink_to("Kirchhausen Lab", "https://kirchhausen.hms.harvard.edu/");
+                    tip_hyperlink_to(
+                        ui,
+                        "Kirchhausen Lab",
+                        "https://kirchhausen.hms.harvard.edu/",
+                        "Open Kirchhausen Lab website",
+                    );
                     ui.label(".");
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.label("Source code on ");
-                    ui.hyperlink_to("GitHub", "https://github.com/kirchhausenlab/mirante4d");
+                    tip_hyperlink_to(
+                        ui,
+                        "GitHub",
+                        "https://github.com/kirchhausenlab/mirante4d",
+                        "Open Mirante4D source repository on GitHub",
+                    );
                     ui.label(".");
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.label("If you use Mirante4D in academic work, please cite ");
-                    ui.hyperlink_to(
+                    tip_hyperlink_to(
+                        ui,
                         "SpatialDINO",
                         "https://www.biorxiv.org/content/10.64898/2025.12.31.697247v2",
+                        "Open SpatialDINO citation preprint",
                     );
                     ui.label(".");
                 });
@@ -191,11 +210,18 @@ pub fn show_modals(
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut modal.new_name);
+                    tip_text_edit_singleline(
+                        ui,
+                        &mut modal.new_name,
+                        |te| te,
+                        "Name for the editable copy of the segmentation channel",
+                    );
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Copy").clicked() && !modal.new_name.trim().is_empty() {
+                    if tip_button(ui, "Copy", "Create an editable copy with this name").clicked()
+                        && !modal.new_name.trim().is_empty()
+                    {
                         match session
                             .annotations_mut()
                             .copy_seg_channel(modal.src_channel_id, modal.new_name.trim())
@@ -213,7 +239,7 @@ pub fn show_modals(
                         }
                         keep = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if tip_button(ui, "Cancel", "Close without copying").clicked() {
                         keep = false;
                     }
                 });
@@ -240,6 +266,7 @@ pub fn show_modals(
                         "3D stack",
                         modal.layout == TiffExportLayout::Stack3D,
                         84.0,
+                        "Write one multi-page 3D TIFF per timepoint",
                     )
                     .clicked()
                     {
@@ -250,6 +277,7 @@ pub fn show_modals(
                         "2D slices",
                         modal.layout == TiffExportLayout::Slices2D,
                         84.0,
+                        "Write one 2D TIFF file per Z slice",
                     )
                     .clicked()
                     {
@@ -264,18 +292,31 @@ pub fn show_modals(
                             "Current T",
                             modal.scope == TiffTimeScope::Current,
                             76.0,
+                            "Export only the current timepoint",
                         )
                         .clicked()
                         {
                             modal.scope = TiffTimeScope::Current;
                         }
-                        if segmented_button(ui, "All T", modal.scope == TiffTimeScope::All, 56.0)
-                            .clicked()
+                        if segmented_button(
+                            ui,
+                            "All T",
+                            modal.scope == TiffTimeScope::All,
+                            56.0,
+                            "Export every timepoint",
+                        )
+                        .clicked()
                         {
                             modal.scope = TiffTimeScope::All;
                         }
-                        if segmented_button(ui, "Range", modal.scope == TiffTimeScope::Range, 60.0)
-                            .clicked()
+                        if segmented_button(
+                            ui,
+                            "Range",
+                            modal.scope == TiffTimeScope::Range,
+                            60.0,
+                            "Export a specific range of timepoints",
+                        )
+                        .clicked()
                         {
                             modal.scope = TiffTimeScope::Range;
                         }
@@ -285,16 +326,24 @@ pub fn show_modals(
                         let mut last_1 = (modal.last_t + 1).clamp(1, t_count);
                         ui.horizontal(|ui| {
                             ui.label("First T");
-                            if ui
-                                .add(egui::DragValue::new(&mut first_1).range(1..=t_count))
-                                .changed()
+                            if tip_drag_value(
+                                ui,
+                                &mut first_1,
+                                |dv| dv.range(1..=t_count),
+                                "First timepoint to export (1-based)",
+                            )
+                            .changed()
                             {
                                 modal.first_t = first_1.saturating_sub(1);
                             }
                             ui.label("Last T");
-                            if ui
-                                .add(egui::DragValue::new(&mut last_1).range(1..=t_count))
-                                .changed()
+                            if tip_drag_value(
+                                ui,
+                                &mut last_1,
+                                |dv| dv.range(1..=t_count),
+                                "Last timepoint to export (1-based)",
+                            )
+                            .changed()
                             {
                                 modal.last_t = last_1.saturating_sub(1);
                             }
@@ -303,7 +352,9 @@ pub fn show_modals(
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Export...").clicked() {
+                    if tip_button(ui, "Export...", "Choose output location and export TIFF")
+                        .clicked()
+                    {
                         let (first_t, last_t) = match modal.scope {
                             TiffTimeScope::Current => (cur_t, cur_t),
                             TiffTimeScope::All => (0, t_count.saturating_sub(1)),
@@ -327,7 +378,7 @@ pub fn show_modals(
                         }
                         keep = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if tip_button(ui, "Cancel", "Cancel TIFF export").clicked() {
                         keep = false;
                     }
                 });
@@ -354,18 +405,25 @@ pub fn show_modals(
                     .unwrap_or("Segmentation");
                 ui.horizontal(|ui| {
                     ui.label("Source");
-                    egui::ComboBox::from_id_salt("imp-seg-src")
-                        .selected_text(prev_name)
-                        .show_ui(ui, |ui| {
+                    tip_combo_box(
+                        ui,
+                        "imp-seg-src",
+                        prev_name,
+                        None,
+                        "Segmentation channel to convert into tracks",
+                        |ui| {
                             for sc in &seg_channels {
+                                let tip = format!("Use segmentation channel {}", sc.name);
                                 selectable_value_item(
                                     ui,
                                     &mut modal.seg_channel_id,
                                     sc.id,
                                     &sc.name,
+                                    &tip,
                                 );
                             }
-                        });
+                        },
+                    );
                 });
                 let cur_name = seg_channels
                     .iter()
@@ -388,13 +446,33 @@ pub fn show_modals(
                 }
                 ui.horizontal(|ui| {
                     ui.label("Target name");
-                    ui.text_edit_singleline(&mut modal.target_name);
+                    tip_text_edit_singleline(
+                        ui,
+                        &mut modal.target_name,
+                        |te| te,
+                        "Name for the newly created tracks channel",
+                    );
                 });
                 ui.horizontal(|ui| {
-                    if segmented_button(ui, "Full channel", modal.full_channel, 104.0).clicked() {
+                    if segmented_button(
+                        ui,
+                        "Full channel",
+                        modal.full_channel,
+                        104.0,
+                        "Convert all labels in the segmentation channel into tracks",
+                    )
+                    .clicked()
+                    {
                         modal.full_channel = true;
                     }
-                    if segmented_button(ui, "Selected labels", !modal.full_channel, 112.0).clicked()
+                    if segmented_button(
+                        ui,
+                        "Selected labels",
+                        !modal.full_channel,
+                        112.0,
+                        "Convert only the checked labels below into tracks",
+                    )
+                    .clicked()
                     {
                         modal.full_channel = false;
                     }
@@ -410,12 +488,14 @@ pub fn show_modals(
                         .show(ui, |ui| {
                             for lbl in &labels {
                                 let mut checked = modal.selected_labels.contains(&lbl.label_id);
-                                if ui
-                                    .checkbox(
-                                        &mut checked,
-                                        format!("#{} {}", lbl.label_id, lbl.name),
-                                    )
-                                    .changed()
+                                let tip = format!("Include label {} in imported tracks", lbl.name);
+                                if tip_checkbox(
+                                    ui,
+                                    &mut checked,
+                                    format!("#{} {}", lbl.label_id, lbl.name),
+                                    &tip,
+                                )
+                                .changed()
                                 {
                                     if checked {
                                         modal.selected_labels.insert(lbl.label_id);
@@ -428,7 +508,13 @@ pub fn show_modals(
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Import").clicked() {
+                    if tip_button(
+                        ui,
+                        "Import",
+                        "Create tracks channel from segmentation centroids",
+                    )
+                    .clicked()
+                    {
                         let filter = (!modal.full_channel).then_some(&modal.selected_labels);
                         let name = if modal.target_name.trim().is_empty() {
                             format!("{cur_name} Tracks")
@@ -456,7 +542,7 @@ pub fn show_modals(
                         }
                         keep = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if tip_button(ui, "Cancel", "Close without importing tracks").clicked() {
                         keep = false;
                     }
                 });
@@ -467,86 +553,138 @@ pub fn show_modals(
     }
 
     if let Some(conf) = modals.confirm {
-        let mut close = false;
-        let (title, prompt, confirm_lbl) = match conf {
-            ConfirmAction::ClearAllSeg(_) => (
-                "Clear all labels",
-                "Delete all labels and voxels in this channel?",
-                "Clear all",
-            ),
-            ConfirmAction::ClearAllTracks(_) => (
-                "Clear all objects",
-                "Delete all objects and points in this channel?",
-                "Clear all",
-            ),
-            ConfirmAction::ClearAllRois => (
-                "Clear all ROIs",
-                "Delete all unlocked ROIs from ROI Manager?",
-                "Clear all",
-            ),
-        };
-        egui::Window::new(title)
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(prompt);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button(confirm_lbl).clicked() {
-                        match conf {
-                            ConfirmAction::ClearAllSeg(ch_id) => {
-                                if let Err(err) = session
-                                    .annotations_mut()
-                                    .clear_all_labels_for_channel(ch_id)
-                                {
-                                    *status_error = Some(format!("Failed to clear labels: {err}"));
-                                }
-                                session.mark_all_dirty();
-                            }
-                            ConfirmAction::ClearAllTracks(ch_id) => {
-                                if let Some(tracks) = session.annotations_mut().tracks_mut() {
-                                    if let Err(err) = tracks.clear_all_tracks(ch_id) {
-                                        *status_error =
-                                            Some(format!("Failed to clear objects: {err}"));
-                                    } else {
-                                        let ann = session.annotations_mut();
-                                        if ann.active_track_channel == Some(ch_id) {
-                                            ann.active_track_id = None;
-                                            ann.hovered_track_id = None;
-                                        }
-                                        if let Some((drag_tid, _, _)) = ann.drag_track_override
-                                            && ann.track_record(drag_tid).is_none()
-                                        {
-                                            ann.drag_track_override = None;
-                                        }
-                                        session.mark_all_dirty();
-                                    }
-                                }
-                            }
-                            ConfirmAction::ClearAllRois => {
-                                if let Some(store) = session.annotations_mut().rois_mut() {
-                                    if let Err(err) = store.clear_unlocked() {
-                                        *status_error =
-                                            Some(format!("Failed to clear ROIs: {err}"));
-                                    } else {
-                                        session.mark_all_dirty();
-                                    }
-                                }
-                            }
-                        }
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close {
-            modals.confirm = None;
-        }
+        show_confirm_modal(ctx, &mut modals.confirm, conf, session, status_error);
     }
 
     output
+}
+
+fn show_confirm_modal(
+    ctx: &egui::Context,
+    slot: &mut Option<ConfirmAction>,
+    conf: ConfirmAction,
+    session: &mut ViewerSession,
+    status_error: &mut Option<String>,
+) {
+    let spec = match conf {
+        ConfirmAction::ClearAllSeg(_) => Some((
+            "Clear all labels",
+            "Delete all labels and voxels in this channel?".to_string(),
+            "Clear all",
+            "Permanently clear all labels in this channel",
+        )),
+        ConfirmAction::ClearAllTracks(_) => Some((
+            "Clear all objects",
+            "Delete all objects and points in this channel?".to_string(),
+            "Clear all",
+            "Permanently clear all objects in this channel",
+        )),
+        ConfirmAction::ClearAllRois => Some((
+            "Clear all ROIs",
+            "Delete all unlocked ROIs from ROI Manager?".to_string(),
+            "Clear all",
+            "Permanently clear all unlocked ROIs",
+        )),
+        ConfirmAction::RemoveSegChannel(ch_id) => session
+            .annotations()
+            .seg_channels()
+            .into_iter()
+            .find(|c| c.id == ch_id)
+            .map(|c| {
+                (
+                    "Remove segmentation channel",
+                    format!("Remove segmentation channel \"{}\"?", c.name),
+                    "Remove",
+                    "Permanently remove this segmentation channel",
+                )
+            }),
+        ConfirmAction::RemoveTrackChannel(ch_id) => session
+            .annotations()
+            .track_channels()
+            .into_iter()
+            .find(|c| c.id == ch_id)
+            .map(|c| {
+                (
+                    "Remove tracks channel",
+                    format!("Remove tracks channel \"{}\"?", c.name),
+                    "Remove",
+                    "Permanently remove this tracks channel",
+                )
+            }),
+    };
+    let Some((title, prompt, confirm_lbl, confirm_tip)) = spec else {
+        *slot = None;
+        return;
+    };
+
+    let mut close = false;
+    egui::Window::new(title)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(prompt);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if tip_button(ui, confirm_lbl, confirm_tip).clicked() {
+                    match conf {
+                        ConfirmAction::ClearAllSeg(ch_id) => {
+                            if let Err(err) = session
+                                .annotations_mut()
+                                .clear_all_labels_for_channel(ch_id)
+                            {
+                                *status_error = Some(format!("Failed to clear labels: {err}"));
+                            }
+                            session.mark_all_dirty();
+                        }
+                        ConfirmAction::ClearAllTracks(ch_id) => {
+                            if let Some(tracks) = session.annotations_mut().tracks_mut() {
+                                if let Err(err) = tracks.clear_all_tracks(ch_id) {
+                                    *status_error = Some(format!("Failed to clear objects: {err}"));
+                                } else {
+                                    let ann = session.annotations_mut();
+                                    if ann.active_track_channel == Some(ch_id) {
+                                        ann.active_track_id = None;
+                                        ann.hovered_track_id = None;
+                                    }
+                                    if let Some((drag_tid, _, _)) = ann.drag_track_override
+                                        && ann.track_record(drag_tid).is_none()
+                                    {
+                                        ann.drag_track_override = None;
+                                    }
+                                    session.mark_all_dirty();
+                                }
+                            }
+                        }
+                        ConfirmAction::ClearAllRois => {
+                            if let Some(store) = session.annotations_mut().rois_mut() {
+                                if let Err(err) = store.clear_unlocked() {
+                                    *status_error = Some(format!("Failed to clear ROIs: {err}"));
+                                } else {
+                                    session.mark_all_dirty();
+                                }
+                            }
+                        }
+                        ConfirmAction::RemoveSegChannel(ch_id) => {
+                            if let Err(err) = session.delete_seg_channel(ch_id) {
+                                *status_error = Some(format!("Failed to remove channel: {err}"));
+                            }
+                        }
+                        ConfirmAction::RemoveTrackChannel(ch_id) => {
+                            if let Err(err) = session.delete_track_channel(ch_id) {
+                                *status_error = Some(format!("Failed to remove channel: {err}"));
+                            }
+                        }
+                    }
+                    close = true;
+                }
+                if tip_button(ui, "Cancel", "Cancel without making changes").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close {
+        *slot = None;
+    }
 }

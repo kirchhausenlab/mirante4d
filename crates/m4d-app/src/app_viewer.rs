@@ -4,15 +4,16 @@ use crate::app_shell::{
 };
 use crate::channel_ui::show_channel_panel;
 use crate::modals::show_modals;
-use crate::readouts_bar::show_readouts_bar;
-use crate::render_ui::{show_render_tab, show_settings_tab};
+use crate::readouts_bar::show_top_menu_row2;
+use crate::render_ui::show_render_tab;
 use crate::roi_manager_ui::{RoiManagerAction, show_roi_manager_window};
 use crate::roi_plot_ui::{RoiPlotAction, show_roi_plot_window};
 use crate::roi_results_ui::{RoiResultsAction, show_roi_results_window};
 use crate::seg_ui::show_seg_panel;
+use crate::settings_ui::show_settings_tab;
 use crate::theme::{UiPalette, UiSurface};
 use crate::tracks_ui::show_tracks_panel;
-use crate::viewer_bar::show_menu_bar;
+use crate::viewer_bar::show_top_menu_row1;
 use crate::viewer_ui::show_viewports;
 use egui::Vec2;
 use m4d_render::GpuContext;
@@ -111,96 +112,38 @@ impl AppUi {
             }
             draw_recovery_modal(ctx, session, &mut self.status_error, !non_recovery_blocking);
 
-            let top_frame = egui::Frame::new()
-                .fill(pal.surface)
-                .inner_margin(egui::Margin::symmetric(8, 3));
-            egui::Panel::top("topbar-menu")
-                .frame(top_frame)
-                .show_separator_line(true)
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(!blocking_overlay, |ui| {
-                        top_action = show_menu_bar(
-                            ui,
-                            session,
-                            &self.last_report,
-                            active_tab_id,
-                            active_is_temp,
-                        );
-                    });
-                });
+            let theme_spacing = ui.spacing().item_spacing;
 
-            let dyn_tab_label = match session.state().selection {
-                ChannelSelection::Intensity(_) => "Channel",
-                ChannelSelection::Segmentation(_) => "Seg",
-                ChannelSelection::Tracks(_) => "Tracks",
-            };
+            let window_w = ui.available_width();
+            let max_sidebar_w = (window_w - 400.0).clamp(240.0, 480.0);
+            let panel_id = ui.scope_id().with("inspector");
+            let resizing = ui
+                .read_response(panel_id.with("__resize"))
+                .is_some_and(|r| r.dragged() || r.drag_stopped());
+            let was_clamped = self.sidebar_clamped;
+            if was_clamped && !resizing {
+                ctx.data_mut(|d| d.remove::<egui::PanelState>(panel_id));
+            }
 
             let sidebar_frame = egui::Frame::new()
                 .fill(pal.surface)
                 .inner_margin(egui::Margin::same(0));
+            let mut sidebar_content_rect = egui::Rect::NOTHING;
             let sidebar_resp = egui::Panel::right("inspector")
                 .frame(sidebar_frame)
                 .show_separator_line(true)
-                .default_size(self.config.sidebar_width.clamp(240.0, 480.0))
+                .default_size(self.config.sidebar_width.clamp(240.0, max_sidebar_w))
                 .min_size(240.0)
-                .max_size(480.0)
+                .max_size(max_sidebar_w)
                 .show(ui, |ui| {
-                    ui.add_enabled_ui(!blocking_overlay, |ui| {
-                        let tab_before = self.sidebar_tab;
-                        draw_sidebar_tabs(ui, &mut self.sidebar_tab, dyn_tab_label, &pal);
-                        if tab_before == SidebarTab::Render
-                            && self.sidebar_tab != SidebarTab::Render
-                            && session.state().focus_roi.draft_bounds.is_some()
-                        {
-                            session.dispatch(ViewerCommand::CommitFocusRoiBounds);
-                        }
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| match self.sidebar_tab {
-                                        SidebarTab::Dynamic => match session.state().selection {
-                                            ChannelSelection::Intensity(_) => {
-                                                show_channel_panel(ui, session)
-                                            }
-                                            ChannelSelection::Segmentation(_) => {
-                                                seg_action = show_seg_panel(
-                                                    ui,
-                                                    session,
-                                                    active_drag_or_stroke,
-                                                    UiSurface::Desktop,
-                                                );
-                                            }
-                                            ChannelSelection::Tracks(_) => {
-                                                tracks_action = show_tracks_panel(
-                                                    ui,
-                                                    session,
-                                                    UiSurface::Desktop,
-                                                );
-                                            }
-                                        },
-                                        SidebarTab::Render => show_render_tab(
-                                            ui,
-                                            session,
-                                            &mut self.config,
-                                            UiSurface::Desktop,
-                                            atlas_slot_capacity,
-                                        ),
-                                        SidebarTab::Settings => {
-                                            show_settings_tab(
-                                                ui,
-                                                session,
-                                                &mut self.config,
-                                                now,
-                                                UiSurface::Desktop,
-                                            );
-                                        }
-                                    });
-                            });
-                    });
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(ui.available_height());
+                    sidebar_content_rect = ui.max_rect();
                 });
-            self.config.sidebar_width = sidebar_resp.response.rect.width().clamp(240.0, 480.0);
+            if resizing || (!was_clamped && self.config.sidebar_width <= max_sidebar_w + 0.5) {
+                self.config.sidebar_width = sidebar_resp.response.rect.width().clamp(240.0, 480.0);
+            }
+            self.sidebar_clamped = self.config.sidebar_width > max_sidebar_w + 0.5;
 
             let central_frame = egui::Frame::new()
                 .fill(pal.background)
@@ -211,19 +154,39 @@ impl AppUi {
                     ui.add_enabled_ui(!blocking_overlay, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
+                        let mut row1_action = None;
                         egui::Frame::new()
                             .fill(pal.surface)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .inner_margin(egui::Margin::symmetric(8, 0))
                             .show(ui, |ui| {
-                                show_readouts_bar(
+                                ui.spacing_mut().item_spacing = theme_spacing;
+                                row1_action = show_top_menu_row1(
                                     ui,
                                     session,
                                     &self.last_report,
                                     gpu.capabilities.device_type == wgpu::DeviceType::Cpu,
+                                    active_is_temp,
+                                    active_drag_or_stroke,
+                                );
+                            });
+                        draw_hairline(ui, pal.border);
+
+                        let mut row2_action = None;
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .inner_margin(egui::Margin::symmetric(8, 0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = theme_spacing;
+                                row2_action = show_top_menu_row2(
+                                    ui,
+                                    session,
+                                    active_tab_id,
+                                    active_is_temp,
                                     now,
                                 );
                             });
                         draw_hairline(ui, pal.border);
+                        top_action = row1_action.or(row2_action);
 
                         let res = show_viewports(
                             ui,
@@ -242,6 +205,93 @@ impl AppUi {
                         }
                     });
                 });
+
+            if matches!(
+                top_action,
+                Some(crate::viewer_bar::TopBarAction::SelectDynamicTab)
+            ) {
+                self.sidebar_tab = SidebarTab::Dynamic;
+            }
+            let dyn_tab_label = match session.state().selection {
+                ChannelSelection::Intensity(_) => "Channel",
+                ChannelSelection::Segmentation(_) => "Seg",
+                ChannelSelection::Tracks(_) => "Tracks",
+            };
+            let mut sidebar_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("inspector-contents")
+                    .max_rect(sidebar_content_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            sidebar_ui.set_clip_rect(sidebar_content_rect.intersect(ui.clip_rect()));
+            sidebar_ui.add_enabled_ui(!blocking_overlay, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let tab_before = self.sidebar_tab;
+                draw_sidebar_tabs(ui, &mut self.sidebar_tab, dyn_tab_label, &pal);
+                draw_hairline(ui, pal.border);
+                if tab_before == SidebarTab::Render
+                    && self.sidebar_tab != SidebarTab::Render
+                    && session.state().focus_roi.draft_bounds.is_some()
+                {
+                    session.dispatch(ViewerCommand::CommitFocusRoiBounds);
+                }
+                {
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.floating = true;
+                    scroll.bar_width = 5.0;
+                    scroll.floating_width = 2.0;
+                    scroll.bar_outer_margin = 1.0;
+                    scroll.floating_allocated_width = 0.0;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = theme_spacing;
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 11,
+                                top: 8,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| match self.sidebar_tab {
+                                SidebarTab::Dynamic => match session.state().selection {
+                                    ChannelSelection::Intensity(_) => {
+                                        show_channel_panel(ui, session)
+                                    }
+                                    ChannelSelection::Segmentation(_) => {
+                                        seg_action = show_seg_panel(
+                                            ui,
+                                            session,
+                                            active_drag_or_stroke,
+                                            UiSurface::Desktop,
+                                        );
+                                    }
+                                    ChannelSelection::Tracks(_) => {
+                                        tracks_action =
+                                            show_tracks_panel(ui, session, UiSurface::Desktop);
+                                    }
+                                },
+                                SidebarTab::Render => show_render_tab(
+                                    ui,
+                                    session,
+                                    &mut self.config,
+                                    UiSurface::Desktop,
+                                    atlas_slot_capacity,
+                                ),
+                                SidebarTab::Settings => {
+                                    show_settings_tab(
+                                        ui,
+                                        session,
+                                        &mut self.config,
+                                        now,
+                                        UiSurface::Desktop,
+                                    );
+                                }
+                            });
+                    });
+            });
 
             roi_mgr_action = show_roi_manager_window(
                 ctx,

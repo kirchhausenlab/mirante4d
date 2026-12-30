@@ -28,7 +28,6 @@ pub struct AppConfig {
     pub default_filtering: Filtering,
     pub default_background: BackgroundPreset,
     pub show_hover_aid: bool,
-    pub show_crosshairs: bool,
     #[serde(default = "default_true")]
     pub interactive_motion_scale: bool,
     #[serde(default)]
@@ -53,7 +52,6 @@ impl Default for AppConfig {
             default_filtering: Filtering::Trilinear,
             default_background: BackgroundPreset::Black,
             show_hover_aid: true,
-            show_crosshairs: true,
             interactive_motion_scale: true,
             measure_config: MeasureConfig::default(),
             vr_prefs: VrPreferences::default(),

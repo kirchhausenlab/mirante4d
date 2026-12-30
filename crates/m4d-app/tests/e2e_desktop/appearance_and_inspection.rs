@@ -76,7 +76,7 @@ fn hover_2d_3d_readouts_visual_aids_pointer_leave_and_hidden_channels() {
     assert!(app.app.session().unwrap().state().hover.is_none());
     assert!(app.find_exact_text("Mouse").is_some());
     assert!(app.find_exact_text("—").is_some());
-    assert!(app.find_exact_text("(—)").is_some());
+    assert!(app.find_exact_text("(—)").is_none());
 
     {
         let s = app.app.session_mut().unwrap();
@@ -337,7 +337,6 @@ fn float_range_domains_background_presets_theme_and_overlays() {
     {
         let s = app.app.session_mut().unwrap();
         s.dispatch(ViewerCommand::SetShowBoundingBox(false));
-        s.dispatch(ViewerCommand::SetShowCrosshairs(false));
         s.dispatch(ViewerCommand::SetShowAxes(false));
         s.dispatch(ViewerCommand::SetShowScaleBar(false));
     }
@@ -363,41 +362,54 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
     let e488_idle = app.find_accessible("Hide 488").expect("Hide 488 eye");
     let e560_idle = app.find_accessible("Hide 560").expect("Hide 560 eye");
     let slices_idle = app.find_exact_text("Slices").expect("Slices LOD heading");
-    let row1_3d = |a: &E2eApp, row_y: f32| -> (egui::Rect, egui::Rect) {
-        let mut hits: Vec<egui::Rect> = a
+    let row1_3d = |a: &E2eApp, row_y: f32| -> egui::Rect {
+        let hits: Vec<egui::Rect> = a
             .last_texts
             .iter()
             .filter(|(t, r)| t == "3D" && (r.center().y - row_y).abs() < 16.0)
             .map(|(_, r)| *r)
             .collect();
-        hits.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        assert!(
-            hits.len() >= 2,
-            "expected both LOD 3D heading and layout 3D button in Row 1, got {hits:?}"
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected only LOD 3D heading in Row 1 (no 3D layout button), got {hits:?}"
         );
-        (hits[0], *hits.last().unwrap())
+        hits[0]
     };
-    let (vol3d_lod_idle, vol3d_btn_idle) = row1_3d(&app, slices_idle.center().y);
-    let xy_btn_idle = app.find_exact_text("XY").expect("XY layout button");
+    let vol3d_lod_idle = row1_3d(&app, slices_idle.center().y);
     assert!(
-        vol3d_lod_idle.left() > slices_idle.right()
-            && vol3d_lod_idle.right() < vol3d_btn_idle.left(),
-        "LOD 3D heading must sit between Slices and 3D layout button: slices={slices_idle:?} lod={vol3d_lod_idle:?} btn={vol3d_btn_idle:?}"
+        app.last_texts.iter().all(
+            |(t, r)| (r.center().y - slices_idle.center().y).abs() >= 16.0
+                || !matches!(t.as_str(), "XY" | "XZ" | "YZ")
+        ),
+        "top menu must not contain XY/XZ/YZ layout buttons"
     );
-    assert!(vol3d_btn_idle.right() < xy_btn_idle.left());
-    let mouse_idle = app.find_exact_text("Mouse").expect("Mouse readout heading");
-
+    let reset_idle = app
+        .find_exact_text("Reset View")
+        .expect("Reset View button");
     let help_rect = app.find_exact_text("Help").expect("Help menu");
+    let mouse_idle = app.find_exact_text("Mouse").expect("Mouse readout heading");
+    assert!(
+        reset_idle.left() > help_rect.right()
+            && mouse_idle.left() > reset_idle.right()
+            && slices_idle.left() > mouse_idle.right()
+            && vol3d_lod_idle.left() > slices_idle.right(),
+        "Row 1 order must be Help -> Reset View -> Mouse -> Slices -> 3D: help={help_rect:?} reset={reset_idle:?} mouse={mouse_idle:?} slices={slices_idle:?} lod={vol3d_lod_idle:?}"
+    );
+    assert!(
+        app.find_exact_text("(—)").is_none(),
+        "Mouse readout must not display physical units"
+    );
     let summary_rect = app
         .last_texts
         .iter()
-        .filter(|(t, r)| t == "Multi2Lod" && (r.center().y - help_rect.center().y).abs() < 16.0)
+        .filter(|(t, r)| t == "Multi2Lod" && (r.center().y - r488_idle.center().y).abs() < 16.0)
         .map(|(_, r)| *r)
         .next()
-        .expect("Dataset summary button in Row 1");
+        .expect("Dataset summary button in Row 2");
     assert!(
-        summary_rect.left() > help_rect.right() && summary_rect.right() < r488_idle.left(),
-        "dataset name button must sit between Help and 488 channel tab: help={help_rect:?} summary={summary_rect:?} ch488={r488_idle:?}"
+        summary_rect.center().y > help_rect.bottom() && summary_rect.right() < r488_idle.left(),
+        "dataset name button must sit in Row 2 left of 488 channel tab: help={help_rect:?} summary={summary_rect:?} ch488={r488_idle:?}"
     );
     let row1_texts: Vec<&str> = app
         .last_texts
@@ -433,11 +445,10 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
         assert_eq!(app.find_accessible("Hide 560"), Some(e560_idle));
         let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
         assert!((slices_cur.left() - slices_idle.left()).abs() < 0.5);
-        let (vol3d_lod_cur, vol3d_btn_cur) = row1_3d(&app, slices_idle.center().y);
-        assert!((vol3d_lod_cur.left() - vol3d_lod_idle.left()).abs() < 0.5);
-        assert!((vol3d_btn_cur.left() - vol3d_btn_idle.left()).abs() < 0.5);
         let mouse_cur = app.find_exact_text("Mouse").expect("Mouse heading");
         assert!((mouse_cur.left() - mouse_idle.left()).abs() < 0.5);
+        let vol3d_lod_cur = row1_3d(&app, slices_idle.center().y);
+        assert!((vol3d_lod_cur.left() - vol3d_lod_idle.left()).abs() < 0.5);
     }
 
     for unit in [
@@ -450,18 +461,19 @@ fn top_menu_channel_tab_stability_full_lods_edit_menu_and_help_windows() {
             .session_mut()
             .unwrap()
             .dispatch(ViewerCommand::SetPhysicalUnit(Some(unit)));
+        app.leave_pointer();
         app.step();
         let slices_cur = app.find_exact_text("Slices").expect("Slices heading");
         assert!(
             (slices_cur.left() - slices_idle.left()).abs() < 0.5,
-            "switching physical unit to {unit:?} must not shift Row 1 layout"
+            "switching physical unit to {unit:?} must not shift Slices LOD"
         );
-        let mouse_cur = app.find_exact_text("Mouse").expect("Mouse heading");
+        app.move_pointer(q0);
+        app.step();
+        let slices_hover = app.find_exact_text("Slices").expect("Slices heading");
         assert!(
-            (mouse_cur.left() - mouse_idle.left()).abs() < 0.5,
-            "switching physical unit to {unit:?} must not shift Mouse readout: {} -> {}",
-            mouse_idle.left(),
-            mouse_cur.left()
+            (slices_hover.left() - slices_idle.left()).abs() < 0.5,
+            "hovering inside volume under {unit:?} must not shift Slices LOD"
         );
     }
 

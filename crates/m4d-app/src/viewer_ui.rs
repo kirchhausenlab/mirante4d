@@ -5,6 +5,7 @@ use crate::roi_interact_2d::handle_roi_2d_input;
 use crate::roi_interact_3d::handle_roi_3d_input;
 use crate::roi_interact_state::RoiInteractState;
 use crate::theme::{UiPalette, semibold_family};
+use crate::tooltips::{InteractiveSense, tip_interact};
 use crate::viewer_input::handle_panel_input;
 use crate::viewer_overlays::draw_panel_overlays;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Vec2};
@@ -177,6 +178,7 @@ fn draw_panel(
     now: Instant,
 ) -> bool {
     let pal = UiPalette::from_visuals(ui.visuals());
+    #[allow(clippy::disallowed_methods)]
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(size[0], size[1]), Sense::click_and_drag());
     out.panel_rects[kind.index()] = Some(rect);
 
@@ -432,54 +434,57 @@ fn draw_floating_panel_chrome(
                 Pos2::new(rect.right() - pad - pill_w, rect.bottom() - pad - pill_h),
                 Vec2::new(pill_w, pill_h),
             );
-            let sec_resp = ui.interact(
+            let ((), sec_resp) = tip_interact(
+                ui,
                 pill_rect,
                 ui.scope_id().with("panel-3d-sections"),
-                Sense::click(),
-            );
-            sec_resp
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, true, "Sections"));
-            hovered_any |= sec_resp.hovered();
-            let bg = if sec_active && sec_resp.hovered() {
-                Color32::from_rgba_unmultiplied(78, 92, 100, 232)
-            } else if sec_active {
-                Color32::from_rgba_unmultiplied(59, 68, 72, 220)
-            } else if sec_resp.hovered() {
-                Color32::from_rgba_unmultiplied(44, 48, 52, 210)
-            } else {
-                Color32::from_rgba_unmultiplied(18, 20, 22, 180)
-            };
-            let border = if sec_active && sec_resp.hovered() {
-                Color32::from_rgba_unmultiplied(215, 226, 232, 235)
-            } else if sec_active {
-                Color32::from_rgba_unmultiplied(169, 186, 194, 220)
-            } else if sec_resp.hovered() {
-                Color32::from_rgba_unmultiplied(140, 152, 160, 185)
-            } else {
-                Color32::from_rgba_unmultiplied(92, 100, 106, 140)
-            };
-            ui.painter().rect(
-                pill_rect,
-                CornerRadius::same(3),
-                bg,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
-            ui.painter().text(
-                pill_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Sections",
-                FontId::new(11.5, semibold_family()),
-                if sec_active || sec_resp.hovered() {
-                    Color32::from_rgb(235, 240, 244)
-                } else {
-                    Color32::from_rgb(185, 194, 200)
+                InteractiveSense::Click,
+                "Toggle 2D slice plane intersections in 3D view",
+                |ui, sec_resp| {
+                    let bg = if sec_active && sec_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(78, 92, 100, 232)
+                    } else if sec_active {
+                        Color32::from_rgba_unmultiplied(59, 68, 72, 220)
+                    } else if sec_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(44, 48, 52, 210)
+                    } else {
+                        Color32::from_rgba_unmultiplied(18, 20, 22, 180)
+                    };
+                    let border = if sec_active && sec_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(215, 226, 232, 235)
+                    } else if sec_active {
+                        Color32::from_rgba_unmultiplied(169, 186, 194, 220)
+                    } else if sec_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(140, 152, 160, 185)
+                    } else {
+                        Color32::from_rgba_unmultiplied(92, 100, 106, 140)
+                    };
+                    ui.painter().rect(
+                        pill_rect,
+                        CornerRadius::same(3),
+                        bg,
+                        Stroke::new(1.0, border),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Sections",
+                        FontId::new(11.5, semibold_family()),
+                        if sec_active || sec_resp.hovered() {
+                            Color32::from_rgb(235, 240, 244)
+                        } else {
+                            Color32::from_rgb(185, 194, 200)
+                        },
+                    );
+                    (
+                        (),
+                        egui::WidgetInfo::labeled(egui::Role::CheckBox, true, "Sections"),
+                    )
                 },
             );
-            if sec_resp
-                .on_hover_text("Show 2D slice planes in 3D")
-                .clicked()
-            {
+            hovered_any |= sec_resp.hovered();
+            if sec_resp.clicked() {
                 session.dispatch(ViewerCommand::SetShowSlicePlanes3D(!sec_active));
             }
         }

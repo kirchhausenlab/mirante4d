@@ -224,6 +224,7 @@ impl ViewerSession {
         }
         self.annotations.delete_seg_channel(ch_id)?;
         self.reconcile_selection();
+        self.state.mark_all_dirty();
         Ok(())
     }
 
@@ -241,6 +242,7 @@ impl ViewerSession {
         }
         self.annotations.delete_track_channel(ch_id)?;
         self.reconcile_selection();
+        self.state.mark_all_dirty();
         Ok(())
     }
 

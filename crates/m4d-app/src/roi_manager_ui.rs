@@ -1,5 +1,8 @@
 use crate::icons::{Icon, icon_button};
 use crate::theme::UiPalette;
+use crate::tooltips::{
+    allocate_hover_exact_size, tip_button, tip_button_enabled, tip_checkbox, tip_drag_value,
+};
 use crate::widgets::selectable_item;
 use egui::{Color32, RichText, Vec2};
 use glam::{DQuat, EulerRot};
@@ -55,29 +58,35 @@ pub fn show_roi_manager_window(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                if ui
-                    .add_enabled(active_opt.is_some(), egui::Button::new("Add"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    active_opt.is_some(),
+                    "Add",
+                    "Save the active ROI to ROI Manager (T)",
+                )
+                .clicked()
                     && let Err(e) = session.annotations_mut().add_active_roi_to_manager()
                 {
                     action = Some(RoiManagerAction::Error(e.to_string()));
                 }
-                if ui
-                    .add_enabled(
-                        linked_id.is_some() && !active_locked,
-                        egui::Button::new("Update"),
-                    )
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    linked_id.is_some() && !active_locked,
+                    "Update",
+                    "Update the selected saved ROI with current geometry",
+                )
+                .clicked()
                     && let Err(e) = session.annotations_mut().update_linked_roi_from_active()
                 {
                     action = Some(RoiManagerAction::Error(e.to_string()));
                 }
-                if ui
-                    .add_enabled(
-                        linked_id.is_some() && !active_locked,
-                        egui::Button::new("Delete"),
-                    )
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    linked_id.is_some() && !active_locked,
+                    "Delete",
+                    "Delete the selected saved ROI",
+                )
+                .clicked()
                     && let Some(id) = linked_id
                     && let Some(store) = session.annotations_mut().rois_mut()
                 {
@@ -87,51 +96,62 @@ pub fn show_roi_manager_window(
                         session.mark_all_dirty();
                     }
                 }
-                if ui
-                    .add_enabled(linked_id.is_some(), egui::Button::new("Duplicate"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    linked_id.is_some(),
+                    "Duplicate",
+                    "Duplicate the selected saved ROI",
+                )
+                .clicked()
                     && let Some(id) = linked_id
                     && let Some(store) = session.annotations_mut().rois_mut()
                     && let Err(e) = store.duplicate_roi(id)
                 {
                     action = Some(RoiManagerAction::Error(e.to_string()));
                 }
-                if ui
-                    .add_enabled(!records.is_empty(), egui::Button::new("Clear all"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    !records.is_empty(),
+                    "Clear all",
+                    "Remove all saved ROIs after confirmation",
+                )
+                .clicked()
                 {
                     action = Some(RoiManagerAction::ConfirmClearAll);
                 }
             });
 
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !measure_busy && active_opt.is_some(),
-                        egui::Button::new("Measure"),
-                    )
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    !measure_busy && active_opt.is_some(),
+                    "Measure",
+                    "Measure the active ROI (M)",
+                )
+                .clicked()
                 {
                     action = Some(RoiManagerAction::MeasureActive);
                 }
-                if ui
-                    .add_enabled(
-                        !measure_busy && !records.is_empty(),
-                        egui::Button::new("Multi-Measure"),
-                    )
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    !measure_busy && !records.is_empty(),
+                    "Multi-Measure",
+                    "Measure all saved ROIs",
+                )
+                .clicked()
                 {
                     action = Some(RoiManagerAction::MultiMeasure);
                 }
-                if ui
-                    .add_enabled(
-                        matches!(
-                            active_opt.as_ref().map(|a| a.shape),
-                            Some(RoiShape::Line { .. })
-                        ),
-                        egui::Button::new("Profile"),
-                    )
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    matches!(
+                        active_opt.as_ref().map(|a| a.shape),
+                        Some(RoiShape::Line { .. })
+                    ),
+                    "Profile",
+                    "Plot intensity profile along active Line ROI (K)",
+                )
+                .clicked()
                 {
                     action = Some(RoiManagerAction::OpenPlotProfile);
                 }
@@ -139,12 +159,26 @@ pub fn show_roi_manager_window(
 
             ui.horizontal(|ui| {
                 let mut show_all = session.annotations().show_all_rois;
-                if ui.checkbox(&mut show_all, "Show All").changed() {
+                if tip_checkbox(
+                    ui,
+                    &mut show_all,
+                    "Show All",
+                    "Display all visible saved ROIs simultaneously",
+                )
+                .changed()
+                {
                     session.annotations_mut().show_all_rois = show_all;
                     session.mark_all_dirty();
                 }
                 let mut show_lbl = session.annotations().show_roi_labels;
-                if ui.checkbox(&mut show_lbl, "Labels").changed() {
+                if tip_checkbox(
+                    ui,
+                    &mut show_lbl,
+                    "Labels",
+                    "Show ROI name labels in viewports",
+                )
+                .changed()
+                {
                     session.annotations_mut().show_roi_labels = show_lbl;
                     session.mark_all_dirty();
                 }
@@ -159,8 +193,7 @@ pub fn show_roi_manager_window(
                     for rec in &records {
                         let is_sel = linked_id == Some(rec.id);
                         ui.horizontal(|ui| {
-                            let (sr, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            let (sr, _) = allocate_hover_exact_size(ui, Vec2::splat(10.0));
                             ui.painter().rect_filled(
                                 sr,
                                 2.0,
@@ -170,7 +203,12 @@ pub fn show_roi_manager_window(
                                     rec.color_rgb[2],
                                 ),
                             );
-                            let lbl_resp = selectable_item(ui, is_sel, &rec.name);
+                            let lbl_resp = selectable_item(
+                                ui,
+                                is_sel,
+                                &rec.name,
+                                "Select saved ROI (double-click to center view)",
+                            );
                             if lbl_resp.double_clicked() {
                                 session.select_saved_roi(rec.id, true);
                             } else if lbl_resp.clicked() {
@@ -267,25 +305,29 @@ pub fn show_roi_manager_window(
                     } => {
                         ui.horizontal(|ui| {
                             ui.label("Thickness");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(thickness_voxels)
-                                        .range(1..=256)
-                                        .suffix(" vox"),
-                                )
-                                .changed();
+                            changed |= tip_drag_value(
+                                ui,
+                                thickness_voxels,
+                                |dv| dv.range(1..=256).suffix(" vox"),
+                                "Line ROI sampling thickness in voxels",
+                            )
+                            .changed();
                         });
                         for (lbl, pt) in [("P0", p0), ("P1", p1)] {
                             ui.horizontal(|ui| {
                                 ui.label(lbl);
-                                for a in 0..3 {
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut pt[a])
-                                                .range(0.0..=ext[a])
-                                                .speed(sp[a] * 0.5),
-                                        )
-                                        .changed();
+                                for (a, ax_tip) in [
+                                    (0, "Line endpoint X coordinate"),
+                                    (1, "Line endpoint Y coordinate"),
+                                    (2, "Line endpoint Z coordinate"),
+                                ] {
+                                    changed |= tip_drag_value(
+                                        ui,
+                                        &mut pt[a],
+                                        |dv| dv.range(0.0..=ext[a]).speed(sp[a] * 0.5),
+                                        ax_tip,
+                                    )
+                                    .changed();
                                 }
                             });
                         }
@@ -304,25 +346,33 @@ pub fn show_roi_manager_window(
                         let ext_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt();
                         ui.horizontal(|ui| {
                             ui.label("Center");
-                            for a in 0..3 {
+                            for (a, ax_tip) in [
+                                (0, "ROI center X coordinate"),
+                                (1, "ROI center Y coordinate"),
+                                (2, "ROI center Z coordinate"),
+                            ] {
                                 let singleton = dims[a] <= 1;
                                 if singleton {
                                     center[a] = 0.5 * sp[a];
                                 }
                                 ui.add_enabled_ui(!singleton, |ui| {
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut center[a])
-                                                .range(0.0..=ext[a])
-                                                .speed(sp[a] * 0.5),
-                                        )
-                                        .changed();
+                                    changed |= tip_drag_value(
+                                        ui,
+                                        &mut center[a],
+                                        |dv| dv.range(0.0..=ext[a]).speed(sp[a] * 0.5),
+                                        ax_tip,
+                                    )
+                                    .changed();
                                 });
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Size");
-                            for a in 0..3 {
+                            for (a, ax_tip) in [
+                                (0, "ROI extent along local X axis"),
+                                (1, "ROI extent along local Y axis"),
+                                (2, "ROI extent along local Z axis"),
+                            ] {
                                 let singleton = is_local_axis_singleton(&axes, a, dims);
                                 let other_flat = (0..3)
                                     .filter(|&i| i != a)
@@ -334,10 +384,13 @@ pub fn show_roi_manager_window(
                                 };
                                 let mut size = 2.0 * half_extents[a];
                                 ui.add_enabled_ui(!singleton, |ui| {
-                                    let resp = ui.add(
-                                        egui::DragValue::new(&mut size)
-                                            .range(min_size..=(2.0 * ext_diag))
-                                            .speed(sp[a] * 0.5),
+                                    let resp = tip_drag_value(
+                                        ui,
+                                        &mut size,
+                                        |dv| {
+                                            dv.range(min_size..=(2.0 * ext_diag)).speed(sp[a] * 0.5)
+                                        },
+                                        ax_tip,
                                     );
                                     if resp.changed() {
                                         half_extents[a] = (0.5 * size).max(0.0);
@@ -369,6 +422,11 @@ pub fn show_roi_manager_window(
                         let mut rot_changed = false;
                         ui.horizontal(|ui| {
                             ui.label("Rot");
+                            let rot_tips = [
+                                "ROI rotation around X axis (degrees)",
+                                "ROI rotation around Y axis (degrees)",
+                                "ROI rotation around Z axis (degrees)",
+                            ];
                             for (a, val) in deg.iter_mut().enumerate() {
                                 let locked_axis = singletons.len() >= 2
                                     || (singletons.len() == 1 && a != singletons[0]);
@@ -376,17 +434,18 @@ pub fn show_roi_manager_window(
                                     *val = 0.0;
                                 }
                                 ui.add_enabled_ui(!locked_axis, |ui| {
-                                    rot_changed |= ui
-                                        .add(
-                                            egui::DragValue::new(val)
-                                                .range(-180.0..=180.0)
-                                                .speed(1.0)
-                                                .suffix("°"),
-                                        )
-                                        .changed();
+                                    rot_changed |= tip_drag_value(
+                                        ui,
+                                        val,
+                                        |dv| dv.range(-180.0..=180.0).speed(1.0).suffix("°"),
+                                        rot_tips[a],
+                                    )
+                                    .changed();
                                 });
                             }
-                            if !is_identity_rot && ui.button("0°").clicked() {
+                            if !is_identity_rot
+                                && tip_button(ui, "0°", "Reset ROI rotation to 0 degrees").clicked()
+                            {
                                 deg = [0.0; 3];
                                 rot_changed = true;
                             }
@@ -438,7 +497,15 @@ pub fn show_roi_manager_window(
                     let cur_t = session.displayed_timepoint();
                     ui.horizontal(|ui| {
                         let all_t = active.timepoint.is_none();
-                        if selectable_item(ui, all_t, "All T").clicked() && !all_t {
+                        if selectable_item(
+                            ui,
+                            all_t,
+                            "All T",
+                            "Apply this ROI across all timepoints",
+                        )
+                        .clicked()
+                            && !all_t
+                        {
                             let before = session.annotations().active_roi().cloned();
                             active.timepoint = None;
                             session
@@ -446,7 +513,15 @@ pub fn show_roi_manager_window(
                                 .commit_active_roi_edit(before, Some(active.clone()));
                             session.mark_all_dirty();
                         }
-                        if selectable_item(ui, !all_t, "Current T").clicked() && all_t {
+                        if selectable_item(
+                            ui,
+                            !all_t,
+                            "Current T",
+                            "Bind this ROI to the current timepoint only",
+                        )
+                        .clicked()
+                            && all_t
+                        {
                             let before = session.annotations().active_roi().cloned();
                             active.timepoint = Some(cur_t);
                             session
@@ -459,22 +534,30 @@ pub fn show_roi_manager_window(
 
                 ui.horizontal_wrapped(|ui| {
                     if let Some(id) = linked_id
-                        && ui.button("Center").clicked()
+                        && tip_button(ui, "Center", "Center slices and camera on this ROI")
+                            .clicked()
                     {
                         session.select_saved_roi(id, true);
                     }
                     if !active.shape.is_identity_rotation()
                         && !matches!(active.shape, RoiShape::Line { .. })
-                        && ui
-                            .add_enabled(
-                                session.state().layout != LayoutMode::Volume3D,
-                                egui::Button::new("Align slice"),
-                            )
-                            .clicked()
+                        && tip_button_enabled(
+                            ui,
+                            session.state().layout != LayoutMode::Volume3D,
+                            "Align slice",
+                            "Align oblique 2D slice orientation to this rotated ROI",
+                        )
+                        .clicked()
                     {
                         session.align_slice_to_active_roi();
                     }
-                    if ui.button("Send to Focus View").clicked() {
+                    if tip_button(
+                        ui,
+                        "Send to Focus View",
+                        "Use this ROI bounding box as the Focus View region",
+                    )
+                    .clicked()
+                    {
                         session.send_active_roi_to_focus();
                     }
                 });

@@ -1,5 +1,9 @@
 use crate::theme::{UiPalette, semibold_family};
-use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use crate::tooltips::{
+    InteractiveSense, allocate_hover_exact_size, tip_allocate_interactive, tip_button,
+    tip_button_enabled,
+};
+use egui::{Align2, FontId, Pos2, Rect, Stroke, Vec2};
 use m4d_viewer::{
     MeasureConfig, MeasureResultsTable, MeasureSourceRef, ViewerCommand, ViewerSession,
 };
@@ -45,48 +49,72 @@ pub fn show_roi_results_window(
             let sel = session.annotations().measure_results.selected_row;
 
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(has_rows, egui::Button::new("Copy"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    has_rows,
+                    "Copy",
+                    "Copy results table as tab-separated values",
+                )
+                .clicked()
                 {
                     let (headers, table_rows) =
                         session.annotations().measure_results.to_export_table(&cfg);
                     let tsv = m4d_annotations::format_table_tsv(&headers, &table_rows);
                     ui.ctx().copy_text(tsv);
                 }
-                if ui
-                    .add_enabled(has_rows, egui::Button::new("Export CSV..."))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    has_rows,
+                    "Export CSV...",
+                    "Export results table to a CSV file",
+                )
+                .clicked()
                 {
                     action = Some(RoiResultsAction::ExportCsv);
                 }
-                if ui
-                    .add_enabled(has_rows, egui::Button::new("Summarize"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    has_rows,
+                    "Summarize",
+                    "Append summary statistics rows to the table",
+                )
+                .clicked()
                 {
                     let summary = session.annotations().measure_results.summarize();
                     session.annotations_mut().measure_results.push_rows(summary);
                 }
-                if ui
-                    .add_enabled(has_rows, egui::Button::new("Plot over T"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    has_rows,
+                    "Plot over T",
+                    "Plot measured values across timepoints",
+                )
+                .clicked()
                 {
                     action = Some(RoiResultsAction::PlotOverT);
                 }
-                if ui
-                    .add_enabled(sel.is_some(), egui::Button::new("Delete row"))
-                    .clicked()
+                if tip_button_enabled(
+                    ui,
+                    sel.is_some(),
+                    "Delete row",
+                    "Delete the selected result row",
+                )
+                .clicked()
                     && let Some(idx) = sel
                 {
                     session.annotations_mut().measure_results.remove_row(idx);
                 }
-                if ui
-                    .add_enabled(has_rows, egui::Button::new("Clear"))
-                    .clicked()
+                if tip_button_enabled(ui, has_rows, "Clear", "Clear all measurement rows").clicked()
                 {
                     session.annotations_mut().measure_results.clear();
                 }
-                if ui.button("Set Measurements...").clicked() {
+                if tip_button(
+                    ui,
+                    "Set Measurements...",
+                    "Choose which measurement columns to compute",
+                )
+                .clicked()
+                {
                     action = Some(RoiResultsAction::OpenSetMeasurements);
                 }
                 if session.annotations().is_measure_running() {
@@ -133,8 +161,7 @@ pub fn show_roi_results_window(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_min_width(total_w);
 
-                    let (hdr_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(total_w, HEADER_H), Sense::hover());
+                    let (hdr_rect, _) = allocate_hover_exact_size(ui, Vec2::new(total_w, HEADER_H));
                     let hp = ui.painter();
                     hp.rect_filled(hdr_rect, 0.0, pal.control);
                     hp.line_segment(
@@ -190,9 +217,9 @@ pub fn show_roi_results_window(
                         .show_rows(ui, ROW_H, rows_len, |ui, range| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             if rows_len == 0 {
-                                let (empty_rect, _) = ui.allocate_exact_size(
+                                let (empty_rect, _) = allocate_hover_exact_size(
+                                    ui,
                                     Vec2::new(total_w, ui.available_height().max(80.0)),
-                                    Sense::hover(),
                                 );
                                 ui.painter().text(
                                     empty_rect.center(),
@@ -210,105 +237,140 @@ pub fn show_roi_results_window(
                                     continue;
                                 };
                                 let cells = MeasureResultsTable::format_row(row, &cfg);
-                                let (row_rect, resp) = ui
-                                    .allocate_exact_size(Vec2::new(total_w, ROW_H), Sense::click());
                                 let is_sel = table.selected_row == Some(idx);
                                 let is_summary = row.channel_name == "Summary";
-                                let bg = if is_sel && resp.hovered() {
-                                    pal.highlight_hover
-                                } else if is_sel {
-                                    pal.highlight
-                                } else if resp.hovered() {
-                                    pal.control_hover
-                                } else if idx.is_multiple_of(2) {
-                                    pal.background
-                                } else {
-                                    pal.surface
-                                };
-                                let rp = ui.painter();
-                                rp.rect_filled(row_rect, 0.0, bg);
-                                if is_sel {
-                                    let strip = Rect::from_min_max(
-                                        row_rect.min,
-                                        Pos2::new(row_rect.left() + 2.5, row_rect.bottom()),
-                                    );
-                                    rp.rect_filled(strip, 0.0, pal.indicator);
-                                }
-                                if is_summary {
-                                    rp.line_segment(
-                                        [
-                                            Pos2::new(row_rect.left(), row_rect.top() + 0.5),
-                                            Pos2::new(row_rect.right(), row_rect.top() + 0.5),
-                                        ],
-                                        Stroke::new(1.0, pal.border_strong.gamma_multiply(0.75)),
-                                    );
-                                }
-                                rp.line_segment(
-                                    [
-                                        Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
-                                        Pos2::new(row_rect.right(), row_rect.bottom() - 0.5),
-                                    ],
-                                    Stroke::new(1.0, row_line_col),
-                                );
-
                                 let idx_str = (idx + 1).to_string();
-                                for ci in 0..all_headers.len() {
-                                    let x0 = row_rect.left() + col_x[ci];
-                                    let w = col_widths[ci];
-                                    if ci > 0 {
+                                let row_label = format!("Result row {}", idx + 1);
+                                let ((), resp) = tip_allocate_interactive(
+                                    ui,
+                                    Vec2::new(total_w, ROW_H),
+                                    InteractiveSense::Click,
+                                    "Click to select and jump to timepoint",
+                                    |ui, row_rect, resp| {
+                                        let bg = if is_sel && resp.hovered() {
+                                            pal.highlight_hover
+                                        } else if is_sel {
+                                            pal.highlight
+                                        } else if resp.hovered() {
+                                            pal.control_hover
+                                        } else if idx.is_multiple_of(2) {
+                                            pal.background
+                                        } else {
+                                            pal.surface
+                                        };
+                                        let rp = ui.painter();
+                                        rp.rect_filled(row_rect, 0.0, bg);
+                                        if is_sel {
+                                            let strip = Rect::from_min_max(
+                                                row_rect.min,
+                                                Pos2::new(row_rect.left() + 2.5, row_rect.bottom()),
+                                            );
+                                            rp.rect_filled(strip, 0.0, pal.indicator);
+                                        }
+                                        if is_summary {
+                                            rp.line_segment(
+                                                [
+                                                    Pos2::new(
+                                                        row_rect.left(),
+                                                        row_rect.top() + 0.5,
+                                                    ),
+                                                    Pos2::new(
+                                                        row_rect.right(),
+                                                        row_rect.top() + 0.5,
+                                                    ),
+                                                ],
+                                                Stroke::new(
+                                                    1.0,
+                                                    pal.border_strong.gamma_multiply(0.75),
+                                                ),
+                                            );
+                                        }
                                         rp.line_segment(
                                             [
-                                                Pos2::new(x0, row_rect.top()),
-                                                Pos2::new(x0, row_rect.bottom()),
+                                                Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
+                                                Pos2::new(
+                                                    row_rect.right(),
+                                                    row_rect.bottom() - 0.5,
+                                                ),
                                             ],
                                             Stroke::new(1.0, row_line_col),
                                         );
-                                    }
-                                    let text = if ci == 0 {
-                                        idx_str.as_str()
-                                    } else {
-                                        cells.get(ci - 1).map(String::as_str).unwrap_or("")
-                                    };
-                                    if text.is_empty() {
-                                        continue;
-                                    }
-                                    let cell_rect = Rect::from_min_max(
-                                        Pos2::new(x0 + CELL_PAD_X, row_rect.top()),
-                                        Pos2::new(
-                                            (x0 + w - CELL_PAD_X).max(x0 + CELL_PAD_X),
-                                            row_rect.bottom(),
-                                        ),
-                                    );
-                                    let (anchor, pos, font, color) = if ci == 0 {
-                                        (
-                                            Align2::RIGHT_CENTER,
-                                            Pos2::new(cell_rect.right(), cell_rect.center().y),
-                                            idx_font.clone(),
-                                            pal.text_muted,
-                                        )
-                                    } else if is_left_aligned_col(ci) {
-                                        (
-                                            Align2::LEFT_CENTER,
-                                            Pos2::new(cell_rect.left(), cell_rect.center().y),
-                                            cell_text_font.clone(),
-                                            if is_summary {
-                                                pal.text_secondary
-                                            } else {
-                                                pal.text_primary
-                                            },
-                                        )
-                                    } else {
-                                        (
-                                            Align2::RIGHT_CENTER,
-                                            Pos2::new(cell_rect.right(), cell_rect.center().y),
-                                            cell_num_font.clone(),
-                                            pal.text_primary,
-                                        )
-                                    };
-                                    rp.with_clip_rect(cell_rect.intersect(row_rect))
-                                        .text(pos, anchor, text, font, color);
-                                }
 
+                                        for ci in 0..all_headers.len() {
+                                            let x0 = row_rect.left() + col_x[ci];
+                                            let w = col_widths[ci];
+                                            if ci > 0 {
+                                                rp.line_segment(
+                                                    [
+                                                        Pos2::new(x0, row_rect.top()),
+                                                        Pos2::new(x0, row_rect.bottom()),
+                                                    ],
+                                                    Stroke::new(1.0, row_line_col),
+                                                );
+                                            }
+                                            let text = if ci == 0 {
+                                                idx_str.as_str()
+                                            } else {
+                                                cells.get(ci - 1).map(String::as_str).unwrap_or("")
+                                            };
+                                            if text.is_empty() {
+                                                continue;
+                                            }
+                                            let cell_rect = Rect::from_min_max(
+                                                Pos2::new(x0 + CELL_PAD_X, row_rect.top()),
+                                                Pos2::new(
+                                                    (x0 + w - CELL_PAD_X).max(x0 + CELL_PAD_X),
+                                                    row_rect.bottom(),
+                                                ),
+                                            );
+                                            let (anchor, pos, font, color) = if ci == 0 {
+                                                (
+                                                    Align2::RIGHT_CENTER,
+                                                    Pos2::new(
+                                                        cell_rect.right(),
+                                                        cell_rect.center().y,
+                                                    ),
+                                                    idx_font.clone(),
+                                                    pal.text_muted,
+                                                )
+                                            } else if is_left_aligned_col(ci) {
+                                                (
+                                                    Align2::LEFT_CENTER,
+                                                    Pos2::new(
+                                                        cell_rect.left(),
+                                                        cell_rect.center().y,
+                                                    ),
+                                                    cell_text_font.clone(),
+                                                    if is_summary {
+                                                        pal.text_secondary
+                                                    } else {
+                                                        pal.text_primary
+                                                    },
+                                                )
+                                            } else {
+                                                (
+                                                    Align2::RIGHT_CENTER,
+                                                    Pos2::new(
+                                                        cell_rect.right(),
+                                                        cell_rect.center().y,
+                                                    ),
+                                                    cell_num_font.clone(),
+                                                    pal.text_primary,
+                                                )
+                                            };
+                                            rp.with_clip_rect(cell_rect.intersect(row_rect))
+                                                .text(pos, anchor, text, font, color);
+                                        }
+                                        (
+                                            (),
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                &row_label,
+                                            ),
+                                        )
+                                    },
+                                );
                                 if resp.clicked() {
                                     jump = Some((row.source.clone(), row.timepoint, idx));
                                 }

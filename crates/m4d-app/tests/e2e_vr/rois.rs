@@ -126,7 +126,7 @@ fn vr_rois_tab_keyboard_clearance_add_clear_confirm_and_async_measure() {
     assert!(
         !settings_texts
             .iter()
-            .any(|s| s == "Hover marker" || s == "3D resolution scale"),
+            .any(|s| s == "Show hover marker" || s == "3D resolution"),
         "desktop-only settings must stay hidden in VR Settings tab: {settings_texts:?}"
     );
 

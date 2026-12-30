@@ -698,7 +698,7 @@ fn auto_contrast_iso_init_tiny_float_clipping_and_fps_cap() {
     app.click_exact_text("Settings");
     app.step();
     let initial_fps = app.app.session().unwrap().playback().fps();
-    let (fps_l, fps_r, fps_y) = slider_rail_y(&app, "FPS cap");
+    let (fps_l, fps_r, fps_y) = slider_rail_y(&app, "Maximum FPS");
     app.drag(
         &[
             Pos2::new((fps_l + fps_r) * 0.5, fps_y),
@@ -711,6 +711,6 @@ fn auto_contrast_iso_init_tiny_float_clipping_and_fps_cap() {
         fps.fract().abs() < 1e-9
             && (1.0..=120.0).contains(&fps)
             && (fps - initial_fps).abs() >= 1.0,
-        "FPS cap slider must update to exact integer FPS, got {fps} (was {initial_fps})"
+        "Maximum FPS slider must update to exact integer FPS, got {fps} (was {initial_fps})"
     );
 }

@@ -1,5 +1,6 @@
 use crate::tabs::PendingTabOp;
 use crate::theme::{UiPalette, semibold_text};
+use crate::tooltips::tip_button;
 use egui::RichText;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,11 +127,16 @@ pub(crate) fn show_unsaved_work_modal(
             }
 
             ui.add_space(10.0);
+            let confirm_tip = if is_quit {
+                "Discard unsaved work and quit Mirante4D"
+            } else {
+                "Discard unsaved work and close tab"
+            };
             ui.horizontal(|ui| {
-                if ui.button(confirm_lbl).clicked() {
+                if tip_button(ui, confirm_lbl, confirm_tip).clicked() {
                     action = Some(UnsavedModalAction::DiscardAndProceed);
                 }
-                if ui.button("Cancel").clicked() {
+                if tip_button(ui, "Cancel", "Cancel and keep current tabs open").clicked() {
                     action = Some(UnsavedModalAction::Cancel);
                 }
             });
@@ -149,7 +155,13 @@ fn show_summary_rows(
         ui.horizontal(|ui| {
             ui.label(RichText::new("• Temporary dataset (not saved)").color(pal.warn));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Save dataset...").clicked() {
+                if tip_button(
+                    ui,
+                    "Save dataset...",
+                    "Save this temporary dataset to a permanent .m4d folder",
+                )
+                .clicked()
+                {
                     *action = Some(UnsavedModalAction::SaveTempDataset(s.tab_id));
                 }
             });
@@ -160,10 +172,18 @@ fn show_summary_rows(
             ui.label(RichText::new("• Unsaved segmentation").color(pal.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if s.is_active {
-                    if ui.button("Save segmentation...").clicked() {
+                    if tip_button(
+                        ui,
+                        "Save segmentation...",
+                        "Export unsaved segmentation annotations",
+                    )
+                    .clicked()
+                    {
                         *action = Some(UnsavedModalAction::SaveActiveSeg);
                     }
-                } else if ui.button("Go to tab").clicked() {
+                } else if tip_button(ui, "Go to tab", "Switch to this tab to save annotations")
+                    .clicked()
+                {
                     *action = Some(UnsavedModalAction::SwitchToTab(s.tab_id));
                 }
             });
@@ -174,10 +194,14 @@ fn show_summary_rows(
             ui.label(RichText::new("• Unsaved tracks").color(pal.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if s.is_active {
-                    if ui.button("Save tracks...").clicked() {
+                    if tip_button(ui, "Save tracks...", "Export unsaved track annotations")
+                        .clicked()
+                    {
                         *action = Some(UnsavedModalAction::SaveActiveTracks);
                     }
-                } else if ui.button("Go to tab").clicked() {
+                } else if tip_button(ui, "Go to tab", "Switch to this tab to save annotations")
+                    .clicked()
+                {
                     *action = Some(UnsavedModalAction::SwitchToTab(s.tab_id));
                 }
             });
@@ -188,10 +212,12 @@ fn show_summary_rows(
             ui.label(RichText::new("• Unsaved ROIs").color(pal.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if s.is_active {
-                    if ui.button("Save ROIs...").clicked() {
+                    if tip_button(ui, "Save ROIs...", "Export unsaved ROIs").clicked() {
                         *action = Some(UnsavedModalAction::SaveActiveRois);
                     }
-                } else if ui.button("Go to tab").clicked() {
+                } else if tip_button(ui, "Go to tab", "Switch to this tab to save annotations")
+                    .clicked()
+                {
                     *action = Some(UnsavedModalAction::SwitchToTab(s.tab_id));
                 }
             });

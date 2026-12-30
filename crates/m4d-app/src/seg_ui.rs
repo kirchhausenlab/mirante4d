@@ -2,6 +2,10 @@ use crate::annotation_list::{AnnotationListEvent, AnnotationListItem, show_annot
 use crate::icons::{Icon, icon_button, toolbar_icon_button};
 use crate::seg_tools_ui::show_seg_tool_options;
 use crate::theme::{UiPalette, UiSurface, section_heading};
+use crate::tooltips::{
+    tip_button, tip_button_enabled_min_size, tip_small_button, tip_text_edit_singleline_enabled,
+    with_tooltip,
+};
 use crate::widgets::{labeled_slider_f32, segmented_button, show_color_swatch_popover};
 use m4d_annotations::LabelInfo;
 use m4d_format::PhysicalUnit;
@@ -10,6 +14,7 @@ use m4d_viewer::{ActiveTool, SegToolKind, ViewerCommand, ViewerSession};
 pub enum SegUiAction {
     OpenCopyModal(u32),
     ConfirmClearAll(u32),
+    ConfirmRemoveChannel(u32),
     MeasureLabel,
     MeasureAllLabels,
     MeasureOverT,
@@ -27,7 +32,13 @@ pub fn show_seg_panel(
 
     let channels = session.annotations().seg_channels();
     let Some(active_ch_id) = session.annotations().active_seg_channel else {
-        if ui.button("Add segmentation channel").clicked() {
+        if tip_button(
+            ui,
+            "Add segmentation channel",
+            "Create a new segmentation channel",
+        )
+        .clicked()
+        {
             let _ = session.create_seg_channel("Segmentation 1");
         }
         return action;
@@ -39,12 +50,14 @@ pub fn show_seg_panel(
     ui.horizontal(|ui| {
         let mut name = ch.name.clone();
         let edit_w = (ui.available_width() - 60.0).max(110.0);
-        if ui
-            .add_enabled(
-                !ch.read_only,
-                egui::TextEdit::singleline(&mut name).desired_width(edit_w),
-            )
-            .changed()
+        if tip_text_edit_singleline_enabled(
+            ui,
+            !ch.read_only,
+            &mut name,
+            |te| te.desired_width(edit_w),
+            "Rename segmentation channel",
+        )
+        .changed()
             && !name.trim().is_empty()
         {
             let _ = session
@@ -52,6 +65,14 @@ pub fn show_seg_panel(
                 .rename_seg_channel(ch.id, name.trim());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ch.read_only {
+                with_tooltip(
+                    ui.colored_label(pal.warn, "RO"),
+                    "Read-only packaged segmentation",
+                );
+            } else if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
+                action = Some(SegUiAction::ConfirmRemoveChannel(ch.id));
+            }
             let eye = if ch.visible { Icon::Eye } else { Icon::EyeOff };
             if icon_button(ui, eye, 24.0, ch.visible, true, "Toggle visibility").clicked() {
                 let _ =
@@ -60,15 +81,17 @@ pub fn show_seg_panel(
                         .set_seg_channel_style(ch.id, !ch.visible, ch.opacity);
                 session.mark_all_dirty();
             }
-            if ch.read_only {
-                ui.colored_label(pal.warn, "RO");
-            } else if icon_button(ui, Icon::Trash, 24.0, false, true, "Remove channel").clicked() {
-                let _ = session.delete_seg_channel(ch.id);
-            }
         });
     });
 
-    if ch.read_only && ui.button("Copy to editable...").clicked() {
+    if ch.read_only
+        && tip_button(
+            ui,
+            "Copy to editable...",
+            "Create an editable copy of this read-only segmentation channel",
+        )
+        .clicked()
+    {
         action = Some(SegUiAction::OpenCopyModal(ch.id));
     }
 
@@ -80,6 +103,7 @@ pub fn show_seg_panel(
         0.0..=1.0,
         |v| format!("{:.0}%", v * 100.0),
         false,
+        "Segmentation overlay opacity",
     ) {
         let _ = session
             .annotations_mut()
@@ -92,10 +116,19 @@ pub fn show_seg_panel(
     ui.horizontal(|ui| {
         section_heading(ui, "Labels");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !ch.read_only && ui.small_button("Clear all").clicked() {
+            if !ch.read_only
+                && tip_small_button(
+                    ui,
+                    "Clear all",
+                    "Delete all labels and painted voxels in this channel",
+                )
+                .clicked()
+            {
                 action = Some(SegUiAction::ConfirmClearAll(ch.id));
             }
-            if !ch.read_only && ui.small_button("Add label").clicked() {
+            if !ch.read_only
+                && tip_small_button(ui, "Add label", "Create a new segmentation label").clicked()
+            {
                 let _ = session.annotations_mut().allocate_label(None);
                 session.mark_all_dirty();
             }
@@ -165,12 +198,14 @@ pub fn show_seg_panel(
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let edit_w = (ui.available_width() - 36.0).max(110.0);
-            if ui
-                .add_enabled(
-                    !ch.read_only,
-                    egui::TextEdit::singleline(&mut active_lbl.name).desired_width(edit_w),
-                )
-                .changed()
+            if tip_text_edit_singleline_enabled(
+                ui,
+                !ch.read_only,
+                &mut active_lbl.name,
+                |te| te.desired_width(edit_w),
+                "Rename selected label",
+            )
+            .changed()
             {
                 let _ = session.annotations_mut().update_label(&active_lbl);
             }
@@ -185,13 +220,14 @@ pub fn show_seg_panel(
             }
         });
         if !ch.read_only
-            && ui
-                .add_enabled(
-                    !active_lbl.locked && !playing,
-                    egui::Button::new("Clear label at this timepoint")
-                        .min_size(egui::vec2(ui.available_width(), 24.0)),
-                )
-                .clicked()
+            && tip_button_enabled_min_size(
+                ui,
+                !active_lbl.locked && !playing,
+                "Clear label at this timepoint",
+                egui::vec2(ui.available_width(), 24.0),
+                "Erase all voxels of the selected label at the current timepoint",
+            )
+            .clicked()
         {
             let t = session.state().timepoint;
             let _ = session
@@ -210,31 +246,37 @@ pub fn show_seg_panel(
     let m_w = ((ui.available_width() - (m_cols - 1.0) * 4.0) / m_cols).max(48.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if ui
-            .add_enabled(
-                can_measure,
-                egui::Button::new("Measure").min_size(egui::vec2(m_w, 22.0)),
-            )
-            .clicked()
+        if tip_button_enabled_min_size(
+            ui,
+            can_measure,
+            "Measure",
+            egui::vec2(m_w, 22.0),
+            "Measure the selected segmentation label at this timepoint",
+        )
+        .clicked()
         {
             action = Some(SegUiAction::MeasureLabel);
         }
-        if ui
-            .add_enabled(
-                can_measure,
-                egui::Button::new("Measure All").min_size(egui::vec2(m_w, 22.0)),
-            )
-            .clicked()
+        if tip_button_enabled_min_size(
+            ui,
+            can_measure,
+            "Measure All",
+            egui::vec2(m_w, 22.0),
+            "Measure all labels in this segmentation channel",
+        )
+        .clicked()
         {
             action = Some(SegUiAction::MeasureAllLabels);
         }
         if multi_t
-            && ui
-                .add_enabled(
-                    can_measure,
-                    egui::Button::new("Over T").min_size(egui::vec2(m_w, 22.0)),
-                )
-                .clicked()
+            && tip_button_enabled_min_size(
+                ui,
+                can_measure,
+                "Over T",
+                egui::vec2(m_w, 22.0),
+                "Measure the selected segmentation label across all timepoints",
+            )
+            .clicked()
         {
             action = Some(SegUiAction::MeasureOverT);
         }
@@ -371,6 +413,7 @@ pub fn show_seg_panel(
                     "Brush",
                     active_tool == ActiveTool::Seg(SegToolKind::PaintBrush),
                     sub_w,
+                    "Paint label voxels with a 2D or 3D brush",
                 )
                 .clicked()
                 {
@@ -383,6 +426,7 @@ pub fn show_seg_panel(
                     "Fill",
                     active_tool == ActiveTool::Seg(SegToolKind::PaintFill),
                     sub_w,
+                    "Flood-fill connected voxels by intensity threshold",
                 )
                 .clicked()
                 {
@@ -395,8 +439,8 @@ pub fn show_seg_panel(
                     "Morph",
                     active_tool == ActiveTool::Seg(SegToolKind::ExpandShrink),
                     sub_w,
+                    "Expand / Shrink selected label in 3D",
                 )
-                .on_hover_text("Expand / Shrink")
                 .clicked()
                 {
                     session.dispatch(ViewerCommand::SetActiveTool(ActiveTool::Seg(
@@ -416,6 +460,7 @@ pub fn show_seg_panel(
                     "Brush",
                     active_tool == ActiveTool::Seg(SegToolKind::EraseBrush),
                     sub_w,
+                    "Erase label voxels with a 2D or 3D brush",
                 )
                 .clicked()
                 {
@@ -428,6 +473,7 @@ pub fn show_seg_panel(
                     "Fill",
                     active_tool == ActiveTool::Seg(SegToolKind::EraseFill),
                     sub_w,
+                    "Flood-erase connected label voxels",
                 )
                 .clicked()
                 {

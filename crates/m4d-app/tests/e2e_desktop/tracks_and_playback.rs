@@ -200,7 +200,7 @@ fn playback_forward_reverse_wrap_layout_switch_hidden_stop_keyboard_and_lod_refi
     }
     assert_eq!(seen, vec![0, 1, 2, 3, 0, 1]);
 
-    app.click_exact_text("Forward");
+    app.click_exact_text("Reverse");
     for _ in 0..20 {
         if app.app.session().unwrap().playback().phase() == PlaybackPhase::Advancing {
             break;
@@ -304,20 +304,19 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
         app.settle(30);
 
         let mouse_idle = app.find_exact_text("Mouse").expect("Mouse heading");
-        let fwd_idle = app.find_accessible("Forward").expect("Forward button");
+        let rev_idle = app.find_exact_text("Reverse").expect("Reverse button");
         let slices_idle = app.find_exact_text("Slices").expect("Slices heading");
-        let row1_3d = |a: &E2eApp| -> (egui::Rect, egui::Rect) {
-            let mut hits: Vec<egui::Rect> = a
+        let row1_3d = |a: &E2eApp| -> egui::Rect {
+            let hits: Vec<egui::Rect> = a
                 .last_texts
                 .iter()
                 .filter(|(t, r)| t == "3D" && (r.center().y - slices_idle.center().y).abs() < 16.0)
                 .map(|(_, r)| *r)
                 .collect();
-            hits.sort_by(|a, b| a.left().total_cmp(&b.left()));
-            assert!(hits.len() >= 2, "expected LOD 3D and layout 3D in Row 1");
-            (hits[0], *hits.last().unwrap())
+            assert_eq!(hits.len(), 1, "expected only LOD 3D heading in Row 1");
+            hits[0]
         };
-        let (vol3d_idle, layout3d_idle) = row1_3d(&app);
+        let vol3d_idle = row1_3d(&app);
 
         let assert_stable = |app: &E2eApp, ctx: &str| {
             let joined = app.all_text_joined();
@@ -326,12 +325,9 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
                 "{ctx} ({win_w}x{win_h}): Preparing/Delayed text must never appear in readouts bar"
             );
             let m = app.find_exact_text("Mouse").expect("Mouse");
-            let d = app
-                .find_accessible("Forward")
-                .or_else(|| app.find_accessible("Reverse"))
-                .expect("direction button");
+            let d = app.find_exact_text("Reverse").expect("Reverse button");
             let s = app.find_exact_text("Slices").expect("Slices");
-            let (v, l3d) = row1_3d(app);
+            let v = row1_3d(app);
             assert!(
                 (m.left() - mouse_idle.left()).abs() < 0.5,
                 "{ctx} ({win_w}x{win_h}): Mouse shifted {} -> {}",
@@ -339,10 +335,10 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
                 m.left()
             );
             assert!(
-                (d.left() - fwd_idle.left()).abs() < 0.5
-                    && (d.width() - fwd_idle.width()).abs() < 0.5,
-                "{ctx} ({win_w}x{win_h}): direction button shifted {:?} -> {:?}",
-                fwd_idle,
+                (d.left() - rev_idle.left()).abs() < 0.5
+                    && (d.width() - rev_idle.width()).abs() < 0.5,
+                "{ctx} ({win_w}x{win_h}): Reverse button shifted {:?} -> {:?}",
+                rev_idle,
                 d
             );
             assert!(
@@ -357,20 +353,14 @@ fn playback_top_bar_zero_shift_live_spacebar_cue_and_loading_stability() {
                 vol3d_idle.left(),
                 v.left()
             );
-            assert!(
-                (l3d.left() - layout3d_idle.left()).abs() < 0.5,
-                "{ctx} ({win_w}x{win_h}): layout 3D button shifted {} -> {}",
-                layout3d_idle.left(),
-                l3d.left()
-            );
         };
 
-        app.click_exact_text("Forward");
-        app.step();
-        assert_stable(&app, "after toggling Reverse");
         app.click_exact_text("Reverse");
         app.step();
-        assert_stable(&app, "after toggling Forward");
+        assert_stable(&app, "after toggling Reverse ON");
+        app.click_exact_text("Reverse");
+        app.step();
+        assert_stable(&app, "after toggling Reverse OFF");
 
         app.step_events(
             vec![egui::Event::Key {

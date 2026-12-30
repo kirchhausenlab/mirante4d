@@ -7,6 +7,7 @@ use crate::intensity_window::{
     window_from_contrast,
 };
 use crate::theme::{UiPalette, section_heading, semibold_text};
+use crate::tooltips::{tip_checkbox, tip_drag_value};
 use crate::widgets::{
     DualRangeHandle, clamped_drag_unclamped_type_f64, labeled_slider_f32, labeled_slider_f64_text,
     segmented_button, show_channel_color_popover, show_dual_range_slider_with_overflow,
@@ -111,19 +112,43 @@ fn show_channel_panel_inner(
     let btn_w = ((avail - 8.0) / 3.0).max(48.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if segmented_button(ui, "Auto", false, btn_w).clicked() {
+        if segmented_button(
+            ui,
+            "Auto",
+            false,
+            btn_w,
+            "Auto-adjust intensity window from histogram percentiles",
+        )
+        .clicked()
+        {
             session.auto_contrast(ch);
             app = session.state().channels[ch];
             discard_window_edits = true;
         }
-        if segmented_button(ui, "Invert", app.invert, btn_w).clicked() {
+        if segmented_button(
+            ui,
+            "Invert",
+            app.invert,
+            btn_w,
+            "Invert channel intensity mapping",
+        )
+        .clicked()
+        {
             session.dispatch(ViewerCommand::SetChannelInvert {
                 ch,
                 invert: !app.invert,
             });
             app = session.state().channels[ch];
         }
-        if segmented_button(ui, "Reset", false, btn_w).clicked() {
+        if segmented_button(
+            ui,
+            "Reset",
+            false,
+            btn_w,
+            "Reset channel window to full observed range",
+        )
+        .clicked()
+        {
             session.reset_channel_window(ch);
             app = session.state().channels[ch];
             discard_window_edits = true;
@@ -133,17 +158,20 @@ fn show_channel_panel_inner(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let mut rescale = rescale_sliders;
-        if ui.checkbox(&mut rescale, "Rescale sliders").changed() {
+        if tip_checkbox(
+            ui,
+            &mut rescale,
+            "Rescale sliders",
+            "Map range sliders non-linearly by histogram density",
+        )
+        .changed()
+        {
             session.dispatch(ViewerCommand::SetRescaleSliders(rescale));
             rescale_sliders = session.state().rescale_sliders;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut log_on = log_scale;
-            if ui
-                .checkbox(&mut log_on, "Log scale")
-                .on_hover_text("Histogram log scale")
-                .changed()
-            {
+            if tip_checkbox(ui, &mut log_on, "Log scale", "Histogram log scale").changed() {
                 session.dispatch(ViewerCommand::SetHistogramLogScale(log_on));
             }
         });
@@ -173,6 +201,7 @@ fn show_channel_panel_inner(
             ch_info.source_range,
             drag_speed,
             decimals,
+            "Minimum displayed intensity value",
         );
         let mut hi_ch = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -182,6 +211,7 @@ fn show_channel_panel_inner(
                 ch_info.source_range,
                 drag_speed,
                 decimals,
+                "Maximum displayed intensity value",
             );
         });
         if !discard_window_edits {
@@ -226,6 +256,7 @@ fn show_channel_panel_inner(
             0.0,
             1.0,
             win_overflow,
+            "Adjust minimum and maximum display intensity window",
         ) {
             Some(DualRangeHandle::Low) => Some((
                 DualRangeHandle::Low,
@@ -246,6 +277,7 @@ fn show_channel_panel_inner(
             obs_pkg_lo_f32,
             obs_pkg_hi_f32,
             win_overflow,
+            "Adjust minimum and maximum display intensity window",
         ) {
             Some(DualRangeHandle::Low) => Some((DualRangeHandle::Low, lo_pkg)),
             Some(DualRangeHandle::High) => Some((DualRangeHandle::High, hi_pkg)),
@@ -305,6 +337,7 @@ fn show_channel_panel_inner(
         &mut b_slider,
         -100.0..=100.0,
         false,
+        "Shift display intensity window center",
     ) && let Some([n_lo, n_hi]) = window_from_brightness(
         &ch_info,
         &hist,
@@ -325,7 +358,15 @@ fn show_channel_panel_inner(
         compute_brightness_contrast(&ch_info, &hist, app.window_low, app.window_high, app.invert);
     let mut c_pos = slider_pos_from_contrast(bc.contrast, bc.max_contrast);
     let c_text = format_contrast(bc.contrast);
-    if labeled_slider_f64_text(ui, "Contrast", &c_text, &mut c_pos, 0.0..=1.0, false) {
+    if labeled_slider_f64_text(
+        ui,
+        "Contrast",
+        &c_text,
+        &mut c_pos,
+        0.0..=1.0,
+        false,
+        "Widen or narrow display intensity window",
+    ) {
         if (c_pos - 0.5).abs() < 0.004 {
             c_pos = 0.5;
         }
@@ -354,6 +395,7 @@ fn show_channel_panel_inner(
         0.1..=10.0,
         |v| format!("{v:.2}"),
         true,
+        "Adjust non-linear display gamma curve",
     ) {
         session.dispatch(ViewerCommand::SetChannelGamma { ch, gamma });
         app = session.state().channels[ch];
@@ -367,6 +409,7 @@ fn show_channel_panel_inner(
         0.0..=1.0,
         |v| format!("{:.0}%", v * 100.0),
         false,
+        "Adjust channel blend opacity",
     ) {
         session.dispatch(ViewerCommand::SetChannelOpacity { ch, opacity });
         app = session.state().channels[ch];
@@ -379,12 +422,12 @@ fn show_channel_panel_inner(
     let mode_w = ((ui.available_width() - 8.0) / 3.0).max(52.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (m, lbl) in [
-            (RenderMode::Mip, "MIP"),
-            (RenderMode::Dvr, "DVR"),
-            (RenderMode::Iso, "ISO"),
+        for (m, lbl, tip) in [
+            (RenderMode::Mip, "MIP", "Maximum intensity projection in 3D"),
+            (RenderMode::Dvr, "DVR", "Direct volume rendering in 3D"),
+            (RenderMode::Iso, "ISO", "Shaded isosurface rendering in 3D"),
         ] {
-            if segmented_button(ui, lbl, app.mode == m, mode_w).clicked() {
+            if segmented_button(ui, lbl, app.mode == m, mode_w, tip).clicked() {
                 session.dispatch(ViewerCommand::SetChannelMode { ch, mode: m });
                 app = session.state().channels[ch];
             }
@@ -403,6 +446,7 @@ fn show_channel_panel_inner(
                 0.001..=100.0,
                 |v| format!("{v:.3}"),
                 true,
+                "Adjust direct volume rendering optical density",
             ) {
                 session.dispatch(ViewerCommand::SetChannelDvrDensity { ch, density: dens });
             }
@@ -426,30 +470,36 @@ fn show_channel_panel_inner(
                 });
             });
             ui.horizontal(|ui| {
-                let c1 = ui
-                    .add(
-                        egui::DragValue::new(&mut iso_lo_src)
-                            .range(ch_info.source_range[0]..=ch_info.source_range[1])
+                let c1 = tip_drag_value(
+                    ui,
+                    &mut iso_lo_src,
+                    |dv| {
+                        dv.range(ch_info.source_range[0]..=ch_info.source_range[1])
                             .clamp_existing_to_range(false)
                             .update_while_editing(false)
                             .speed(drag_speed)
                             .min_decimals(decimals)
-                            .max_decimals(decimals),
-                    )
-                    .changed();
+                            .max_decimals(decimals)
+                    },
+                    "Minimum isosurface threshold value",
+                )
+                .changed();
                 let mut c2 = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    c2 = ui
-                        .add(
-                            egui::DragValue::new(&mut iso_hi_src)
-                                .range(ch_info.source_range[0]..=ch_info.source_range[1])
+                    c2 = tip_drag_value(
+                        ui,
+                        &mut iso_hi_src,
+                        |dv| {
+                            dv.range(ch_info.source_range[0]..=ch_info.source_range[1])
                                 .clamp_existing_to_range(false)
                                 .update_while_editing(false)
                                 .speed(drag_speed)
                                 .min_decimals(decimals)
-                                .max_decimals(decimals),
-                        )
-                        .changed();
+                                .max_decimals(decimals)
+                        },
+                        "Maximum isosurface threshold value",
+                    )
+                    .changed();
                 });
                 let next_iso = if c1 && iso_lo_src.is_finite() {
                     Some((iso_lo_src, iso_hi_src.max(iso_lo_src)))
@@ -488,6 +538,7 @@ fn show_channel_panel_inner(
                     0.0,
                     1.0,
                     iso_overflow,
+                    "Adjust isosurface minimum and maximum thresholds",
                 ) {
                     Some(DualRangeHandle::Low) => Some((
                         DualRangeHandle::Low,
@@ -508,6 +559,7 @@ fn show_channel_panel_inner(
                     obs_pkg_lo_f32,
                     obs_pkg_hi_f32,
                     iso_overflow,
+                    "Adjust isosurface minimum and maximum thresholds",
                 ) {
                     Some(DualRangeHandle::Low) => Some((DualRangeHandle::Low, iso_lo_pkg)),
                     Some(DualRangeHandle::High) => Some((DualRangeHandle::High, iso_hi_pkg)),

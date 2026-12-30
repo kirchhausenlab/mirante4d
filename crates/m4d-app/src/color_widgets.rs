@@ -1,7 +1,8 @@
 use crate::theme::UiPalette;
+use crate::tooltips::{InteractiveSense, tip_allocate_interactive, tip_drag_value, with_tooltip};
 use crate::widgets::segmented_button;
 use egui::{
-    Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, epaint::Vertex,
+    Color32, CornerRadius, Mesh, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, epaint::Vertex,
 };
 use m4d_render::{Colormap, sample_colormap_srgb};
 
@@ -164,29 +165,38 @@ pub fn show_color_swatch_popover(
 ) -> bool {
     let pal = UiPalette::from_visuals(ui.visuals());
     let eff_enabled = enabled && ui.is_enabled();
-    let sense = if eff_enabled {
-        Sense::click()
+    let kind = if eff_enabled {
+        InteractiveSense::Click
     } else {
-        Sense::hover()
+        InteractiveSense::Hover
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 20.0), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, eff_enabled, "Color"));
-    if ui.is_rect_visible(rect) {
-        let border = if eff_enabled && resp.hovered() {
-            pal.indicator
-        } else {
-            pal.border_strong
-        };
-        paint_channel_swatch(
-            ui.painter(),
-            rect,
-            3.0,
-            *rgb,
-            Colormap::Tint,
-            Stroke::new(1.0, border),
-        );
-    }
-    let resp = resp.on_hover_text("Change color");
+    let ((), resp) = tip_allocate_interactive(
+        ui,
+        Vec2::new(26.0, 20.0),
+        kind,
+        "Change color",
+        |ui, rect, resp| {
+            if ui.is_rect_visible(rect) {
+                let border = if eff_enabled && resp.hovered() {
+                    pal.indicator
+                } else {
+                    pal.border_strong
+                };
+                paint_channel_swatch(
+                    ui.painter(),
+                    rect,
+                    3.0,
+                    *rgb,
+                    Colormap::Tint,
+                    Stroke::new(1.0, border),
+                );
+            }
+            (
+                (),
+                egui::WidgetInfo::labeled(egui::Role::Button, eff_enabled, "Color"),
+            )
+        },
+    );
     let popup_id = ui.make_persistent_id(id_salt);
     if !eff_enabled {
         egui::Popup::close_id(ui.ctx(), popup_id);
@@ -214,29 +224,38 @@ pub fn show_channel_color_popover(
 ) -> (bool, bool) {
     let pal = UiPalette::from_visuals(ui.visuals());
     let eff_enabled = enabled && ui.is_enabled();
-    let sense = if eff_enabled {
-        Sense::click()
+    let kind = if eff_enabled {
+        InteractiveSense::Click
     } else {
-        Sense::hover()
+        InteractiveSense::Hover
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 20.0), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, eff_enabled, "Color"));
-    if ui.is_rect_visible(rect) {
-        let border = if eff_enabled && resp.hovered() {
-            pal.indicator
-        } else {
-            pal.border_strong
-        };
-        paint_channel_swatch(
-            ui.painter(),
-            rect,
-            3.0,
-            *rgb,
-            *colormap,
-            Stroke::new(1.0, border),
-        );
-    }
-    let resp = resp.on_hover_text("Change color or colormap");
+    let ((), resp) = tip_allocate_interactive(
+        ui,
+        Vec2::new(26.0, 20.0),
+        kind,
+        "Change color or colormap",
+        |ui, rect, resp| {
+            if ui.is_rect_visible(rect) {
+                let border = if eff_enabled && resp.hovered() {
+                    pal.indicator
+                } else {
+                    pal.border_strong
+                };
+                paint_channel_swatch(
+                    ui.painter(),
+                    rect,
+                    3.0,
+                    *rgb,
+                    *colormap,
+                    Stroke::new(1.0, border),
+                );
+            }
+            (
+                (),
+                egui::WidgetInfo::labeled(egui::Role::Button, eff_enabled, "Color"),
+            )
+        },
+    );
     let popup_id = ui.make_persistent_id(id_salt);
     let tab_key = popup_id.with("tab");
     if !eff_enabled {
@@ -269,15 +288,29 @@ pub fn show_channel_color_popover(
             let half_w = (222.0 - 4.0) * 0.5;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if segmented_button(ui, "Tint", tab == ChannelColorTab::Tint, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Tint",
+                    tab == ChannelColorTab::Tint,
+                    half_w,
+                    "Colorize channel with a single tint color",
+                )
+                .clicked()
+                {
                     tab = ChannelColorTab::Tint;
                     if *colormap != Colormap::Tint {
                         *colormap = Colormap::Tint;
                         cmap_changed = true;
                     }
                 }
-                if segmented_button(ui, "Colormap", tab == ChannelColorTab::Colormap, half_w)
-                    .clicked()
+                if segmented_button(
+                    ui,
+                    "Colormap",
+                    tab == ChannelColorTab::Colormap,
+                    half_w,
+                    "Colorize channel with a gradient colormap",
+                )
+                .clicked()
                 {
                     tab = ChannelColorTab::Colormap;
                 }
@@ -300,21 +333,39 @@ pub fn show_channel_color_popover(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for cmap in Colormap::GRADIENT_MAPS {
-                            let (sq, sq_resp) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                            sq_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, true, cmap.name())
-                            });
                             let selected = *colormap == cmap;
-                            let stroke = if selected {
-                                Stroke::new(2.0, pal.text_primary)
-                            } else if sq_resp.hovered() {
-                                Stroke::new(1.5, pal.indicator)
-                            } else {
-                                Stroke::new(1.0, pal.border_strong)
-                            };
-                            paint_channel_swatch(ui.painter(), sq, 3.0, [1.0; 3], cmap, stroke);
-                            if sq_resp.on_hover_text(cmap.name()).clicked() {
+                            let ((), sq_resp) = tip_allocate_interactive(
+                                ui,
+                                Vec2::splat(26.0),
+                                InteractiveSense::Click,
+                                cmap.name(),
+                                |ui, sq, sq_resp| {
+                                    let stroke = if selected {
+                                        Stroke::new(2.0, pal.text_primary)
+                                    } else if sq_resp.hovered() {
+                                        Stroke::new(1.5, pal.indicator)
+                                    } else {
+                                        Stroke::new(1.0, pal.border_strong)
+                                    };
+                                    paint_channel_swatch(
+                                        ui.painter(),
+                                        sq,
+                                        3.0,
+                                        [1.0; 3],
+                                        cmap,
+                                        stroke,
+                                    );
+                                    (
+                                        (),
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            true,
+                                            cmap.name(),
+                                        ),
+                                    )
+                                },
+                            );
+                            if sq_resp.clicked() {
                                 *colormap = cmap;
                                 cmap_changed = true;
                             }
@@ -337,24 +388,38 @@ pub fn show_hsv_color_picker(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> bool {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (name, preset) in COLOR_PRESETS {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
             let selected = (rgb[0] - preset[0]).abs()
                 + (rgb[1] - preset[1]).abs()
                 + (rgb[2] - preset[2]).abs()
                 < 0.08;
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(3), srgb_to_color32(preset));
-            let stroke = if selected {
-                Stroke::new(2.0, pal.text_primary)
-            } else if resp.hovered() {
-                Stroke::new(1.5, pal.indicator)
-            } else {
-                Stroke::new(1.0, pal.border_strong)
-            };
-            ui.painter()
-                .rect_stroke(rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
-            if resp.on_hover_text(name).clicked() {
+            let ((), resp) = tip_allocate_interactive(
+                ui,
+                Vec2::splat(26.0),
+                InteractiveSense::Click,
+                name,
+                |ui, rect, resp| {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(3), srgb_to_color32(preset));
+                    let stroke = if selected {
+                        Stroke::new(2.0, pal.text_primary)
+                    } else if resp.hovered() {
+                        Stroke::new(1.5, pal.indicator)
+                    } else {
+                        Stroke::new(1.0, pal.border_strong)
+                    };
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(3),
+                        stroke,
+                        StrokeKind::Inside,
+                    );
+                    (
+                        (),
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, name),
+                    )
+                },
+            );
+            if resp.clicked() {
                 *rgb = preset;
                 changed = true;
             }
@@ -366,87 +431,109 @@ pub fn show_hsv_color_picker(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> bool {
     let v_eff = v.max(0.95);
     ui.horizontal(|ui| {
         let wheel_size = 112.0;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(wheel_size), Sense::click_and_drag());
-        let center = rect.center();
-        let radius = wheel_size * 0.46;
-        let painter = ui.painter();
+        let (wheel_changed, _) = tip_allocate_interactive(
+            ui,
+            Vec2::splat(wheel_size),
+            InteractiveSense::ClickAndDrag,
+            "Drag on color wheel to choose hue and saturation",
+            |ui, rect, resp| {
+                let center = rect.center();
+                let radius = wheel_size * 0.46;
+                let painter = ui.painter();
+                let mut local_changed = false;
 
-        let segs = 48;
-        let rings = 10;
-        for r_i in 0..rings {
-            let r0 = radius * (r_i as f32 / rings as f32);
-            let r1 = radius * ((r_i + 1) as f32 / rings as f32);
-            let sat_mid = (r_i as f32 + 0.5) / rings as f32;
-            for i in 0..segs {
-                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                let hue_deg = ((i as f32 + 0.5) / segs as f32) * 360.0;
-                let col = srgb_to_color32(hsv_to_rgb(hue_deg, sat_mid, 1.0));
-                let pts = vec![
-                    Pos2::new(center.x + a0.cos() * r0, center.y + a0.sin() * r0),
-                    Pos2::new(center.x + a0.cos() * r1, center.y + a0.sin() * r1),
-                    Pos2::new(center.x + a1.cos() * r1, center.y + a1.sin() * r1),
-                    Pos2::new(center.x + a1.cos() * r0, center.y + a1.sin() * r0),
-                ];
-                painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
-            }
-        }
-        painter.circle_stroke(center, radius, Stroke::new(1.0, pal.border_strong));
+                let segs = 48;
+                let rings = 10;
+                for r_i in 0..rings {
+                    let r0 = radius * (r_i as f32 / rings as f32);
+                    let r1 = radius * ((r_i + 1) as f32 / rings as f32);
+                    let sat_mid = (r_i as f32 + 0.5) / rings as f32;
+                    for i in 0..segs {
+                        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                        let hue_deg = ((i as f32 + 0.5) / segs as f32) * 360.0;
+                        let col = srgb_to_color32(hsv_to_rgb(hue_deg, sat_mid, 1.0));
+                        let pts = vec![
+                            Pos2::new(center.x + a0.cos() * r0, center.y + a0.sin() * r0),
+                            Pos2::new(center.x + a0.cos() * r1, center.y + a0.sin() * r1),
+                            Pos2::new(center.x + a1.cos() * r1, center.y + a1.sin() * r1),
+                            Pos2::new(center.x + a1.cos() * r0, center.y + a1.sin() * r0),
+                        ];
+                        painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+                    }
+                }
+                painter.circle_stroke(center, radius, Stroke::new(1.0, pal.border_strong));
 
-        if (resp.clicked() || resp.dragged())
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let d = pos - center;
-            let dist = d.length();
-            h = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
-            s = (dist / radius).clamp(0.0, 1.0);
-            *rgb = hsv_to_rgb(h, s, v_eff);
-            changed = true;
-        }
+                if (resp.clicked() || resp.dragged())
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let d = pos - center;
+                    let dist = d.length();
+                    h = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                    s = (dist / radius).clamp(0.0, 1.0);
+                    *rgb = hsv_to_rgb(h, s, v_eff);
+                    local_changed = true;
+                    resp.mark_changed();
+                }
 
-        let ang = h.to_radians();
-        let handle = Pos2::new(
-            center.x + ang.cos() * s * radius,
-            center.y + ang.sin() * s * radius,
+                let ang = h.to_radians();
+                let handle = Pos2::new(
+                    center.x + ang.cos() * s * radius,
+                    center.y + ang.sin() * s * radius,
+                );
+                painter.circle_filled(handle, 5.0, srgb_to_color32(*rgb));
+                painter.circle_stroke(handle, 5.0, Stroke::new(1.5, Color32::WHITE));
+                painter.circle_stroke(handle, 6.2, Stroke::new(1.0, Color32::BLACK));
+                (
+                    local_changed,
+                    egui::WidgetInfo::labeled(egui::Role::Slider, true, "Color wheel"),
+                )
+            },
         );
-        painter.circle_filled(handle, 5.0, srgb_to_color32(*rgb));
-        painter.circle_stroke(handle, 5.0, Stroke::new(1.5, Color32::WHITE));
-        painter.circle_stroke(handle, 6.2, Stroke::new(1.0, Color32::BLACK));
+        changed |= wheel_changed;
 
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add_sized([14.0, 22.0], egui::Label::new("H"));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut h)
-                            .range(0.0..=360.0)
+                let h_tip = "Hue angle in degrees (0–360)";
+                with_tooltip(ui.add_sized([14.0, 22.0], egui::Label::new("H")), h_tip);
+                if tip_drag_value(
+                    ui,
+                    &mut h,
+                    |dv| {
+                        dv.range(0.0..=360.0)
                             .speed(1.0)
                             .fixed_decimals(0)
                             .suffix("°")
                             .min_size(Vec2::new(72.0, 22.0))
-                            .clip_text(true),
-                    )
-                    .changed()
+                            .clip_text(true)
+                    },
+                    h_tip,
+                )
+                .changed()
                 {
                     *rgb = hsv_to_rgb(h, s, v_eff);
                     changed = true;
                 }
             });
             ui.horizontal(|ui| {
-                ui.add_sized([14.0, 22.0], egui::Label::new("S"));
+                let s_tip = "Color saturation percentage (0–100%)";
+                with_tooltip(ui.add_sized([14.0, 22.0], egui::Label::new("S")), s_tip);
                 let mut s_pct = s * 100.0;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut s_pct)
-                            .range(0.0..=100.0)
+                if tip_drag_value(
+                    ui,
+                    &mut s_pct,
+                    |dv| {
+                        dv.range(0.0..=100.0)
                             .speed(1.0)
                             .fixed_decimals(0)
                             .suffix("%")
                             .min_size(Vec2::new(72.0, 22.0))
-                            .clip_text(true),
-                    )
-                    .changed()
+                            .clip_text(true)
+                    },
+                    s_tip,
+                )
+                .changed()
                 {
                     s = s_pct / 100.0;
                     *rgb = hsv_to_rgb(h, s, v_eff);

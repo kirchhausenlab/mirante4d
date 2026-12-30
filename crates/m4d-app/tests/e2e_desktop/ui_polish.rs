@@ -181,7 +181,10 @@ fn button_and_combobox_hover_highlights_with_default_arrow_cursor() {
             .find_exact_text("Invert")
             .expect("Invert button")
             .expand(6.0);
-        let xy_r = app.find_exact_text("XY").expect("XY button").expand(4.0);
+        let roi_line_r = app
+            .find_accessible("Line ROI (Ctrl+Left)")
+            .expect("Line ROI button")
+            .expand(2.0);
         let reset_view_r = app
             .find_exact_text("Reset View")
             .expect("Reset View button")
@@ -189,7 +192,7 @@ fn button_and_combobox_hover_highlights_with_default_arrow_cursor() {
 
         assert_hover_changes_pixels(&mut app, auto_r, "Auto");
         assert_hover_changes_pixels(&mut app, inv_r, "selected Invert");
-        assert_hover_changes_pixels(&mut app, xy_r, "top-bar XY");
+        assert_hover_changes_pixels(&mut app, roi_line_r, "top-bar Line ROI");
         assert_hover_changes_pixels(&mut app, reset_view_r, "Reset View");
 
         app.click_exact_text("Render");
@@ -528,18 +531,18 @@ fn render_settings_reorganization_and_iso_ambient_zero_default() {
     assert!(app.find_exact_text("3D background").is_some());
     assert!(app.find_exact_text("3D projection").is_some());
     assert!(app.find_exact_text("Clipping").is_some());
-    assert!(app.find_exact_text("Slice filtering").is_none());
-    assert!(app.find_exact_text("3D filtering").is_none());
+    assert!(app.find_exact_text("2D interpolation").is_none());
+    assert!(app.find_exact_text("3D interpolation").is_none());
     assert!(app.find_exact_text("Performance").is_none());
     assert!(app.find_exact_text("ISO lighting").is_none());
 
     app.click_exact_text("Settings");
     app.step();
-    assert!(app.find_exact_text("Slice filtering").is_some());
-    assert!(app.find_exact_text("3D filtering").is_some());
+    assert!(app.find_exact_text("2D interpolation").is_some());
+    assert!(app.find_exact_text("3D interpolation").is_some());
     assert!(app.find_exact_text("Performance").is_some());
     assert!(app.find_exact_text("Playback").is_some());
-    assert!(app.find_exact_text("FPS cap").is_some());
+    assert!(app.find_exact_text("Maximum FPS").is_some());
     assert!(app.find_exact_text("Quality").is_some());
     assert!(app.find_exact_text("ISO lighting").is_some());
     assert!(app.find_exact_text("3D background").is_none());
@@ -579,15 +582,15 @@ fn render_settings_reorganization_and_iso_ambient_zero_default() {
     let mut vr_render = VrMenuTab::Render;
     let render_texts = collect_vr_tab(&mut vr_render, session);
     assert!(render_texts.iter().any(|t| t == "Clipping"));
-    assert!(!render_texts.iter().any(|t| t == "Slice filtering"));
+    assert!(!render_texts.iter().any(|t| t == "2D interpolation"));
     assert!(!render_texts.iter().any(|t| t == "Performance"));
     assert!(!render_texts.iter().any(|t| t == "ISO lighting"));
     assert!(!render_texts.iter().any(|t| t == "3D background"));
 
     let mut vr_settings = VrMenuTab::Settings;
     let settings_texts = collect_vr_tab(&mut vr_settings, session);
-    assert!(settings_texts.iter().any(|t| t == "Slice filtering"));
-    assert!(settings_texts.iter().any(|t| t == "3D filtering"));
+    assert!(settings_texts.iter().any(|t| t == "2D interpolation"));
+    assert!(settings_texts.iter().any(|t| t == "3D interpolation"));
     assert!(settings_texts.iter().any(|t| t == "Performance"));
     assert!(settings_texts.iter().any(|t| t == "ISO lighting"));
     assert!(!settings_texts.iter().any(|t| t == "3D background"));

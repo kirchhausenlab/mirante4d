@@ -2,6 +2,7 @@ use crate::app::AppUi;
 use crate::dialogs::DialogResult;
 use crate::tabs::{PendingTabOp, TabConfirmModal, TabConfirmReason, TabContent, canonical_or_raw};
 use crate::theme::{UiPalette, semibold_text};
+use crate::tooltips::{tip_button, tip_button_enabled, tip_checkbox, tip_text_edit_singleline};
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use egui::RichText;
 use m4d_format::{
@@ -190,7 +191,7 @@ impl AppUi {
                         );
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if tip_button(ui, "Cancel", "Cancel saving dataset").clicked() {
                         cancel_clicked = true;
                     }
                 });
@@ -241,12 +242,19 @@ impl AppUi {
                 let placeholder = modal.placeholder_package_file_name();
                 ui.horizontal(|ui| {
                     ui.label("Package name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut modal.package_file_name)
-                            .hint_text(&placeholder)
-                            .desired_width(220.0),
+                    tip_text_edit_singleline(
+                        ui,
+                        &mut modal.package_file_name,
+                        |te| te.hint_text(&placeholder).desired_width(220.0),
+                        "Output .m4d package directory name",
                     );
-                    if ui.button("Choose directory...").clicked() {
+                    if tip_button(
+                        ui,
+                        "Choose directory...",
+                        "Browse for the parent directory for the saved dataset",
+                    )
+                    .clicked()
+                    {
                         act = Some(SaveModalAction::PickDir);
                     }
                 });
@@ -273,12 +281,13 @@ impl AppUi {
                         );
                     } else if exists {
                         let mut confirmed = modal.is_overwrite_confirmed(p);
-                        if ui
-                            .checkbox(
-                                &mut confirmed,
-                                format!("Confirm destructive overwrite of {}", p.display()),
-                            )
-                            .changed()
+                        if tip_checkbox(
+                            ui,
+                            &mut confirmed,
+                            format!("Confirm destructive overwrite of {}", p.display()),
+                            "Confirm replacing the existing .m4d package at this path",
+                        )
+                        .changed()
                         {
                             modal.set_overwrite_confirmed(p, confirmed);
                         }
@@ -300,17 +309,21 @@ impl AppUi {
                     && resolved.as_ref().is_some_and(|p| {
                         !dest_open_in_tab && (!exists || modal.is_overwrite_confirmed(p))
                     });
-                let save_lbl = if exists { "Overwrite & Save" } else { "Save" };
+                let (save_lbl, save_tip) = if exists {
+                    (
+                        "Overwrite & Save",
+                        "Overwrite the existing package and save this dataset",
+                    )
+                } else {
+                    ("Save", "Save this temporary dataset to disk")
+                };
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(can_save, egui::Button::new(save_lbl))
-                        .clicked()
-                    {
+                    if tip_button_enabled(ui, can_save, save_lbl, save_tip).clicked() {
                         act = Some(SaveModalAction::ConfirmSave);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if tip_button(ui, "Cancel", "Cancel saving dataset").clicked() {
                         act = Some(SaveModalAction::Cancel);
                     }
                 });

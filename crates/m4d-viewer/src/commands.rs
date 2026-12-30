@@ -148,7 +148,6 @@ pub enum ViewerCommand {
     SetShowBoundingBox(bool),
     SetShowClippingBox(bool),
     SetShowAxes(bool),
-    SetShowCrosshairs(bool),
     SetShowSlicePlanes3D(bool),
     SetShowScaleBar(bool),
     SetShowHoverAid(bool),

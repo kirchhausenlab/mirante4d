@@ -1,5 +1,8 @@
 use crate::theme::{UiPalette, semibold_text};
-use crate::widgets::{emphasized_button, labeled_row, labeled_slider_u32, segmented_button};
+use crate::tooltips::{
+    allocate_hover_exact_size, tip_button_min_size, tip_checkbox, tip_checkbox_enabled,
+};
+use crate::widgets::{emphasized_button, labeled_row_tip, labeled_slider_u32, segmented_button};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use m4d_video_enc::EncoderBackendKind;
 use m4d_vr::{FoveationMode, VrCompression, VrPreferences, VrSessionState, VrStatus};
@@ -21,18 +24,36 @@ pub(crate) fn draw_vr_stream_settings(
     let fov_w = if compact { 72.0 } else { 80.0 };
     let eye_w = if compact { 50.0 } else { 56.0 };
 
-    labeled_row(ui, "Passthrough", |ui| {
-        ui.add_enabled(ar_enabled, egui::Checkbox::new(&mut prefs.passthrough, ""));
+    let pass_tip = "Enable augmented-reality passthrough when supported by the headset";
+    labeled_row_tip(ui, "Passthrough", pass_tip, |ui| {
+        tip_checkbox_enabled(ui, ar_enabled, &mut prefs.passthrough, "", pass_tip);
     });
-    labeled_row(ui, "Compression", |ui| {
+    let comp_tip = "Video compression codec used to stream frames to the headset";
+    labeled_row_tip(ui, "Compression", comp_tip, |ui| {
         ui.horizontal(|ui| {
-            for (mode, lbl) in [
-                (VrCompression::AutoHardware, "Auto"),
-                (VrCompression::H264, "H.264"),
-                (VrCompression::Hevc, "HEVC"),
-                (VrCompression::LosslessZstd, "Lossless"),
+            for (mode, lbl, tip) in [
+                (
+                    VrCompression::AutoHardware,
+                    "Auto",
+                    "Automatically select the best hardware video encoder",
+                ),
+                (
+                    VrCompression::H264,
+                    "H.264",
+                    "Stream using H.264 video encoding",
+                ),
+                (
+                    VrCompression::Hevc,
+                    "HEVC",
+                    "Stream using HEVC (H.265) video encoding",
+                ),
+                (
+                    VrCompression::LosslessZstd,
+                    "Lossless",
+                    "Stream lossless Zstd-compressed frames",
+                ),
             ] {
-                if segmented_button(ui, lbl, prefs.compression == mode, comp_w).clicked() {
+                if segmented_button(ui, lbl, prefs.compression == mode, comp_w, tip).clicked() {
                     prefs.compression = mode;
                 }
             }
@@ -41,37 +62,63 @@ pub(crate) fn draw_vr_stream_settings(
     let bitrate_enabled = prefs.compression != VrCompression::LosslessZstd;
     ui.add_enabled_ui(bitrate_enabled, |ui| {
         let mut mbps = prefs.bitrate_mbps.clamp(8, 120);
-        if labeled_slider_u32(ui, "Bitrate", &mut mbps, 8..=120, |v| format!("{v} Mbps")) {
+        if labeled_slider_u32(
+            ui,
+            "Bitrate",
+            &mut mbps,
+            8..=120,
+            |v| format!("{v} Mbps"),
+            "Target VR video stream bitrate in megabits per second",
+        ) {
             prefs.bitrate_mbps = mbps;
         }
     });
-    labeled_row(ui, "Foveation", |ui| {
+    let fov_tip = "Foveated rendering lowers peripheral resolution to boost VR frame rate";
+    labeled_row_tip(ui, "Foveation", fov_tip, |ui| {
         ui.horizontal(|ui| {
             if segmented_button(
                 ui,
                 "Strong",
                 prefs.foveation == FoveationMode::Strong,
                 fov_w,
+                "Enable strong foveated rendering",
             )
             .clicked()
             {
                 prefs.foveation = FoveationMode::Strong;
             }
-            if segmented_button(ui, "Off", prefs.foveation == FoveationMode::Off, fov_w).clicked() {
+            if segmented_button(
+                ui,
+                "Off",
+                prefs.foveation == FoveationMode::Off,
+                fov_w,
+                "Disable foveated rendering",
+            )
+            .clicked()
+            {
                 prefs.foveation = FoveationMode::Off;
             }
         });
     });
-    labeled_row(ui, "Eye size", |ui| {
+    let eye_tip = "Per-eye render resolution in pixels";
+    labeled_row_tip(ui, "Eye size", eye_tip, |ui| {
         ui.horizontal(|ui| {
             for sz in [768u32, 1024, 1280, 1536] {
-                if segmented_button(ui, &format!("{sz}"), prefs.eye_size == sz, eye_w).clicked() {
+                let tip = format!("Render each eye at {sz}×{sz} pixels");
+                if segmented_button(ui, &format!("{sz}"), prefs.eye_size == sz, eye_w, &tip)
+                    .clicked()
+                {
                     prefs.eye_size = sz;
                 }
             }
         });
     });
-    ui.checkbox(&mut prefs.interactive_scale, "75% scale while moving");
+    tip_checkbox(
+        ui,
+        &mut prefs.interactive_scale,
+        "75% scale while moving",
+        "Temporarily reduce VR render resolution to 75% during rapid headset motion",
+    );
 }
 
 pub fn draw_vr_desktop_screen(
@@ -181,12 +228,13 @@ pub fn draw_vr_desktop_screen(
                                     ui.add_space(14.0);
                                     ui.vertical_centered(|ui| {
                                         if is_fault
-                                            && ui
-                                                .add(
-                                                    egui::Button::new(semibold_text("Retry", 13.5))
-                                                        .min_size(Vec2::new(200.0, 32.0)),
-                                                )
-                                                .clicked()
+                                            && tip_button_min_size(
+                                                ui,
+                                                semibold_text("Retry", 13.5),
+                                                Vec2::new(200.0, 32.0),
+                                                "Retry starting the VR streaming session",
+                                            )
+                                            .clicked()
                                         {
                                             action = VrDesktopAction::RetryFault;
                                         }
@@ -197,6 +245,7 @@ pub fn draw_vr_desktop_screen(
                                             ui,
                                             semibold_text("Return to desktop", 13.5),
                                             Vec2::new(200.0, 34.0),
+                                            "Stop VR session and return to desktop view",
                                         )
                                         .clicked()
                                         {
@@ -222,7 +271,7 @@ fn draw_qr_matrix(ui: &mut egui::Ui, matrix: &[Vec<bool>], size_px: f32) {
     }
     let quiet = 2usize;
     let total = n + quiet * 2;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size_px), egui::Sense::hover());
+    let (rect, _) = allocate_hover_exact_size(ui, Vec2::splat(size_px));
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, Color32::WHITE);
     let cell = size_px / (total as f32);

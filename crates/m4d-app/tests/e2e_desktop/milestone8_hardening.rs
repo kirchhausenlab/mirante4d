@@ -372,7 +372,7 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir() {
+fn settings_tab_persists_hover_marker_and_default_filtering_in_isolated_config_dir() {
     use m4d_app::AppConfig;
     use m4d_render::Filtering;
     const CHILD_ENV: &str = "M4D_TEST_CFG_PERSIST_CHILD";
@@ -380,7 +380,7 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
         let cfg_home = tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("milestone8_hardening::render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir")
+            .arg("milestone8_hardening::settings_tab_persists_hover_marker_and_default_filtering_in_isolated_config_dir")
             .env(CHILD_ENV, "1")
             .env("XDG_CONFIG_HOME", cfg_home.path())
             .status()
@@ -390,7 +390,7 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
             &std::fs::read(cfg_home.path().join("mirante4d").join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert!(!saved.show_crosshairs);
+        assert!(!saved.show_hover_aid);
         assert_eq!(saved.default_filtering, Filtering::Nearest);
         return;
     }
@@ -400,22 +400,24 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
     app.open_package(&fx.multi_2lod);
     app.click_exact_text("Render");
     app.step();
-    assert!(app.app.config.show_crosshairs);
-    assert_eq!(app.app.config.default_filtering, Filtering::Trilinear);
-
-    app.click_exact_text("Slice crosshairs");
-    app.step();
-    assert!(!app.app.config.show_crosshairs);
+    assert!(app.find_exact_text("Slice crosshairs").is_none());
 
     app.click_exact_text("Settings");
     app.step();
-    let vol_filt_row = app.find_exact_text("3D filtering").unwrap();
+    assert!(app.app.config.show_hover_aid);
+    assert_eq!(app.app.config.default_filtering, Filtering::Trilinear);
+
+    app.click_exact_text("Show hover marker");
+    app.step();
+    assert!(!app.app.config.show_hover_aid);
+
+    let vol_filt_row = app.find_exact_text("3D interpolation").unwrap();
     let combo_rect = app
         .last_texts
         .iter()
         .find(|(t, r)| t == "Trilinear" && (r.center().y - vol_filt_row.center().y).abs() < 12.0)
         .map(|(_, r)| *r)
-        .expect("3D filtering combo text");
+        .expect("3D interpolation combo text");
     app.click_pos(combo_rect.center());
     app.step();
     let nearest_rect = app
@@ -423,12 +425,12 @@ fn render_tab_persists_crosshairs_and_default_filtering_in_isolated_config_dir()
         .iter()
         .rfind(|(t, r)| t == "Nearest" && r.center().y > vol_filt_row.center().y)
         .map(|(_, r)| *r)
-        .expect("3D filtering Nearest popup option");
+        .expect("3D interpolation Nearest popup option");
     app.click_pos(nearest_rect.center());
     app.step();
     assert_eq!(app.app.config.default_filtering, Filtering::Nearest);
     let loaded = AppConfig::load();
-    assert!(!loaded.show_crosshairs);
+    assert!(!loaded.show_hover_aid);
     assert_eq!(loaded.default_filtering, Filtering::Nearest);
 }
 

@@ -79,30 +79,28 @@ fn viewer_tabs_always_visible_plus_alignment_global_controls_esc_and_drag_reorde
         "+ button must sit immediately after last tab: tab_close={close_new_tab:?} plus={plus:?}"
     );
 
+    assert!(app.find_accessible("System & app resources").is_none());
+    assert!(app.find_accessible("Memory settings").is_none());
     let res = app
-        .find_accessible("System & app resources")
-        .expect("resources button");
-    let mem = app
-        .find_accessible("Memory settings")
-        .expect("memory settings button");
+        .find_accessible("System resources")
+        .expect("system resources button");
     let theme = app
         .find_accessible("Switch to light theme")
         .expect("theme toggle button");
     assert!(
         plus.right() < res.left()
-            && res.right() < mem.left()
-            && mem.right() < theme.left()
+            && res.right() < theme.left()
             && theme.right() <= 1280.0
             && 1280.0 - theme.right() < 24.0,
-        "global controls must sit right-aligned in Viewer Tabs bar: plus={plus:?} res={res:?} mem={mem:?} theme={theme:?}"
+        "global controls must sit right-aligned in Viewer Tabs bar: plus={plus:?} res={res:?} theme={theme:?}"
     );
     assert_eq!(
         app.last_accessible
             .iter()
-            .filter(|(l, _)| l == "Memory settings")
+            .filter(|(l, _)| l == "System resources")
             .count(),
         1,
-        "Memory settings button must not be duplicated on Start page"
+        "System resources button must not be duplicated on Start page"
     );
 
     app.click_accessible("Switch to light theme");
@@ -285,18 +283,18 @@ fn viewer_tabs_always_visible_plus_alignment_global_controls_esc_and_drag_reorde
         "Esc canceling tab drag must not dismiss Active ROI"
     );
 
-    app.click_accessible("Memory settings");
+    app.click_accessible("System resources");
     app.step();
-    assert!(app.find_exact_text("Memory").is_some());
+    assert!(app.find_exact_text("System resources").is_some());
     assert!(app.app.telemetry_active());
     app.key_tap(Key::Escape, Modifiers::NONE);
     app.step();
-    assert!(app.find_exact_text("Memory").is_none());
+    assert!(app.find_exact_text("System resources").is_none());
     assert!(!app.app.telemetry_active());
     assert_eq!(
         app.app.session().unwrap().state().active_tool,
         ActiveTool::Roi(RoiToolKind::Box),
-        "Esc closing Memory settings popover must not leak to viewer handle_keyboard"
+        "Esc closing System resources popover must not leak to viewer handle_keyboard"
     );
     assert!(
         app.app
@@ -305,7 +303,7 @@ fn viewer_tabs_always_visible_plus_alignment_global_controls_esc_and_drag_reorde
             .annotations()
             .active_roi()
             .is_some(),
-        "Esc closing Memory settings popover must not dismiss Active ROI"
+        "Esc closing System resources popover must not dismiss Active ROI"
     );
 }
 
@@ -318,7 +316,7 @@ fn channel_tabs_hover_scroll_fixed_widths_dirty_star_popup_close_and_auto_reveal
     let r488_base = app.find_accessible("488").expect("488 tab");
     let r560_base = app.find_accessible("560").expect("560 tab");
 
-    for i in 0..7 {
+    for i in 0..10 {
         app.app
             .session_mut()
             .unwrap()
@@ -423,7 +421,7 @@ fn channel_tabs_hover_scroll_fixed_widths_dirty_star_popup_close_and_auto_reveal
     let r488_off = app.find_accessible("488").unwrap();
     assert!(r488_off.right() < scroll_l.right());
 
-    app.click_accessible("Seg 7");
+    app.click_accessible("Seg 10");
     app.step();
     app.key_tap(Key::Num1, Modifiers::NONE);
     app.step();
@@ -467,72 +465,76 @@ fn reserved_lod_space_across_layout_switches() {
     let slices_4p = app.find_exact_text("Slices").expect("Slices in 4-panel");
     let row_y = slices_4p.center().y;
     let hits_4p = row1_3d_rects(&app, row_y);
-    assert_eq!(hits_4p.len(), 2);
+    assert_eq!(
+        hits_4p.len(),
+        1,
+        "Row 1 must only show LOD 3D heading without 3D layout button: {hits_4p:?}"
+    );
     let vol3d_lod_4p = hits_4p[0];
-    let layout3d_4p = hits_4p[1];
-    let xy_4p = app.find_exact_text("XY").unwrap();
-    let xz_4p = app.find_exact_text("XZ").unwrap();
-    let yz_4p = app.find_exact_text("YZ").unwrap();
+    assert!(
+        app.last_texts
+            .iter()
+            .all(|(t, r)| (r.center().y - row_y).abs() >= 16.0
+                || !matches!(t.as_str(), "XY" | "XZ" | "YZ")),
+        "Row 1 must not contain XY/XZ/YZ layout buttons"
+    );
     let reset_4p = app.find_exact_text("Reset View").unwrap();
     let vr_4p = app.find_exact_text("Enter VR").unwrap();
     let r488_4p = app.find_accessible("488").unwrap();
     let r560_4p = app.find_accessible("560").unwrap();
 
-    app.click_pos(layout3d_4p.center());
+    app.click_accessible("Maximize 3D");
     app.step();
     assert!(
         app.find_exact_text("Slices").is_none(),
         "3D-only layout must hide Slices LOD readout"
     );
     let hits_3d = row1_3d_rects(&app, row_y);
-    assert_eq!(hits_3d.len(), 2);
+    assert_eq!(hits_3d.len(), 1);
     assert!((hits_3d[0].left() - vol3d_lod_4p.left()).abs() < 0.5);
-    assert!((hits_3d[1].left() - layout3d_4p.left()).abs() < 0.5);
-    assert!((app.find_exact_text("XY").unwrap().left() - xy_4p.left()).abs() < 0.5);
-    assert!((app.find_exact_text("XZ").unwrap().left() - xz_4p.left()).abs() < 0.5);
-    assert!((app.find_exact_text("YZ").unwrap().left() - yz_4p.left()).abs() < 0.5);
     assert!((app.find_exact_text("Reset View").unwrap().left() - reset_4p.left()).abs() < 0.5);
     assert!((app.find_exact_text("Enter VR").unwrap().left() - vr_4p.left()).abs() < 0.5);
     assert!((app.find_accessible("488").unwrap().left() - r488_4p.left()).abs() < 0.5);
     assert!((app.find_accessible("560").unwrap().left() - r560_4p.left()).abs() < 0.5);
 
-    app.click_pos(xy_4p.center());
+    app.click_accessible("4-panel (3D bottom-right)");
+    app.step();
+    let xy_panel = app.panel_rect(PanelKind::Xy);
+    let xy_max_btn = app
+        .last_accessible
+        .iter()
+        .find(|(lbl, r)| lbl == "Maximize panel" && xy_panel.contains(r.center()))
+        .map(|(_, r)| *r)
+        .expect("XY panel Maximize button");
+    app.click_pos(xy_max_btn.center());
     app.step();
     let slices_xy = app.find_exact_text("Slices").expect("Slices visible in XY");
     let hits_xy = row1_3d_rects(&app, row_y);
-    assert_eq!(
-        hits_xy.len(),
-        1,
-        "XY-only layout must hide 3D LOD readout while keeping 3D layout button"
+    assert!(
+        hits_xy.is_empty(),
+        "XY-only layout must hide 3D LOD readout, got {hits_xy:?}"
     );
     assert!((slices_xy.left() - slices_4p.left()).abs() < 0.5);
-    assert!((hits_xy[0].left() - layout3d_4p.left()).abs() < 0.5);
-    assert!((app.find_exact_text("XY").unwrap().left() - xy_4p.left()).abs() < 0.5);
     assert!((app.find_exact_text("Reset View").unwrap().left() - reset_4p.left()).abs() < 0.5);
     assert!((app.find_exact_text("Enter VR").unwrap().left() - vr_4p.left()).abs() < 0.5);
     assert!((app.find_accessible("488").unwrap().left() - r488_4p.left()).abs() < 0.5);
     assert!((app.find_accessible("560").unwrap().left() - r560_4p.left()).abs() < 0.5);
 
-    app.click_pos(xy_4p.center());
+    app.click_accessible("Restore 4-panel");
     app.step();
     assert!((app.find_exact_text("Slices").unwrap().left() - slices_4p.left()).abs() < 0.5);
     let hits_restored = row1_3d_rects(&app, row_y);
-    assert_eq!(hits_restored.len(), 2);
+    assert_eq!(hits_restored.len(), 1);
     assert!((hits_restored[0].left() - vol3d_lod_4p.left()).abs() < 0.5);
 }
 
 #[test]
-fn row2_longer_slider_roi_buttons_and_zero_shift_units_and_seg_label() {
+fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
     let fx = shared_fixtures();
     let mut app = E2eApp::new(1280, 800);
     app.open_package(&fx.series_4d_4);
 
-    let prev = app
-        .find_accessible("Previous frame")
-        .expect("Previous frame");
-    let play = app.find_accessible("Play").expect("Play");
-    let next = app.find_accessible("Next frame").expect("Next frame");
-    let fwd = app.find_accessible("Forward").expect("Forward");
+    let help = app.find_exact_text("Help").expect("Help");
     let roi_line = app
         .find_accessible("Line ROI (Ctrl+Left)")
         .expect("Line ROI button");
@@ -542,19 +544,54 @@ fn row2_longer_slider_roi_buttons_and_zero_shift_units_and_seg_label() {
     let roi_ell = app
         .find_accessible("Ellipse ROI (Ctrl+Left)")
         .expect("Ellipse ROI button");
+    let undo_btn = app.find_accessible("Undo").expect("Row 1 Undo button");
+    let redo_btn = app.find_accessible("Redo").expect("Row 1 Redo button");
     let mouse = app.find_exact_text("Mouse").expect("Mouse readout");
+    let slices = app.find_exact_text("Slices").expect("Slices LOD");
+    let reset_view = app.find_exact_text("Reset View").expect("Reset View");
+    let enter_vr = app.find_exact_text("Enter VR").expect("Enter VR");
 
-    for r in [prev, play, next, fwd, roi_line, roi_box, roi_ell] {
-        assert!((r.center().y - mouse.center().y).abs() < 16.0);
+    for r in [
+        roi_line, roi_box, roi_ell, undo_btn, redo_btn, mouse, slices, reset_view, enter_vr,
+    ] {
+        assert!((r.center().y - help.center().y).abs() < 16.0);
     }
     assert!(
-        prev.right() < play.left()
-            && play.right() < next.left()
-            && next.right() < fwd.left()
-            && fwd.right() < roi_line.left()
+        help.right() < reset_view.left()
+            && reset_view.right() < enter_vr.left()
+            && enter_vr.right() < roi_line.left()
             && roi_line.right() < roi_box.left()
             && roi_box.right() < roi_ell.left()
-            && roi_ell.right() < mouse.left()
+            && roi_ell.right() < undo_btn.left()
+            && undo_btn.right() < redo_btn.left()
+            && redo_btn.right() < mouse.left()
+            && mouse.right() < slices.left()
+    );
+
+    let prev = app
+        .find_accessible("Previous frame")
+        .expect("Previous frame");
+    let play = app.find_accessible("Play").expect("Play");
+    let next = app.find_accessible("Next frame").expect("Next frame");
+    let rev = app.find_exact_text("Reverse").expect("Reverse toggle");
+    let ds_btn = app
+        .last_texts
+        .iter()
+        .find(|(t, r)| t == "Series4D" && (r.center().y - prev.center().y).abs() < 16.0)
+        .map(|(_, r)| *r)
+        .expect("Dataset name button in Row 2");
+    let ch_tab = app.find_accessible("GFP").expect("GFP channel tab");
+
+    assert!(prev.center().y > help.bottom());
+    for r in [ds_btn, play, next, rev, ch_tab] {
+        assert!((r.center().y - prev.center().y).abs() < 16.0);
+    }
+    assert!(
+        ds_btn.right() < prev.left()
+            && prev.right() < play.left()
+            && play.right() < next.left()
+            && next.right() < rev.left()
+            && rev.right() < ch_tab.left()
     );
 
     let counter_1280 = app.find_exact_text("1/4").expect("1/4 counter");
@@ -576,23 +613,34 @@ fn row2_longer_slider_roi_buttons_and_zero_shift_units_and_seg_label() {
 
     app.resize(1280, 800);
     app.step();
-    let mouse_base = app.find_exact_text("Mouse").unwrap();
     let roi_line_base = app.find_accessible("Line ROI (Ctrl+Left)").unwrap();
     let roi_ell_base = app.find_accessible("Ellipse ROI (Ctrl+Left)").unwrap();
-    let fwd_base = app.find_accessible("Forward").unwrap();
+    let rev_base = app.find_exact_text("Reverse").unwrap();
+    let mouse_base = app.find_exact_text("Mouse").unwrap();
+    let slices_base = app.find_exact_text("Slices").unwrap();
+    let xy_probe = app.panel_center(PanelKind::Xy);
 
     for unit in [
         PhysicalUnit::Angstrom,
         PhysicalUnit::Nanometer,
-        PhysicalUnit::Micrometer,
         PhysicalUnit::Millimeter,
+        PhysicalUnit::Micrometer,
     ] {
         app.app
             .session_mut()
             .unwrap()
             .dispatch(ViewerCommand::SetPhysicalUnit(Some(unit)));
+        app.leave_pointer();
+        app.step();
+        assert!(
+            app.find_exact_text("(—)").is_none(),
+            "Mouse under {unit:?} must not display physical units"
+        );
+        assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_base.left()).abs() < 0.5);
+        app.move_pointer(xy_probe);
         app.step();
         assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_base.left()).abs() < 0.5);
+        assert!((app.find_exact_text("Slices").unwrap().left() - slices_base.left()).abs() < 0.5);
         assert!(
             (app.find_accessible("Line ROI (Ctrl+Left)").unwrap().left() - roi_line_base.left())
                 .abs()
@@ -606,16 +654,19 @@ fn row2_longer_slider_roi_buttons_and_zero_shift_units_and_seg_label() {
             .abs()
                 < 0.5
         );
-        assert!((app.find_accessible("Forward").unwrap().left() - fwd_base.left()).abs() < 0.5);
+        assert!((app.find_exact_text("Reverse").unwrap().left() - rev_base.left()).abs() < 0.5);
     }
 
+    app.leave_pointer();
+    app.step();
+    let mouse_after_units = app.find_exact_text("Mouse").unwrap();
     app.click_accessible("Box ROI (Ctrl+Left)");
     app.step();
     assert_eq!(
         app.app.session().unwrap().state().active_tool,
         ActiveTool::Roi(RoiToolKind::Box)
     );
-    assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_base.left()).abs() < 0.5);
+    assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_after_units.left()).abs() < 0.5);
     app.click_accessible("Box ROI (Ctrl+Left)");
     app.step();
     assert_eq!(
@@ -645,23 +696,25 @@ fn row2_longer_slider_roi_buttons_and_zero_shift_units_and_seg_label() {
         s.mark_all_dirty();
     }
     app.settle(15);
+    app.leave_pointer();
+    app.step();
+    let slices_with_seg = app.find_exact_text("Slices").unwrap();
 
     let xy_center = app.panel_center(PanelKind::Xy);
     app.move_pointer(xy_center);
     app.step();
     let (_, lbl_rect) = app
         .find_text_containing("[Label 1]")
-        .expect("hovered segmentation label [Label 1] must appear in Row 2");
+        .expect("hovered segmentation label [Label 1] must appear in Row 1");
     let mouse_hover = app.find_exact_text("Mouse").unwrap();
     assert!(
-        lbl_rect.right() < mouse_hover.left(),
-        "hovered seg label must sit left of Mouse: lbl={lbl_rect:?} mouse={mouse_hover:?}"
+        (lbl_rect.center().y - mouse_hover.center().y).abs() < 16.0
+            && lbl_rect.right() < mouse_hover.left(),
+        "hovered seg label must sit in Row 1 left of Mouse: lbl={lbl_rect:?} mouse={mouse_hover:?}"
     );
     assert!(
-        (mouse_hover.left() - mouse_base.left()).abs() < 0.5,
-        "hovering seg label must not shift Mouse: {} -> {}",
-        mouse_base.left(),
-        mouse_hover.left()
+        (app.find_exact_text("Slices").unwrap().left() - slices_with_seg.left()).abs() < 0.5,
+        "hovering seg label must not shift Slices LOD"
     );
     assert!(
         (app.find_accessible("Line ROI (Ctrl+Left)").unwrap().left() - roi_line_base.left()).abs()
@@ -687,17 +740,32 @@ fn narrow_window_and_wide_sidebar_non_overlap_and_interactive_reachability() {
     }
     app.settle(30);
 
-    for (w, h) in [(960u32, 640u32), (640u32, 480u32)] {
-        app.resize(w, h);
-        app.step();
-        let row1_y = app.find_exact_text("File").expect("File menu").center().y;
-        assert_row1_no_text_overlap(&app, row1_y, &format!("{w}x{h}"));
-        assert!(
-            app.find_unclipped_exact_text("Exit Focus").is_some(),
-            "Exit Focus must remain unclipped at {w}x{h}: {}",
-            app.all_text_joined()
-        );
+    app.resize(960, 640);
+    app.step();
+    let row1_y = app.find_exact_text("File").expect("File menu").center().y;
+    assert_row1_no_text_overlap(&app, row1_y, "960x640");
+    assert!(
+        app.find_unclipped_exact_text("Exit Focus").is_some(),
+        "Exit Focus must remain unclipped at 960x640: {}",
+        app.all_text_joined()
+    );
+
+    app.resize(640, 480);
+    app.step();
+    let row1_y = app.find_exact_text("File").expect("File menu").center().y;
+    assert_row1_no_text_overlap(&app, row1_y, "640x480");
+    for _ in 0..8 {
+        if app.find_unclipped_exact_text("Exit Focus").is_some() {
+            break;
+        }
+        app.wheel(Pos2::new(200.0, row1_y), -4.0, Modifiers::SHIFT);
     }
+    app.settle(20);
+    assert!(
+        app.find_unclipped_exact_text("Exit Focus").is_some(),
+        "Exit Focus must be reachable by scrolling Row 1 at 640x480: {}",
+        app.all_text_joined()
+    );
 
     app.click_exact_text("Exit Focus");
     app.settle(20);

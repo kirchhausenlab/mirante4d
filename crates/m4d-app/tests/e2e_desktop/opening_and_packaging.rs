@@ -203,7 +203,7 @@ fn live_memory_budgets_and_automatic_restore() {
         }
     );
 
-    app.click_accessible("Memory settings");
+    app.click_accessible("System resources");
     app.step();
     app.click_exact_text("Automatic");
     app.settle(10);
@@ -399,7 +399,7 @@ fn start_page_recent_datasets_shows_at_least_six_rows_without_footer_overlap() {
     );
 
     app.resize(800, 600);
-    app.click_accessible("Memory settings");
+    app.click_accessible("System resources");
     app.step();
     app.step();
     let (footer_rect_small, _) = app
@@ -409,7 +409,7 @@ fn start_page_recent_datasets_shows_at_least_six_rows_without_footer_overlap() {
         app.find_unclipped_exact_text("Set up a new dataset")
             .is_some()
             && app.find_unclipped_exact_text("Open a dataset").is_some(),
-        "action cards must not be clipped on 800x600 with Memory settings open"
+        "action cards must not be clipped on 800x600 with System resources open"
     );
     let (r_small, clip_small) = app
         .find_unclipped_exact_text("recent_7.m4d")

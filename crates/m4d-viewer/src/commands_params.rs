@@ -334,10 +334,6 @@ pub(crate) fn apply_param_command(
             state.volume_params.show_axes = show;
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
-        ViewerCommand::SetShowCrosshairs(show) => {
-            state.show_crosshairs = show;
-            state.mark_slices_dirty();
-        }
         ViewerCommand::SetShowSlicePlanes3D(show) => {
             if state.show_slice_planes_3d != show {
                 state.show_slice_planes_3d = show;

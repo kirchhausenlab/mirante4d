@@ -313,16 +313,19 @@ fn resource_monitor_popover_and_settings_toggle_telemetry_on_demand() {
     app.step();
     assert!(!app.app.telemetry_active());
 
-    app.click_accessible("System & app resources");
+    assert!(app.find_accessible("System & app resources").is_none());
+    assert!(app.find_accessible("Memory settings").is_none());
+    app.click_accessible("System resources");
     app.step();
     assert!(app.app.telemetry_active());
-    assert!(app.find_exact_text("Resources").is_some());
+    assert!(app.find_exact_text("System resources").is_some());
+    assert!(app.find_exact_text("Automatic").is_some());
     assert!(app.find_exact_text("App VRAM").is_some());
     assert!(app.find_exact_text("App RAM").is_some());
     assert!(app.find_exact_text("App CPU").is_some());
     assert!(app.find_exact_text("System CPU").is_some());
 
-    for _ in 0..40 {
+    for _ in 0..120 {
         std::thread::sleep(Duration::from_millis(25));
         app.step();
         if app.find_exact_text("System RAM").is_some() {
@@ -344,10 +347,11 @@ fn resource_monitor_popover_and_settings_toggle_telemetry_on_demand() {
     assert!(!app.app.telemetry_active());
     assert!(app.find_exact_text("App VRAM").is_none());
 
-    app.click_accessible("Memory settings");
+    app.click_accessible("System resources");
     app.step();
     assert!(app.app.telemetry_active());
-    assert!(app.find_exact_text("Memory").is_some());
+    assert!(app.find_exact_text("System resources").is_some());
+    assert!(app.find_exact_text("Automatic").is_some());
     assert!(app.find_exact_text("App VRAM").is_some());
 
     app.click_pos(Pos2::new(20.0, 760.0));

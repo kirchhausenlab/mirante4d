@@ -1,8 +1,9 @@
 use crate::icons::{Icon, icon_button};
 use crate::theme::UiPalette;
+use crate::tooltips::{InteractiveSense, allocate_hover_exact_size, tip_allocate_interactive};
 use crate::viewer_bar::truncate_to_width;
 use crate::widgets::srgb_to_color32;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Stroke, StrokeKind, Vec2};
 
 pub struct AnnotationListItem {
     pub id: u32,
@@ -39,11 +40,15 @@ pub fn show_annotation_list(
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let row_h = ui.spacing().interact_size.y.max(20.0) + 4.0;
+            let min_list_h = 5.0 * row_h + 4.0 * 2.0;
             egui::ScrollArea::vertical()
                 .id_salt("ann-list")
+                .min_scrolled_height(min_list_h)
                 .max_height(186.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.set_min_height(min_list_h);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let lbl_font = FontId::proportional(12.0);
                     for (idx, item) in items.iter().enumerate() {
@@ -57,8 +62,7 @@ pub fn show_annotation_list(
                             let ui = &mut prepared.content_ui;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let (sw_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                                let (sw_rect, _) = allocate_hover_exact_size(ui, Vec2::splat(12.0));
                                 ui.painter().rect_filled(
                                     sw_rect,
                                     2.0,
@@ -74,36 +78,44 @@ pub fn show_annotation_list(
                                 let actions_w = if read_only { 24.0 } else { 112.0 };
                                 let text_w = (ui.available_width() - actions_w).max(52.0);
                                 let label_text = format!("{} {}", item.index_label, item.name);
-                                let (lbl_rect, lbl_resp) =
-                                    ui.allocate_exact_size(Vec2::new(text_w, 20.0), Sense::click());
-                                lbl_resp.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::Button,
-                                        ui.is_enabled(),
-                                        is_sel,
-                                        &label_text,
-                                    )
-                                });
-                                if ui.is_rect_visible(lbl_rect) {
-                                    let (shown, _) = truncate_to_width(
-                                        ui.painter(),
-                                        &label_text,
-                                        &lbl_font,
-                                        text_w,
-                                    );
-                                    let fg = if item.visible {
-                                        pal.text_primary
-                                    } else {
-                                        pal.text_muted
-                                    };
-                                    ui.painter_at(lbl_rect).text(
-                                        Pos2::new(lbl_rect.left(), lbl_rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        &shown,
-                                        lbl_font.clone(),
-                                        fg,
-                                    );
-                                }
+                                let select_tip = format!("Select {}", item.name);
+                                let ((), lbl_resp) = tip_allocate_interactive(
+                                    ui,
+                                    Vec2::new(text_w, 20.0),
+                                    InteractiveSense::Click,
+                                    &select_tip,
+                                    |ui, lbl_rect, _| {
+                                        if ui.is_rect_visible(lbl_rect) {
+                                            let (shown, _) = truncate_to_width(
+                                                ui.painter(),
+                                                &label_text,
+                                                &lbl_font,
+                                                text_w,
+                                            );
+                                            let fg = if item.visible {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_muted
+                                            };
+                                            ui.painter_at(lbl_rect).text(
+                                                Pos2::new(lbl_rect.left(), lbl_rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                &shown,
+                                                lbl_font.clone(),
+                                                fg,
+                                            );
+                                        }
+                                        (
+                                            (),
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                ui.is_enabled(),
+                                                is_sel,
+                                                &label_text,
+                                            ),
+                                        )
+                                    },
+                                );
                                 lbl_hovered = lbl_resp.hovered();
                                 if lbl_resp.clicked() {
                                     event = Some(AnnotationListEvent::Select(item.id));

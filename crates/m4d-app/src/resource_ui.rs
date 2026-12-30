@@ -1,5 +1,5 @@
-use crate::icons::{Icon, icon_button};
-use crate::theme::{UiPalette, section_heading};
+use crate::theme::UiPalette;
+use crate::tooltips::allocate_hover_exact_size;
 use egui::{Color32, CornerRadius, Rect, RichText, Vec2};
 use m4d_format::telemetry::{GpuMemoryInfo, SystemTelemetry};
 use m4d_viewer::MemoryBudgets;
@@ -16,37 +16,6 @@ pub struct ResourceViewData {
 
 pub(crate) fn resources_popup_id() -> egui::Id {
     egui::Id::unique("app-resources-popover")
-}
-
-pub(crate) fn memory_popup_id() -> egui::Id {
-    egui::Id::unique("app-memory-popover")
-}
-
-pub fn show_resource_popover_button(
-    ui: &mut egui::Ui,
-    popup_id: egui::Id,
-    data: &ResourceViewData,
-    size: f32,
-) -> bool {
-    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let resp = icon_button(
-        ui,
-        Icon::Activity,
-        size,
-        is_open,
-        true,
-        "System & app resources",
-    );
-    egui::Popup::from_toggle_button_response(&resp)
-        .id(popup_id)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_width(276.0);
-            section_heading(ui, "Resources");
-            ui.add_space(4.0);
-            show_resource_usage_block(ui, data);
-        });
-    egui::Popup::is_id_open(ui.ctx(), popup_id)
 }
 
 pub fn show_resource_usage_block(ui: &mut egui::Ui, data: &ResourceViewData) {
@@ -173,7 +142,7 @@ fn draw_value_row(ui: &mut egui::Ui, pal: &UiPalette, label: &str, value: &str) 
 fn draw_metric_row(ui: &mut egui::Ui, pal: &UiPalette, label: &str, value: &str, frac: f32) {
     draw_value_row(ui, pal, label, value);
     let w = ui.available_width().max(40.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 4.0), egui::Sense::hover());
+    let (rect, _) = allocate_hover_exact_size(ui, Vec2::new(w, 4.0));
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), pal.control);
     let fill_w = (rect.width() * frac.clamp(0.0, 1.0)).max(0.0);

@@ -106,23 +106,6 @@ pub fn draw_panel_overlays(
 
     let (cur_px, _) = project_world_to_slice(&plane, state.slices.cursor_world);
     let cur_screen = to_screen(cur_px);
-    if state.show_crosshairs {
-        let cross_col = Color32::from_rgba_unmultiplied(120, 200, 255, 130);
-        painter.line_segment(
-            [
-                Pos2::new(rect.left(), cur_screen.y),
-                Pos2::new(rect.right(), cur_screen.y),
-            ],
-            Stroke::new(1.0, cross_col),
-        );
-        painter.line_segment(
-            [
-                Pos2::new(cur_screen.x, rect.top()),
-                Pos2::new(cur_screen.x, rect.bottom()),
-            ],
-            Stroke::new(1.0, cross_col),
-        );
-    }
 
     if state.volume_params.show_axes {
         let axis_len = ext.max_element().max(1.0) * 0.08;

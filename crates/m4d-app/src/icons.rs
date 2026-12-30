@@ -1,5 +1,6 @@
 use crate::theme::UiPalette;
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+use crate::tooltips::{InteractiveSense, tip_allocate_interactive, tip_interact};
+use egui::{Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,6 @@ pub enum Icon {
     ArrowDown,
     Layers,
     FolderOpen,
-    Settings,
     Activity,
     Plus,
     Close,
@@ -46,49 +46,63 @@ pub fn icon_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
+    icon_button_labeled(ui, icon, size, selected, enabled, tooltip, tooltip)
+}
+
+pub fn icon_button_labeled(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    selected: bool,
+    enabled: bool,
+    accessible_label: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let kind = if enabled {
+        InteractiveSense::Click
     } else {
-        Sense::hover()
+        InteractiveSense::Hover
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+    tip_allocate_interactive(ui, Vec2::splat(size), kind, tooltip, |ui, rect, resp| {
+        if ui.is_rect_visible(rect) {
+            let pal = UiPalette::from_visuals(ui.visuals());
+            let bg = if selected && enabled && resp.hovered() {
+                pal.highlight_hover
+            } else if selected {
+                pal.highlight
+            } else if enabled && resp.hovered() {
+                pal.control_hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let border = if selected && enabled && resp.hovered() {
+                Stroke::new(1.0, pal.text_primary)
+            } else if selected {
+                Stroke::new(1.0, pal.indicator)
+            } else if enabled && resp.hovered() {
+                Stroke::new(1.0, pal.border_strong)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter()
+                .rect(rect, CornerRadius::same(3), bg, border, StrokeKind::Inside);
 
-    if ui.is_rect_visible(rect) {
-        let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if selected && enabled && resp.hovered() {
-            pal.highlight_hover
-        } else if selected {
-            pal.highlight
-        } else if enabled && resp.hovered() {
-            pal.control_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        let border = if selected && enabled && resp.hovered() {
-            Stroke::new(1.0, pal.text_primary)
-        } else if selected {
-            Stroke::new(1.0, pal.indicator)
-        } else if enabled && resp.hovered() {
-            Stroke::new(1.0, pal.border_strong)
-        } else {
-            Stroke::NONE
-        };
-        ui.painter()
-            .rect(rect, CornerRadius::same(3), bg, border, StrokeKind::Inside);
-
-        let fg = if !enabled {
-            pal.text_muted.gamma_multiply(0.55)
-        } else if selected || resp.hovered() {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        let icon_rect = rect.shrink((size * 0.22).max(3.0));
-        paint_icon(ui.painter(), icon_rect, icon, fg);
-    }
-
-    resp.on_hover_text(tooltip)
+            let fg = if !enabled {
+                pal.text_muted.gamma_multiply(0.55)
+            } else if selected || resp.hovered() {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            let icon_rect = rect.shrink((size * 0.22).max(3.0));
+            paint_icon(ui.painter(), icon_rect, icon, fg);
+        }
+        (
+            (),
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label),
+        )
+    })
+    .1
 }
 
 pub struct IconButtonSpec<'a> {
@@ -102,62 +116,68 @@ pub struct IconButtonSpec<'a> {
 }
 
 pub fn toolbar_icon_button_styled(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>) -> egui::Response {
-    let sense = if spec.enabled {
-        Sense::click()
+    let kind = if spec.enabled {
+        InteractiveSense::Click
     } else {
-        Sense::hover()
+        InteractiveSense::Hover
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(spec.size), sense);
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.accessible_label)
-    });
+    tip_allocate_interactive(
+        ui,
+        Vec2::splat(spec.size),
+        kind,
+        spec.tooltip,
+        |ui, rect, resp| {
+            if ui.is_rect_visible(rect) {
+                let pal = UiPalette::from_visuals(ui.visuals());
+                let bg = if spec.selected && spec.enabled && resp.hovered() {
+                    pal.highlight_hover
+                } else if spec.selected {
+                    pal.highlight
+                } else if spec.enabled && resp.hovered() {
+                    pal.control_hover
+                } else {
+                    pal.control
+                };
+                let border_col = if spec.enabled
+                    && let Some(col) = spec.accent
+                {
+                    col
+                } else if spec.selected && spec.enabled && resp.hovered() {
+                    pal.text_primary
+                } else if spec.selected {
+                    pal.indicator
+                } else if spec.enabled && resp.hovered() {
+                    pal.border_strong
+                } else {
+                    pal.border
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(3),
+                    bg,
+                    Stroke::new(1.0, border_col),
+                    StrokeKind::Inside,
+                );
 
-    if ui.is_rect_visible(rect) {
-        let pal = UiPalette::from_visuals(ui.visuals());
-        let bg = if spec.selected && spec.enabled && resp.hovered() {
-            pal.highlight_hover
-        } else if spec.selected {
-            pal.highlight
-        } else if spec.enabled && resp.hovered() {
-            pal.control_hover
-        } else {
-            pal.control
-        };
-        let border_col = if spec.enabled
-            && let Some(col) = spec.accent
-        {
-            col
-        } else if spec.selected && spec.enabled && resp.hovered() {
-            pal.text_primary
-        } else if spec.selected {
-            pal.indicator
-        } else if spec.enabled && resp.hovered() {
-            pal.border_strong
-        } else {
-            pal.border
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(3),
-            bg,
-            Stroke::new(1.0, border_col),
-            StrokeKind::Inside,
-        );
-
-        let fg = if !spec.enabled {
-            pal.text_muted.gamma_multiply(0.5)
-        } else if let Some(col) = spec.accent {
-            col
-        } else if spec.selected || resp.hovered() {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        let icon_rect = rect.shrink((spec.size * 0.24).max(4.0));
-        paint_icon(ui.painter(), icon_rect, spec.icon, fg);
-    }
-
-    resp.on_hover_text(spec.tooltip)
+                let fg = if !spec.enabled {
+                    pal.text_muted.gamma_multiply(0.5)
+                } else if let Some(col) = spec.accent {
+                    col
+                } else if spec.selected || resp.hovered() {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                };
+                let icon_rect = rect.shrink((spec.size * 0.24).max(4.0));
+                paint_icon(ui.painter(), icon_rect, spec.icon, fg);
+            }
+            (
+                (),
+                egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.accessible_label),
+            )
+        },
+    )
+    .1
 }
 
 pub fn toolbar_icon_button(
@@ -190,42 +210,53 @@ pub fn overlay_icon_button(
     active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let resp = ui.interact(rect, id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
-    if ui.is_rect_visible(rect) {
-        let bg = if active && resp.hovered() {
-            Color32::from_rgba_unmultiplied(80, 96, 106, 232)
-        } else if active {
-            Color32::from_rgba_unmultiplied(64, 76, 84, 220)
-        } else if resp.hovered() {
-            Color32::from_rgba_unmultiplied(46, 52, 58, 220)
-        } else {
-            Color32::from_rgba_unmultiplied(18, 20, 22, 175)
-        };
-        let border = if active && resp.hovered() {
-            Color32::from_rgba_unmultiplied(215, 226, 232, 235)
-        } else if active {
-            Color32::from_rgba_unmultiplied(169, 186, 194, 210)
-        } else if resp.hovered() {
-            Color32::from_rgba_unmultiplied(140, 152, 160, 180)
-        } else {
-            Color32::from_rgba_unmultiplied(90, 98, 104, 130)
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(3),
-            bg,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
-        );
-        let fg = if active || resp.hovered() {
-            Color32::from_rgb(235, 240, 244)
-        } else {
-            Color32::from_rgb(195, 204, 210)
-        };
-        paint_icon(ui.painter(), rect.shrink(5.0), icon, fg);
-    }
-    resp.on_hover_text(tooltip)
+    tip_interact(
+        ui,
+        rect,
+        id,
+        InteractiveSense::Click,
+        tooltip,
+        |ui, resp| {
+            if ui.is_rect_visible(rect) {
+                let bg = if active && resp.hovered() {
+                    Color32::from_rgba_unmultiplied(80, 96, 106, 232)
+                } else if active {
+                    Color32::from_rgba_unmultiplied(64, 76, 84, 220)
+                } else if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(46, 52, 58, 220)
+                } else {
+                    Color32::from_rgba_unmultiplied(18, 20, 22, 175)
+                };
+                let border = if active && resp.hovered() {
+                    Color32::from_rgba_unmultiplied(215, 226, 232, 235)
+                } else if active {
+                    Color32::from_rgba_unmultiplied(169, 186, 194, 210)
+                } else if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(140, 152, 160, 180)
+                } else {
+                    Color32::from_rgba_unmultiplied(90, 98, 104, 130)
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(3),
+                    bg,
+                    Stroke::new(1.0, border),
+                    StrokeKind::Inside,
+                );
+                let fg = if active || resp.hovered() {
+                    Color32::from_rgb(235, 240, 244)
+                } else {
+                    Color32::from_rgb(195, 204, 210)
+                };
+                paint_icon(ui.painter(), rect.shrink(5.0), icon, fg);
+            }
+            (
+                (),
+                egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip),
+            )
+        },
+    )
+    .1
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -564,21 +595,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 p(0.12, 0.78),
             ];
             painter.add(Shape::line(front, stroke));
-        }
-        Icon::Settings => {
-            let c = rect.center();
-            let d = rect.width().min(rect.height());
-            let r_in = d * 0.16;
-            let r_mid = d * 0.31;
-            let r_out = d * 0.48;
-            painter.circle_stroke(c, r_in, stroke);
-            painter.circle_stroke(c, r_mid, stroke);
-            let tooth_stroke = Stroke::new((s * 1.25).min(2.4), color);
-            for i in 0..8 {
-                let a = (i as f32 / 8.0) * TAU;
-                let dir = Vec2::new(a.cos(), a.sin());
-                painter.line_segment([c + dir * r_mid, c + dir * r_out], tooth_stroke);
-            }
         }
         Icon::Activity => {
             let pts = vec![

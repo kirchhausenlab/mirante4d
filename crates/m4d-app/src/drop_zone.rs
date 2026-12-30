@@ -1,5 +1,8 @@
 use crate::theme::UiPalette;
-use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use crate::tooltips::{
+    InteractiveSense, tip_allocate_interactive, tip_button_enabled, with_tooltip,
+};
+use egui::{CornerRadius, Rect, RichText, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 
 pub struct DropZoneOutput {
@@ -218,62 +221,64 @@ fn drop_zone_ui(
             if let Some((display, hover)) = summary {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!disabled, egui::Button::new("Clear"))
+                        if tip_button_enabled(ui, !disabled, "Clear", "Clear selected path")
                             .clicked()
                         {
                             clear_clicked = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(display)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(pal.text_primary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(hover);
+                            with_tooltip(
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(display)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .truncate(),
+                                ),
+                                hover,
+                            );
                         });
                     });
                 });
             } else {
                 let desired = Vec2::new(ui.available_width(), 28.0);
-                let (rect, resp) = ui.allocate_exact_size(
-                    desired,
-                    if disabled {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    },
-                );
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, !disabled, prompt)
-                });
-                if ui.is_rect_visible(rect) {
-                    if resp.hovered() && !disabled {
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(3),
-                            pal.control_hover,
-                            Stroke::NONE,
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let color = if is_drag_hover || (resp.hovered() && !disabled) {
-                        pal.text_primary
-                    } else {
-                        pal.text_secondary
-                    };
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        prompt,
-                        egui::FontId::proportional(12.5),
-                        color,
-                    );
-                }
+                let kind = if disabled {
+                    InteractiveSense::Hover
+                } else {
+                    InteractiveSense::Click
+                };
+                let ((), resp) =
+                    tip_allocate_interactive(ui, desired, kind, prompt, |ui, rect, resp| {
+                        if ui.is_rect_visible(rect) {
+                            if resp.hovered() && !disabled {
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    pal.control_hover,
+                                    Stroke::NONE,
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let color = if is_drag_hover || (resp.hovered() && !disabled) {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            };
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                prompt,
+                                egui::FontId::proportional(12.5),
+                                color,
+                            );
+                        }
+                        (
+                            (),
+                            egui::WidgetInfo::labeled(egui::Role::Button, !disabled, prompt),
+                        )
+                    });
                 if resp.clicked() && !disabled {
                     browse_clicked = true;
                 }

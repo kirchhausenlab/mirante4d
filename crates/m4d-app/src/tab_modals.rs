@@ -1,6 +1,7 @@
 use crate::icons::{Icon, icon_button};
 use crate::tabs::{DuplicateNotice, PendingTabOp, TabConfirmModal, TabConfirmReason};
 use crate::theme::UiPalette;
+use crate::tooltips::tip_button;
 use egui::{CornerRadius, Stroke};
 
 pub(crate) fn show_tab_confirm_modal(
@@ -94,11 +95,11 @@ pub(crate) fn show_tab_confirm_modal(
             ui.label(prompt);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(confirm_lbl).clicked() {
+                if tip_button(ui, confirm_lbl, "Confirm and continue").clicked() {
                     confirmed = Some(conf.clone());
                     close = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if tip_button(ui, "Cancel", "Cancel and stay on current tab").clicked() {
                     close = true;
                 }
             });
@@ -133,7 +134,13 @@ pub(crate) fn show_duplicate_notice(
                             pal.warn,
                             format!("This dataset is already open ({})", cur.dataset_name),
                         );
-                        if ui.button("Switch to tab").clicked() {
+                        if tip_button(
+                            ui,
+                            "Switch to tab",
+                            "Activate the tab where this dataset is already open",
+                        )
+                        .clicked()
+                        {
                             switch_to = Some(cur.existing_tab_id);
                             dismiss = true;
                         }

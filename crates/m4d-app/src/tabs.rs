@@ -3,12 +3,10 @@ use crate::close_modal::TabUnsavedFlags;
 use crate::config::ThemeMode;
 use crate::icons::{Icon, icon_button, paint_icon, toolbar_icon_button};
 use crate::import_state::ImportWizardState;
-use crate::resource_ui::{
-    ResourceViewData, memory_popup_id, resources_popup_id, show_resource_popover_button,
-    show_resource_usage_block,
-};
+use crate::resource_ui::{ResourceViewData, resources_popup_id, show_resource_usage_block};
 use crate::start_ui::OpenDatasetState;
 use crate::theme::{UiPalette, section_heading, semibold_family};
+use crate::tooltips::with_tooltip;
 use crate::viewer_bar::{measure_text_width, truncate_to_width};
 use crate::widgets::show_memory_controls;
 use egui::{
@@ -222,9 +220,7 @@ pub(crate) fn show_tab_bar(
     let mut drag_canceled_by_esc = false;
 
     let res_id = resources_popup_id();
-    let mem_id = memory_popup_id();
     let res_was_open = egui::Popup::is_id_open(ui.ctx(), res_id);
-    let mem_was_open = egui::Popup::is_id_open(ui.ctx(), mem_id);
 
     let (primary_pressed, primary_down, pointer_pos, esc_pressed, window_lost_focus, dt) = ui
         .input(|i| {
@@ -310,7 +306,7 @@ pub(crate) fn show_tab_bar(
         });
     }
 
-    let right_w = 26.0 * 3.0 + 4.0 * 2.0;
+    let right_w = 26.0 * 2.0 + 4.0;
     let plus_w = 26.0;
     let plus_gap = 4.0;
     let tabs_budget_w = (row_rect.width() - right_w - 8.0).max(60.0);
@@ -383,10 +379,12 @@ pub(crate) fn show_tab_bar(
                 Pos2::new(close_rect.left(), tab_rect.bottom()),
             );
 
+            #[allow(clippy::disallowed_methods)]
             let body_resp = ui.interact(body_rect, id.with("body"), Sense::click_and_drag());
             body_resp
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, &spec.base_title));
             let close_tip = format!("Close {}", spec.base_title);
+            #[allow(clippy::disallowed_methods)]
             let close_resp = ui.interact(close_rect, id.with("close"), Sense::click());
             close_resp
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &close_tip));
@@ -505,7 +503,7 @@ pub(crate) fn show_tab_bar(
             let body_clicked = if drag_suppress_tooltips {
                 body_resp.clicked()
             } else {
-                body_resp.on_hover_text(hover_tip).clicked()
+                with_tooltip(body_resp, &hover_tip).clicked()
             };
             if body_clicked && !spec.is_active {
                 clicked_select = Some(idx);
@@ -513,7 +511,7 @@ pub(crate) fn show_tab_bar(
             let close_clicked = if drag_suppress_tooltips {
                 close_resp.clicked()
             } else {
-                close_resp.on_hover_text(close_tip).clicked()
+                with_tooltip(close_resp, &close_tip).clicked()
             };
             if close_clicked {
                 action = Some(TabBarAction::Close(idx));
@@ -622,24 +620,22 @@ pub(crate) fn show_tab_bar(
     global_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
     global_ui.spacing_mut().item_spacing.x = 4.0;
 
-    let res_open = show_resource_popover_button(&mut global_ui, res_id, resources, tab_h);
-
-    let mem_is_open = egui::Popup::is_id_open(global_ui.ctx(), mem_id);
-    let mem_resp = icon_button(
+    let res_is_open = egui::Popup::is_id_open(global_ui.ctx(), res_id);
+    let res_resp = icon_button(
         &mut global_ui,
-        Icon::Settings,
+        Icon::Activity,
         tab_h,
-        mem_is_open,
+        res_is_open,
         true,
-        "Memory settings",
+        "System resources",
     );
-    egui::Popup::from_toggle_button_response(&mem_resp)
-        .id(mem_id)
+    egui::Popup::from_toggle_button_response(&res_resp)
+        .id(res_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             let popup_w = 360.0_f32.min((ui.ctx().content_rect().width() - 32.0).max(220.0));
             ui.set_width(popup_w);
-            section_heading(ui, "Memory");
+            section_heading(ui, "System resources");
             ui.add_space(4.0);
             let mut budgets = resources.budgets;
             let mut auto = auto_memory;
@@ -649,7 +645,7 @@ pub(crate) fn show_tab_bar(
             ui.add_space(6.0);
             show_resource_usage_block(ui, resources);
         });
-    let mem_open = egui::Popup::is_id_open(global_ui.ctx(), mem_id);
+    let res_open = egui::Popup::is_id_open(global_ui.ctx(), res_id);
 
     let (theme_icon, theme_tip) = match theme {
         ThemeMode::Dark => (Icon::Sun, "Switch to light theme"),
@@ -659,9 +655,9 @@ pub(crate) fn show_tab_bar(
         toggle_theme = true;
     }
 
-    let telemetry_open = res_open || mem_open;
-    let popup_state_changed = (res_was_open != res_open) || (mem_was_open != mem_open);
-    let esc_consumed = esc_pressed && (res_was_open || mem_was_open || drag_canceled_by_esc);
+    let telemetry_open = res_open;
+    let popup_state_changed = res_was_open != res_open;
+    let esc_consumed = esc_pressed && (res_was_open || drag_canceled_by_esc);
 
     TabBarOutput {
         action,

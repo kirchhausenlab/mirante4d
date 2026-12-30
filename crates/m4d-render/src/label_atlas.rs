@@ -129,7 +129,7 @@ impl LabelAtlas {
             page_table,
             palette_buffer,
             active_channel: 0,
-            active_opacity: 0.55,
+            active_opacity: 1.0,
             enabled: false,
             label_lod_2d: None,
             label_lod_3d: None,
@@ -184,7 +184,7 @@ impl LabelAtlas {
         self.active_opacity = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
         } else {
-            0.55
+            1.0
         };
     }
 

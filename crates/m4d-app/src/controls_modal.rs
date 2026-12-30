@@ -23,7 +23,15 @@ pub(crate) fn show_controls_window(
             let half_w = ((ui.available_width() - 4.0) * 0.5).max(100.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if segmented_button(ui, "Desktop", *tab == ControlsTab::Desktop, half_w).clicked() {
+                if segmented_button(
+                    ui,
+                    "Desktop",
+                    *tab == ControlsTab::Desktop,
+                    half_w,
+                    "Show desktop keyboard and mouse controls",
+                )
+                .clicked()
+                {
                     *tab = ControlsTab::Desktop;
                 }
                 if segmented_button(
@@ -31,6 +39,7 @@ pub(crate) fn show_controls_window(
                     "Virtual Reality",
                     *tab == ControlsTab::VirtualReality,
                     half_w,
+                    "Show VR headset and controller controls",
                 )
                 .clicked()
                 {
