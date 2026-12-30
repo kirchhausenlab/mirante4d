@@ -1,0 +1,186 @@
+use glam::{DQuat, DVec3};
+use m4d_format::{
+    BRICK_CORE_DIM, BRICK_HALO, ChannelInfo, FORMAT_VERSION, GlassReference, IntensityType,
+    Manifest, PackageWriter, ReferenceAxis, compute_anisotropy_aware_levels, encode_brick_u8,
+};
+use m4d_viewer::{AxisSnap, MemoryBudgets, PanelKind, ReferenceMode, ViewerCommand, ViewerSession};
+use std::path::PathBuf;
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn build_pkg_with_glass(dir: &std::path::Path, glass_reference: Option<GlassReference>) -> PathBuf {
+    let dest = dir.join("glass_test.m4d");
+    let dims = [64, 64, 64];
+    let levels = compute_anisotropy_aware_levels(dims, Some([0.104, 0.104, 0.300]));
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        package_identifier: Uuid::new_v4(),
+        dataset_name: "GlassTest".to_string(),
+        dataset_description: String::new(),
+        dimensions_xyz: dims,
+        timepoint_count: 1,
+        voxel_spacing_micrometers: Some([0.104, 0.104, 0.300]),
+        preferred_physical_unit: Some(m4d_format::PhysicalUnit::Micrometer),
+        time_step_seconds: None,
+        glass_reference,
+        intensity_type: IntensityType::U8,
+        brick_core_dim: BRICK_CORE_DIM,
+        brick_halo: BRICK_HALO,
+        levels,
+        channels: vec![ChannelInfo {
+            label: "Ch1".to_string(),
+            source_type: "u8".to_string(),
+            package_range: [0, 255],
+            source_range: [0.0, 255.0],
+            valid_observed_range: [0.0, 255.0],
+        }],
+        packaged_segmentations: Vec::new(),
+        shard_count: 1,
+    };
+    let mut writer = PackageWriter::create(&dest, manifest).unwrap();
+    let payload = vec![80u8; 66 * 66 * 66];
+    let enc = encode_brick_u8(&payload, 1).unwrap();
+    writer
+        .write_encoded_brick(
+            m4d_format::BrickKey {
+                t: 0,
+                c: 0,
+                lod: 0,
+                bx: 0,
+                by: 0,
+                bz: 0,
+            },
+            &enc,
+        )
+        .unwrap();
+    let mut hist = vec![0u64; 256];
+    hist[80] = 64 * 64 * 64;
+    writer.finish(&[hist], false).unwrap();
+    dest
+}
+
+#[test]
+fn glass_reference_mode_camera_pole_stability_live_override_and_park_resume() {
+    let dir = tempdir().unwrap();
+    let gr = GlassReference {
+        axis: ReferenceAxis::Y,
+        angle_deg: 31.8,
+        flip_z: false,
+    };
+    let pkg = build_pkg_with_glass(dir.path(), Some(gr));
+    let budgets = MemoryBudgets {
+        ram_bytes: 256 * 1024 * 1024,
+        vram_bytes: 128 * 1024 * 1024,
+    };
+    let mut session = ViewerSession::open(&pkg, budgets).unwrap();
+
+    assert_eq!(session.state().reference_mode, ReferenceMode::Stage);
+    assert_eq!(session.state().glass_reference, Some(gr));
+    assert_eq!(session.state().active_reference_rotation(), DQuat::IDENTITY);
+    assert!((session.state().slices.rotation.dot(DQuat::IDENTITY).abs() - 1.0).abs() < 1e-12);
+
+    session.dispatch(ViewerCommand::SetProjectionOrtho(true));
+    session.dispatch(ViewerCommand::SetReferenceMode(ReferenceMode::Glass));
+    assert_eq!(session.state().reference_mode, ReferenceMode::Glass);
+    assert!(session.state().camera.orthographic);
+
+    let q_glass = gr.to_rotation_quat();
+    assert!((session.state().slices.rotation.dot(q_glass).abs() - 1.0).abs() < 1e-12);
+    let cam_fwd = (session.state().camera.orientation * DVec3::NEG_Z).normalize();
+    let glass_z = (q_glass * DVec3::Z).normalize();
+    assert!((cam_fwd - glass_z).length() < 1e-12);
+
+    session.dispatch(ViewerCommand::RotateSliceOblique {
+        kind: PanelKind::Xy,
+        dx_px: 20.0,
+        dy_px: 10.0,
+        viewport: [400, 400],
+        anchor_px: None,
+    });
+    let tilted_rot = session.state().slices.rotation;
+    session.dispatch(ViewerCommand::SetReferenceMode(ReferenceMode::Glass));
+    assert_eq!(session.state().slices.rotation, tilted_rot);
+
+    session.dispatch(ViewerCommand::ResetSlices);
+    assert!((session.state().slices.rotation.dot(q_glass).abs() - 1.0).abs() < 1e-12);
+
+    for snap in [AxisSnap::PosY, AxisSnap::NegY] {
+        session.dispatch(ViewerCommand::Snap3DAxis(snap));
+        let (yaw, _pitch, roll) = session.state().camera.angles(q_glass);
+        assert!(
+            yaw.abs() < 1e-9 && roll.abs() < 1e-9,
+            "pole snap {snap:?} must yield deterministic zero yaw/roll in Glass mode: yaw={yaw} roll={roll}"
+        );
+        let t_before = session.state().camera.target_world;
+        session.dispatch(ViewerCommand::MoveCameraLocal {
+            local_xyz: DVec3::X,
+            dt: 0.1,
+        });
+        let delta = (session.state().camera.target_world - t_before).normalize();
+        let glass_x = (q_glass * DVec3::X).normalize();
+        assert!(
+            (delta - glass_x).length() < 1e-9,
+            "WASD +X at pole {snap:?} must move along +X_glass"
+        );
+        session.dispatch(ViewerCommand::Orbit3D {
+            dx_px: 15.0,
+            dy_px: 0.0,
+            viewport: [400, 400],
+        });
+        let (_, _, roll_after) = session.state().camera.angles(q_glass);
+        assert!(
+            roll_after.abs() < 1e-9,
+            "orbiting from pole {snap:?} must not lock random roll: {roll_after}"
+        );
+    }
+
+    session.dispatch(ViewerCommand::ResetViewAll);
+    assert!((session.state().slices.rotation.dot(q_glass).abs() - 1.0).abs() < 1e-12);
+
+    let custom_cursor = session.state().slices.cursor_world + DVec3::new(1.0, 0.5, 0.25);
+    session.dispatch(ViewerCommand::SetSliceCursor(custom_cursor));
+    let zoom_before = session.state().camera.distance;
+    let updated_gr = GlassReference {
+        axis: ReferenceAxis::X,
+        angle_deg: -25.0,
+        flip_z: true,
+    };
+    session.dispatch(ViewerCommand::SetGlassReference(Some(updated_gr)));
+    assert_eq!(session.state().glass_reference, Some(updated_gr));
+    assert!(
+        session
+            .state()
+            .is_glass_reference_overridden(session.manifest())
+    );
+    assert!((session.state().slices.cursor_world - custom_cursor).length() < 1e-12);
+    assert!((session.state().camera.distance - zoom_before).abs() < 1e-12);
+    let q_upd = updated_gr.to_rotation_quat();
+    assert!((session.state().slices.rotation.dot(q_upd).abs() - 1.0).abs() < 1e-12);
+
+    let parked = session.park();
+    let mut resumed = ViewerSession::resume(parked, budgets)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(resumed.state().reference_mode, ReferenceMode::Glass);
+    assert_eq!(resumed.state().glass_reference, Some(updated_gr));
+
+    resumed.dispatch(ViewerCommand::ResetGlassReference);
+    assert_eq!(resumed.state().glass_reference, Some(gr));
+    assert!(
+        !resumed
+            .state()
+            .is_glass_reference_overridden(resumed.manifest())
+    );
+
+    resumed.dispatch(ViewerCommand::SetGlassReference(None));
+    assert_eq!(resumed.state().reference_mode, ReferenceMode::Stage);
+    assert_eq!(resumed.state().glass_reference, None);
+    assert_eq!(
+        resumed.state().volume_params.axes_origin_world,
+        Some(resumed.state().slices.cursor_world)
+    );
+    assert!((resumed.state().slices.rotation.dot(DQuat::IDENTITY).abs() - 1.0).abs() < 1e-12);
+
+    resumed.dispatch(ViewerCommand::SetReferenceMode(ReferenceMode::Glass));
+    assert_eq!(resumed.state().reference_mode, ReferenceMode::Stage);
+}

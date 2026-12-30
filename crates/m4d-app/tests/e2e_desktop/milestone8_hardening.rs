@@ -24,6 +24,7 @@ fn build_nm_u8_pkg(root: &std::path::Path) -> PathBuf {
         voxel_spacing_micrometers: Some([0.05, 0.05, 0.1]),
         preferred_physical_unit: Some(PhysicalUnit::Nanometer),
         time_step_seconds: None,
+        glass_reference: None,
         intensity_type: IntensityType::U8,
         brick_core_dim: BRICK_CORE_DIM,
         brick_halo: BRICK_HALO,

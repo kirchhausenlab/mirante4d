@@ -17,7 +17,7 @@
 
 ## `manifest.json`
 
-Contains `format_version: 1`, `package_identifier` (UUID), `dataset_name`, `dataset_description`, `dimensions_xyz`, `timepoint_count`, optional `voxel_spacing_micrometers`, optional `preferred_physical_unit` (`Å`, `nm`, `µm`, `mm`, `cm`), optional `time_step_seconds`, `intensity_type` (`u8` or `u16`), `brick_core_dim: 64`, `brick_halo: 1`, `levels: [{ dimensions_xyz, scale_xyz }]`, `channels: [{ label, source_type, package_range, source_range, valid_observed_range }]`, `packaged_segmentations: [{ label, relative_path }]`, and `shard_count`.
+Contains `format_version: 1`, `package_identifier` (UUID), `dataset_name`, `dataset_description`, `dimensions_xyz`, `timepoint_count`, optional `voxel_spacing_micrometers`, optional `preferred_physical_unit` (`Å`, `nm`, `µm`, `mm`, `cm`), optional `time_step_seconds`, optional `glass_reference` (`{ axis: "x" | "y" | "z", angle_deg: -90..=90, flip_z: bool }`, omitted when absent), `intensity_type` (`u8` or `u16`), `brick_core_dim: 64`, `brick_halo: 1`, `levels: [{ dimensions_xyz, scale_xyz }]`, `channels: [{ label, source_type, package_range, source_range, valid_observed_range }]`, `packaged_segmentations: [{ label, relative_path }]`, and `shard_count`.
 
 ## `index.bin`
 

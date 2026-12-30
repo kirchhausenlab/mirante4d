@@ -21,6 +21,7 @@ mod focus_ui;
 mod histogram_ui;
 mod icons;
 mod import_channels_ui;
+mod import_glass;
 mod import_state;
 mod import_ui;
 pub mod intensity_window;

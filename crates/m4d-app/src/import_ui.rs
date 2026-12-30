@@ -9,7 +9,7 @@ use crate::tooltips::{
 };
 use crate::widgets::{labeled_row, segmented_button, selectable_value_item};
 use egui::{CornerRadius, Rect, RichText, Stroke};
-use m4d_format::{IntensityType, PhysicalUnit};
+use m4d_format::{GlassReference, IntensityType, PhysicalUnit, ReferenceAxis};
 use std::sync::atomic::Ordering;
 
 pub fn show_import_wizard(
@@ -203,6 +203,9 @@ pub fn show_import_wizard(
                         &mut action,
                         &mut channel_drop_rects,
                     );
+                    if state.sync_glass_auto_invalidation() {
+                        ui.ctx().request_repaint();
+                    }
 
                     ui.add_space(4.0);
                     show_review_card(ui, state, &pal, max_t, dest_open_in_tab);
@@ -417,7 +420,108 @@ fn show_dataset_card(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiP
                 });
             });
         }
+        state.sync_glass_auto_invalidation();
+        show_glass_reference_rows(ui, state, pal);
     });
+}
+
+fn show_glass_reference_rows(ui: &mut egui::Ui, state: &mut ImportWizardState, pal: &UiPalette) {
+    let detecting = state.is_detecting_glass();
+    let can_detect = state.can_auto_detect_glass();
+    let detect_lbl = if detecting {
+        "Detecting..."
+    } else {
+        "Auto-detect"
+    };
+    let detect_tip = if detecting {
+        "Detecting coverslip tilt angle from the first channel background mask"
+    } else if can_detect {
+        "Detect coverslip tilt angle from the first channel background mask and voxel spacing"
+    } else {
+        "Load a channel with an active background mask to auto-detect the glass reference"
+    };
+    let mut is_set = state.glass_reference.is_some();
+    let mut toggle_changed = false;
+    let mut trigger_detect = false;
+
+    labeled_row(ui, "Glass reference", |ui| {
+        if tip_button_enabled(ui, can_detect, detect_lbl, detect_tip).clicked() {
+            trigger_detect = true;
+        }
+        if tip_checkbox(
+            ui,
+            &mut is_set,
+            "Set",
+            "Specify a tilted glass coverslip reference frame for this dataset",
+        )
+        .changed()
+        {
+            toggle_changed = true;
+        }
+    });
+
+    if trigger_detect {
+        state.start_glass_detect();
+    } else if toggle_changed {
+        let next = is_set.then_some(GlassReference {
+            axis: ReferenceAxis::Y,
+            angle_deg: 0.0,
+            flip_z: false,
+        });
+        state.set_manual_glass_reference(next);
+    }
+
+    if let Some(mut gr) = state.glass_reference {
+        let mut edited = false;
+        labeled_row(ui, "", |ui| {
+            if tip_checkbox(
+                ui,
+                &mut gr.flip_z,
+                "Flip Z",
+                "Invert axis perpendicular to the coverslip",
+            )
+            .changed()
+            {
+                edited = true;
+            }
+            if tip_drag_value(
+                ui,
+                &mut gr.angle_deg,
+                |dv| {
+                    dv.range(-90.0..=90.0)
+                        .speed(0.1)
+                        .max_decimals(2)
+                        .suffix("°")
+                },
+                "Coverslip tilt angle in degrees (-90° to 90°)",
+            )
+            .changed()
+            {
+                edited = true;
+            }
+            for (axis, tip) in [
+                (ReferenceAxis::Z, "Rotate in XY plane around Z"),
+                (ReferenceAxis::Y, "Tilt in XZ plane around Y"),
+                (ReferenceAxis::X, "Tilt in YZ plane around X"),
+            ] {
+                if segmented_button(ui, axis.label(), gr.axis == axis, 28.0, tip).clicked()
+                    && gr.axis != axis
+                {
+                    gr.axis = axis;
+                    edited = true;
+                }
+            }
+        });
+        if edited {
+            state.set_manual_glass_reference(Some(gr));
+        }
+    }
+
+    if let Some(ref msg) = state.glass_detect_error {
+        labeled_row(ui, "", |ui| {
+            ui.colored_label(pal.warn, msg);
+        });
+    }
 }
 
 fn show_review_card(
@@ -452,7 +556,7 @@ fn show_review_card(
             )
         }
     };
-    let can_run = first_dims.is_some() && dest_ready;
+    let can_run = first_dims.is_some() && dest_ready && !state.is_detecting_glass();
 
     card_frame(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());

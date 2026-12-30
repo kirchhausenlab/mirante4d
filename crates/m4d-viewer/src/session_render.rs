@@ -307,6 +307,7 @@ impl ViewerSession {
                     vparams.clip = self.state.effective_3d_clip();
                     vparams.focus_box = self.state.visible_focus_box();
                     vparams.axes_origin_world = Some(self.state.slices.cursor_world);
+                    vparams.axes_rotation = self.state.active_reference_rotation();
                     renderer.render_volume(
                         gpu,
                         &m4d_render::VolumeRenderArgs {

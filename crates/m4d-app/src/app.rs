@@ -356,6 +356,11 @@ impl AppUi {
         let import_wait = self
             .active_tab_is_preprocessing()
             .then_some(Duration::from_millis(33));
+        let glass_detect_wait = matches!(
+            self.tabs.get(self.active_tab).map(|t| &t.content),
+            Some(TabContent::Start { import_wizard, .. }) if import_wizard.is_detecting_glass()
+        )
+        .then_some(Duration::from_millis(33));
         let save_wait = self
             .running_dataset_save
             .is_some()
@@ -377,6 +382,7 @@ impl AppUi {
             seg_job_wait,
             roi_job_wait,
             import_wait,
+            glass_detect_wait,
             save_wait,
             telemetry_wait,
         ]

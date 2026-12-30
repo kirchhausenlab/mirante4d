@@ -1651,6 +1651,7 @@ version = "0.2.0"
 dependencies = [
  "crc32c",
  "crossbeam-channel",
+ "glam",
  "m4d-annotations",
  "m4d-format",
  "m4d-testkit",

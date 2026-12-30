@@ -1,5 +1,5 @@
 use crate::background::BackgroundMaskConfig;
-use m4d_format::{IntensityType, Manifest, PhysicalUnit, os::system_memory};
+use m4d_format::{GlassReference, IntensityType, Manifest, PhysicalUnit, os::system_memory};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -54,6 +54,7 @@ pub struct PackagingConfig {
     pub voxel_spacing_micrometers: Option<[f64; 3]>,
     pub preferred_physical_unit: Option<PhysicalUnit>,
     pub time_step_seconds: Option<f64>,
+    pub glass_reference: Option<GlassReference>,
     pub channel_labels: Vec<String>,
     pub background: BackgroundMaskConfig,
     pub overwrite: bool,
@@ -79,6 +80,7 @@ impl PackagingConfig {
             voxel_spacing_micrometers: None,
             preferred_physical_unit: None,
             time_step_seconds: None,
+            glass_reference: None,
             channel_labels: Vec::new(),
             background: BackgroundMaskConfig::default(),
             overwrite: false,

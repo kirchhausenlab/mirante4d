@@ -28,16 +28,28 @@ pub fn orientation_from_angles(yaw: f64, pitch: f64, roll: f64) -> DQuat {
     DQuat::from_mat3(&rot).normalize()
 }
 
+fn projected_extent_in_ref(extent: DVec3, ref_rot: DQuat) -> DVec3 {
+    let ax = ref_rot * DVec3::X;
+    let ay = ref_rot * DVec3::Y;
+    let az = ref_rot * DVec3::Z;
+    DVec3::new(
+        ax.x.abs() * extent.x + ax.y.abs() * extent.y + ax.z.abs() * extent.z,
+        ay.x.abs() * extent.x + ay.y.abs() * extent.y + ay.z.abs() * extent.z,
+        az.x.abs() * extent.x + az.y.abs() * extent.y + az.z.abs() * extent.z,
+    )
+}
+
 impl OrbitCameraState {
-    pub fn for_manifest(manifest: &Manifest) -> Self {
+    pub fn for_manifest(manifest: &Manifest, ref_rot: DQuat) -> Self {
+        let ref_rot = ref_rot.normalize();
         let center = dataset_physical_center(manifest);
-        let extent = dataset_physical_extent(manifest);
+        let extent = projected_extent_in_ref(dataset_physical_extent(manifest), ref_rot);
         let fov_rad = 38.0_f64.to_radians();
         let half_front = extent.x.max(extent.y).max(1.0) * 0.56;
         let distance = (half_front / (fov_rad * 0.5).tan()) + extent.z * 0.5;
         Self {
             target_world: center,
-            orientation: orientation_from_angles(0.0, 0.0, 0.0),
+            orientation: (ref_rot * orientation_from_angles(0.0, 0.0, 0.0)).normalize(),
             distance,
             fov_rad,
             orthographic: false,
@@ -45,11 +57,17 @@ impl OrbitCameraState {
         }
     }
 
-    pub fn angles(&self) -> (f64, f64, f64) {
-        let forward = (self.orientation * DVec3::NEG_Z).normalize();
-        let right_cur = (self.orientation * DVec3::X).normalize();
-        let yaw = forward.x.atan2(forward.z);
-        let pitch = (-forward.y).atan2(forward.x.hypot(forward.z));
+    pub fn angles(&self, ref_rot: DQuat) -> (f64, f64, f64) {
+        let local_q = (ref_rot.normalize().inverse() * self.orientation).normalize();
+        let forward = (local_q * DVec3::NEG_Z).normalize();
+        let right_cur = (local_q * DVec3::X).normalize();
+        let horiz = forward.x.hypot(forward.z);
+        let yaw = if horiz < 1e-9 {
+            (-right_cur.z).atan2(right_cur.x)
+        } else {
+            forward.x.atan2(forward.z)
+        };
+        let pitch = (-forward.y).atan2(horiz);
         let right0 = DVec3::new(yaw.cos(), 0.0, -yaw.sin());
         let down0 = forward.cross(right0).normalize();
         let roll = right_cur.dot(down0).atan2(right_cur.dot(right0));
@@ -80,14 +98,16 @@ impl OrbitCameraState {
         }
     }
 
-    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
+    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2], ref_rot: DQuat) {
+        let ref_rot = ref_rot.normalize();
         let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
         let sens = std::f64::consts::PI / min_dim;
-        let (yaw, pitch, roll) = self.angles();
+        let (yaw, pitch, roll) = self.angles(ref_rot);
         let limit = std::f64::consts::FRAC_PI_2 - 0.001;
         let next_yaw = yaw + dx_px * sens;
         let next_pitch = (pitch - dy_px * sens).clamp(-limit, limit);
-        self.orientation = orientation_from_angles(next_yaw, next_pitch, roll);
+        self.orientation =
+            (ref_rot * orientation_from_angles(next_yaw, next_pitch, roll)).normalize();
     }
 
     pub fn roll(&mut self, rad: f64) {
@@ -100,18 +120,19 @@ impl OrbitCameraState {
         self.orientation = DQuat::from_mat3(&rot).normalize();
     }
 
-    pub fn move_local(&mut self, local_xyz: DVec3, speed_world: f64, dt: f64) {
+    pub fn move_local(&mut self, local_xyz: DVec3, speed_world: f64, dt: f64, ref_rot: DQuat) {
         let len = local_xyz.length();
         if len <= 1e-12 {
             return;
         }
+        let ref_rot = ref_rot.normalize();
         let dir = local_xyz / len;
-        let (yaw, _, _) = self.angles();
+        let (yaw, _, _) = self.angles(ref_rot);
         let right = DVec3::new(yaw.cos(), 0.0, -yaw.sin());
         let down = DVec3::Y;
         let forward = DVec3::new(yaw.sin(), 0.0, yaw.cos());
-        let delta = (right * dir.x + down * dir.y + forward * dir.z) * (speed_world * dt);
-        self.target_world += delta;
+        let delta_local = (right * dir.x + down * dir.y + forward * dir.z) * (speed_world * dt);
+        self.target_world += ref_rot * delta_local;
     }
 
     pub fn center_on(&mut self, world_pos: DVec3) {
@@ -147,7 +168,7 @@ impl OrbitCameraState {
         self.ortho_half_height = (self.ortho_half_height * f).clamp(min_dist * 0.2, max_dist);
     }
 
-    pub fn snap_axis(&mut self, axis: AxisSnap, manifest: &Manifest) {
+    pub fn snap_axis(&mut self, axis: AxisSnap, manifest: &Manifest, ref_rot: DQuat) {
         self.target_world = dataset_physical_center(manifest);
         let (right, down, forward) = match axis {
             AxisSnap::PosZ => (DVec3::X, DVec3::Y, DVec3::Z),
@@ -158,7 +179,8 @@ impl OrbitCameraState {
             AxisSnap::NegY => (DVec3::X, DVec3::Z, DVec3::NEG_Y),
         };
         let rot = glam::DMat3::from_cols(right, -down, -forward);
-        self.orientation = DQuat::from_mat3(&rot).normalize();
+        let local_q = DQuat::from_mat3(&rot).normalize();
+        self.orientation = (ref_rot.normalize() * local_q).normalize();
     }
 }
 
@@ -175,13 +197,14 @@ pub struct SliceGroupState {
 }
 
 impl SliceGroupState {
-    pub fn for_manifest(manifest: &Manifest) -> Self {
+    pub fn for_manifest(manifest: &Manifest, ref_rot: DQuat) -> Self {
+        let ref_rot = ref_rot.normalize();
         let center = dataset_physical_center(manifest);
-        let ext = dataset_physical_extent(manifest);
+        let ext = projected_extent_in_ref(dataset_physical_extent(manifest), ref_rot);
         let init_hh = (ext.y.max(ext.x) * 0.55).max(1.0);
         Self {
             cursor_world: center,
-            rotation: DQuat::IDENTITY,
+            rotation: ref_rot,
             pan_uv_xy: [0.0, 0.0],
             pan_uv_xz: [0.0, 0.0],
             pan_uv_yz: [0.0, 0.0],

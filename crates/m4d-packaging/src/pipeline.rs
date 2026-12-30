@@ -10,8 +10,8 @@ pub use crate::pipeline_types::{
 use crate::source::{SourceDataset, SourceInspection};
 use crossbeam_channel::Sender;
 use m4d_format::{
-    BRICK_CORE_DIM, BRICK_HALO, ChannelInfo, FORMAT_VERSION, Manifest, PackageWriter,
-    PackagedSegmentationInfo, compute_anisotropy_aware_levels,
+    BRICK_CORE_DIM, BRICK_HALO, ChannelInfo, FORMAT_VERSION, GlassReference, Manifest,
+    PackageWriter, PackagedSegmentationInfo, compute_anisotropy_aware_levels,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +42,13 @@ pub fn run_packaging(
     if config.dataset_name.trim().is_empty() {
         return Err(PackagingError::InvalidConfig(
             "dataset name is empty".into(),
+        ));
+    }
+    if let Some(gr) = config.glass_reference
+        && !gr.is_valid()
+    {
+        return Err(PackagingError::InvalidConfig(
+            "glass reference angle must be finite and within -90..=90 degrees".into(),
         ));
     }
     if std::fs::symlink_metadata(&config.destination_path).is_ok() && !config.overwrite {
@@ -328,6 +335,7 @@ pub fn run_packaging(
         voxel_spacing_micrometers: spacing,
         preferred_physical_unit: unit,
         time_step_seconds: dt,
+        glass_reference: config.glass_reference.map(GlassReference::normalized),
         intensity_type: config.target_intensity,
         brick_core_dim: BRICK_CORE_DIM,
         brick_halo: BRICK_HALO,

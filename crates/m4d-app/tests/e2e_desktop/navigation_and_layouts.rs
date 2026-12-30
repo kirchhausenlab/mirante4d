@@ -176,9 +176,15 @@ fn keyboard_wasdqe_orbit_zoom_axis_snaps_and_interactive_motion_scale() {
     let t2 = app.app.session().unwrap().state().camera.target_world;
     assert!(t2.y > t1.y + 0.2);
 
-    let angles0 = app.app.session().unwrap().state().camera.angles();
+    let ref_rot = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .active_reference_rotation();
+    let angles0 = app.app.session().unwrap().state().camera.angles(ref_rot);
     app.hold_key_for(Key::Z, 6, Duration::from_millis(50));
-    assert!(app.app.session().unwrap().state().camera.angles().2 > angles0.2 + 0.05);
+    assert!(app.app.session().unwrap().state().camera.angles(ref_rot).2 > angles0.2 + 0.05);
 
     app.step_at(
         std::time::Instant::now().max(app.clock) + Duration::from_millis(200),

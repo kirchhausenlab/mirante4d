@@ -198,6 +198,68 @@ pub struct PackagedSegmentationInfo {
     pub relative_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl ReferenceAxis {
+    pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GlassReference {
+    pub axis: ReferenceAxis,
+    pub angle_deg: f64,
+    #[serde(default)]
+    pub flip_z: bool,
+}
+
+impl GlassReference {
+    pub fn is_valid(self) -> bool {
+        self.angle_deg.is_finite() && (-90.0..=90.0).contains(&self.angle_deg)
+    }
+
+    pub fn normalized(self) -> Self {
+        let angle_deg = if self.angle_deg.is_finite() {
+            let clamped = self.angle_deg.clamp(-90.0, 90.0);
+            if clamped == 0.0 { 0.0 } else { clamped }
+        } else {
+            self.angle_deg
+        };
+        Self {
+            axis: self.axis,
+            angle_deg,
+            flip_z: self.flip_z,
+        }
+    }
+
+    pub fn to_rotation_quat(self) -> glam::DQuat {
+        let rad = self.angle_deg.to_radians();
+        let tilt = match self.axis {
+            ReferenceAxis::X => glam::DQuat::from_rotation_x(rad),
+            ReferenceAxis::Y => glam::DQuat::from_rotation_y(rad),
+            ReferenceAxis::Z => glam::DQuat::from_rotation_z(rad),
+        };
+        if self.flip_z {
+            (tilt * glam::DQuat::from_rotation_y(std::f64::consts::PI)).normalize()
+        } else {
+            tilt.normalize()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format_version: u32,
@@ -209,6 +271,8 @@ pub struct Manifest {
     pub voxel_spacing_micrometers: Option<[f64; 3]>,
     pub preferred_physical_unit: Option<PhysicalUnit>,
     pub time_step_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass_reference: Option<GlassReference>,
     pub intensity_type: IntensityType,
     pub brick_core_dim: u32,
     pub brick_halo: u32,
@@ -300,6 +364,13 @@ impl Manifest {
         {
             return Err(FormatError::InvalidManifest(
                 "time_step_seconds must be finite and positive".to_string(),
+            ));
+        }
+        if let Some(gr) = self.glass_reference
+            && !gr.is_valid()
+        {
+            return Err(FormatError::InvalidManifest(
+                "glass_reference angle_deg must be finite and within -90..=90".to_string(),
             ));
         }
         if self.levels.is_empty() {

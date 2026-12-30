@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::drop_zone::path_drop_zone;
 use crate::icons::{Icon, icon_button, paint_brand_emblem, paint_icon};
+use crate::import_glass::format_glass_reference;
 use crate::theme::{UiPalette, section_heading, semibold_family, semibold_text};
 use crate::tooltips::{
     InteractiveSense, allocate_hover_exact_size, tip_allocate_interactive, tip_button,
@@ -475,6 +476,14 @@ fn show_open_dataset_screen(
                                     m.preferred_physical_unit,
                                 ));
                                 ui.end_row();
+
+                                if let Some(gr) = m.glass_reference {
+                                    ui.label(
+                                        RichText::new("Glass reference").color(pal.text_secondary),
+                                    );
+                                    ui.label(format_glass_reference(gr));
+                                    ui.end_row();
+                                }
                             });
 
                         ui.add_space(10.0);

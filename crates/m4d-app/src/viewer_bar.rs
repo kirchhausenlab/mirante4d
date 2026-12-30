@@ -1,4 +1,5 @@
 use crate::icons::{Icon, icon_button_labeled};
+use crate::import_glass::format_glass_reference;
 use crate::intensity_window::format_compact_number;
 use crate::lod_readouts::{build_lod_summary, draw_stable_lod_readouts};
 use crate::readouts_bar::{build_mouse_readouts, draw_mouse_readouts, readout_fonts};
@@ -8,14 +9,19 @@ use crate::theme::{UiPalette, semibold_family, semibold_text};
 use crate::tooltips::{tip_button_enabled, tip_button_min_size, tip_menu_button};
 use crate::transient_readouts::{build_transient_readouts, draw_transient_readouts_aligned};
 use crate::viewer_menus::draw_left_menus;
+use crate::widgets::toggle_button;
 use egui::{Align, FontId, Layout, Pos2, Rect, RichText, UiBuilder, Vec2};
 use m4d_format::{PhysicalUnit, dataset_physical_extent};
-use m4d_viewer::{ActiveTool, FrameReport, RoiToolKind, ViewerCommand, ViewerSession};
+use m4d_viewer::{
+    ActiveTool, FrameReport, ReferenceMode, RoiToolKind, ViewerCommand, ViewerSession,
+};
 
 pub(crate) const TOP_ROW_HEIGHT: f32 = 34.0;
-const R_GAP: f32 = 10.0;
-const TOOL_SIZE: f32 = 24.0;
-const TOOL_GAP: f32 = 3.0;
+const R_GAP: f32 = 6.0;
+const BTN_GAP: f32 = 3.0;
+const ROW1_BTN_PAD_X: f32 = 5.0;
+const TOOL_SIZE: f32 = 22.0;
+const TOOL_GAP: f32 = 2.0;
 
 pub enum TopBarAction {
     Quit,
@@ -110,13 +116,49 @@ fn draw_row1_left(
     ui: &mut egui::Ui,
     session: &mut ViewerSession,
     btn_h: f32,
+    ref_btn_w: f32,
     is_temporary: bool,
     active_drag_or_stroke: bool,
     action: &mut Option<TopBarAction>,
 ) {
-    ui.spacing_mut().item_spacing.x = 5.0;
+    let prev_btn_pad_x = ui.spacing().button_padding.x;
+    ui.spacing_mut().button_padding.x = ROW1_BTN_PAD_X;
+    ui.spacing_mut().item_spacing.x = BTN_GAP;
     ui.spacing_mut().interact_size.y = btn_h;
     draw_left_menus(ui, session, is_temporary, active_drag_or_stroke, action);
+
+    let has_glass = session.state().glass_reference.is_some();
+    let mode = session.state().reference_mode;
+    let is_glass = mode == ReferenceMode::Glass;
+    let ref_lbl = if is_glass { "Glass" } else { "Stage" };
+    let ref_tip = if !has_glass {
+        "No glass reference configured — set one in Settings"
+    } else if is_glass {
+        "Reference: Glass (click to switch to Stage)"
+    } else {
+        "Reference: Stage (click to switch to Glass)"
+    };
+    let clicked_ref = ui
+        .add_enabled_ui(has_glass, |ui| {
+            toggle_button(
+                ui,
+                RichText::new(ref_lbl),
+                is_glass,
+                Vec2::new(ref_btn_w, btn_h),
+                ref_tip,
+            )
+            .clicked()
+        })
+        .inner;
+    if clicked_ref {
+        let next = if is_glass {
+            ReferenceMode::Stage
+        } else {
+            ReferenceMode::Glass
+        };
+        session.dispatch(ViewerCommand::SetReferenceMode(next));
+    }
+
     if tip_button_min_size(
         ui,
         "Reset View",
@@ -139,7 +181,7 @@ fn draw_row1_left(
     }
 
     ui.spacing_mut().item_spacing.x = 0.0;
-    ui.add_space(R_GAP - 5.0);
+    ui.add_space(R_GAP - BTN_GAP);
 
     let active_tool = session.state().active_tool;
     for (i, (kind, tip)) in [
@@ -194,6 +236,7 @@ fn draw_row1_left(
     {
         *action = Some(TopBarAction::Redo);
     }
+    ui.spacing_mut().button_padding.x = prev_btn_pad_x;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,12 +300,17 @@ pub fn show_top_menu_row1(
         .get(&egui::TextStyle::Body)
         .cloned()
         .unwrap_or_else(|| FontId::proportional(13.0));
-    let btn_pad_x = ui.spacing().button_padding.x * 2.0 + 4.0;
+    let btn_pad_x = ROW1_BTN_PAD_X * 2.0 + 2.0;
+    let ref_btn_w = measure_text_width(ui.painter(), "Stage", &act_font)
+        .max(measure_text_width(ui.painter(), "Glass", &act_font))
+        .ceil()
+        + btn_pad_x;
     let left_est_w = ["File", "Edit", "Analyze", "Help", "Reset View", "Enter VR"]
         .iter()
         .map(|lbl| (measure_text_width(ui.painter(), lbl, &act_font) + btn_pad_x).ceil())
         .sum::<f32>()
-        + 5.0 * 5.0
+        + ref_btn_w
+        + BTN_GAP * 6.0
         + R_GAP
         + TOOL_SIZE * 5.0
         + TOOL_GAP * 4.0;
@@ -310,6 +358,7 @@ pub fn show_top_menu_row1(
                             ui,
                             session,
                             btn_h,
+                            ref_btn_w,
                             is_temporary,
                             active_drag_or_stroke,
                             &mut action,
@@ -336,6 +385,7 @@ pub fn show_top_menu_row1(
         &mut left_ui,
         session,
         btn_h,
+        ref_btn_w,
         is_temporary,
         active_drag_or_stroke,
         &mut action,
@@ -555,6 +605,12 @@ pub(crate) fn draw_dataset_name_button(
                     ui.label(RichText::new("Spacing").color(pal.text_secondary));
                     ui.label(format_spacing(m.voxel_spacing_micrometers, unit));
                     ui.end_row();
+
+                    if let Some(gr) = session.state().glass_reference {
+                        ui.label(RichText::new("Glass reference").color(pal.text_secondary));
+                        ui.label(format_glass_reference(gr));
+                        ui.end_row();
+                    }
 
                     ui.label(RichText::new("Timepoints").color(pal.text_secondary));
                     ui.label(m.timepoint_count.to_string());

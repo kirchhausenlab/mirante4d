@@ -30,7 +30,7 @@ impl EligibleBrick {
 }
 
 #[inline]
-fn matches_target_value(fv: f64, tv: f64) -> bool {
+pub(crate) fn matches_target_value(fv: f64, tv: f64) -> bool {
     (fv - tv).abs() <= (tv.abs() * 1e-6).max(1e-12)
 }
 

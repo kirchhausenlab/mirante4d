@@ -3,6 +3,7 @@ mod common;
 
 mod appearance_and_inspection;
 mod brightness_contrast;
+mod glass_reference;
 mod issue12_dialogs;
 mod issue12_hardening;
 mod issue14_hardening;

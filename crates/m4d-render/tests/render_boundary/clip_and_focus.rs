@@ -397,3 +397,99 @@ fn direct_brick_dir_nonzero_origin_and_focus_box_wireframe_match_oracle() {
         "expected cyan focus wireframe pixels, got {cyan_pixels}"
     );
 }
+
+#[test]
+fn rotated_axes_overlay_renders_distinct_triad() {
+    let gpu = shared_gpu();
+    let dir = tempdir().unwrap();
+    let (pkg_dir, _) = build_sphere_pkg(
+        dir.path(),
+        "rotated_axes",
+        DVec3::splat(32.0),
+        16.0,
+        50000,
+        false,
+    );
+    let reader = PackageReader::open(&pkg_dir).unwrap();
+    let manifest = reader.manifest();
+    let mut renderer = VolumeRenderer::new(gpu, IntensityType::U16, 32 * 1024 * 1024).unwrap();
+    upload_l0_bricks(gpu, &reader, &mut renderer);
+
+    let channels = [ChannelAppearance {
+        visible: false,
+        ..ChannelAppearance::default_for_channel(0, 0.0, 65535.0)
+    }];
+    renderer.update_channels(gpu, &channels, IntensityType::U16);
+
+    let center = m4d_format::dataset_physical_center(manifest);
+    let view = CameraView {
+        eye_world: center + DVec3::new(0.0, 0.0, -140.0),
+        orientation: DQuat::from_rotation_y(std::f64::consts::PI),
+        projection: Projection::Perspective {
+            vertical_fov_rad: 45.0_f64.to_radians(),
+        },
+        viewport: [128, 128],
+        near: 1.0,
+        far: 500.0,
+    };
+
+    let render_with_rot = |rot: DQuat| -> Vec<u8> {
+        let target = OffscreenTarget::new_with_options(gpu, 128, 128, true, false).unwrap();
+        let params = VolumeRenderParams {
+            show_bounding_box: false,
+            show_clipping_box: false,
+            show_axes: true,
+            axes_origin_world: Some(center),
+            axes_rotation: rot,
+            ..VolumeRenderParams::default()
+        };
+        renderer.render_volume(
+            gpu,
+            &VolumeRenderArgs {
+                manifest,
+                view: &view,
+                lod: 0,
+                channel_count: 1,
+                params: &params,
+                extra_lines: &[],
+                opaque_triangles: &[],
+                track_spheres: &[],
+                slice_planes_3d: &[],
+                hover: None,
+            },
+            &target,
+        );
+        target.read_rgba8(gpu).unwrap()
+    };
+
+    let stage_px = render_with_rot(DQuat::IDENTITY);
+    let glass_rot = DQuat::from_rotation_z(45.0_f64.to_radians());
+    let glass_px = render_with_rot(glass_rot);
+
+    let stage_lit = stage_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 100 || p[1] > 100 || p[2] > 100)
+        .count();
+    let glass_lit = glass_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 100 || p[1] > 100 || p[2] > 100)
+        .count();
+    let diff = stage_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(glass_px.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 40 || a[1].abs_diff(b[1]) > 40 || a[2].abs_diff(b[2]) > 40
+        })
+        .count();
+    assert!(stage_lit > 10 && glass_lit > 10);
+    assert!(
+        diff > 20,
+        "rotated axes must change rendered triad pixels (diff={diff})"
+    );
+}

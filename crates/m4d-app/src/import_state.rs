@@ -1,6 +1,7 @@
+use crate::import_glass::{GlassMaskFingerprint, RunningGlassDetect};
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use m4d_format::{
-    IntensityType, PhysicalUnit, TempPackageGuard, sanitize_package_file_name,
+    GlassReference, IntensityType, PhysicalUnit, TempPackageGuard, sanitize_package_file_name,
     validate_package_file_name,
 };
 use m4d_packaging::{
@@ -103,6 +104,13 @@ pub struct ImportWizardState {
     pub spacing_unit: PhysicalUnit,
     pub spacing_xyz: [f64; 3],
     pub spacing_known: bool,
+    pub glass_reference: Option<GlassReference>,
+    pub glass_auto_detected: bool,
+    pub glass_detect_error: Option<String>,
+    pub(crate) glass_auto_fingerprint: Option<GlassMaskFingerprint>,
+    pub(crate) glass_error_fingerprint: Option<GlassMaskFingerprint>,
+    pub(crate) glass_detect_running: Option<RunningGlassDetect>,
+    pub(crate) retired_glass_workers: Vec<JoinHandle<()>>,
     pub package_file_name: String,
     pub destination_dir: Option<PathBuf>,
     pub confirmed_overwrite_path: Option<PathBuf>,
@@ -132,6 +140,13 @@ impl Default for ImportWizardState {
             spacing_unit: PhysicalUnit::Micrometer,
             spacing_xyz: [1.0, 1.0, 1.0],
             spacing_known: false,
+            glass_reference: None,
+            glass_auto_detected: false,
+            glass_detect_error: None,
+            glass_auto_fingerprint: None,
+            glass_error_fingerprint: None,
+            glass_detect_running: None,
+            retired_glass_workers: Vec::new(),
             package_file_name: String::new(),
             destination_dir: None,
             confirmed_overwrite_path: None,
@@ -147,6 +162,10 @@ impl Default for ImportWizardState {
 impl ImportWizardState {
     pub fn set_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.wakeup = wakeup;
+    }
+
+    pub(crate) fn wakeup_clone(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wakeup.clone()
     }
 
     pub fn add_channel(&mut self) {
@@ -246,6 +265,7 @@ impl ImportWizardState {
                 row.inspect_error = Some(err.to_string());
             }
         }
+        self.sync_glass_auto_invalidation();
     }
 
     pub fn clear_channel_source(&mut self, index: usize) {
@@ -263,6 +283,7 @@ impl ImportWizardState {
         row.bg_dilation = 0;
         row.bg_share = false;
         row.repeat_across_time = false;
+        self.sync_glass_auto_invalidation();
     }
 
     pub fn set_channel_kind(&mut self, index: usize, kind: ChannelSourceKind) {
@@ -293,6 +314,7 @@ impl ImportWizardState {
                 row.bg_share = false;
             }
         }
+        self.sync_glass_auto_invalidation();
     }
 
     pub fn set_destination_mode(&mut self, mode: DestinationMode) {
@@ -378,13 +400,14 @@ impl ImportWizardState {
     }
 
     pub fn poll(&mut self) -> bool {
+        let glass_changed = self.poll_glass_detect();
         let Some(run) = self.running.as_mut() else {
-            return false;
+            return glass_changed;
         };
         while let Ok(p) = run.progress_rx.try_recv() {
             run.last_progress = Some(p);
         }
-        let mut finished_now = false;
+        let mut finished_now = glass_changed;
         match run.done_rx.try_recv() {
             Ok(done) => {
                 finished_now = true;
@@ -433,6 +456,7 @@ impl ImportWizardState {
     }
 
     pub fn cancel_and_wait(&mut self) {
+        self.join_all_glass_workers();
         if let Some(mut run) = self.running.take() {
             run.cancel.store(true, Ordering::SeqCst);
             if let Some(handle) = run.worker.take() {
@@ -444,9 +468,11 @@ impl ImportWizardState {
     }
 
     pub fn start(&mut self) {
-        if self.running.is_some() || self.pending_warnings.is_some() {
+        if self.running.is_some() || self.pending_warnings.is_some() || self.is_detecting_glass() {
             return;
         }
+        self.sync_glass_auto_invalidation();
+        self.cancel_glass_detect();
         let shared_owner = self.shared_bg_owner();
         let mut ch_cfgs = Vec::new();
         for (idx, row) in self.channels.iter().enumerate() {
@@ -456,25 +482,7 @@ impl ImportWizardState {
             let bg = if row.kind == ChannelSourceKind::Intensity
                 && shared_owner.is_none_or(|owner| owner == idx)
             {
-                let mut values: Vec<f64> = row
-                    .detected_padding
-                    .iter()
-                    .filter(|(c, checked)| *checked && !c.is_nonfinite)
-                    .map(|(c, _)| c.value)
-                    .collect();
-                values.extend(parse_f64_list(&row.bg_values_text));
-                let remove_nonfinite = row
-                    .detected_padding
-                    .iter()
-                    .any(|(c, checked)| *checked && c.is_nonfinite);
-                let seeds = parse_seed_list(&row.bg_seeds_text);
-                BackgroundMaskConfig {
-                    values,
-                    seeds,
-                    remove_nonfinite,
-                    dilation_radius: row.bg_dilation,
-                    share_with_other_channels: row.bg_share,
-                }
+                self.build_channel_bg_mask(idx)
             } else {
                 BackgroundMaskConfig::default()
             };
@@ -540,6 +548,7 @@ impl ImportWizardState {
             ]);
             cfg.preferred_physical_unit = Some(self.spacing_unit);
         }
+        cfg.glass_reference = self.glass_reference.map(GlassReference::normalized);
         cfg.overwrite = overwrite;
         self.confirmed_overwrite_path = None;
 

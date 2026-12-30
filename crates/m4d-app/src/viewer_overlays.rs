@@ -109,10 +109,11 @@ pub fn draw_panel_overlays(
 
     if state.volume_params.show_axes {
         let axis_len = ext.max_element().max(1.0) * 0.08;
+        let ref_rot = state.active_reference_rotation();
         for (dir, col) in [
-            (DVec3::X, Color32::from_rgb(240, 70, 70)),
-            (DVec3::Y, Color32::from_rgb(70, 235, 90)),
-            (DVec3::Z, Color32::from_rgb(80, 145, 250)),
+            (ref_rot * DVec3::X, Color32::from_rgb(240, 70, 70)),
+            (ref_rot * DVec3::Y, Color32::from_rgb(70, 235, 90)),
+            (ref_rot * DVec3::Z, Color32::from_rgb(80, 145, 250)),
         ] {
             let (end_px, _) =
                 project_world_to_slice(&plane, state.slices.cursor_world + dir * axis_len);

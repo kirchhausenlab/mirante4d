@@ -74,8 +74,8 @@ pub use session::{FrameReport, ViewerSession};
 pub use session_lifecycle::{ParkedSession, RelocateError};
 pub use state::{
     ActiveTool, AxisSnap, BackgroundPreset, ChannelSelection, DEFAULT_CHANNEL_COLORS,
-    FocusRoiState, INTERACTIVE_RES_SCALE, LayoutMode, MemoryBudgets, PanelKind, RoiToolKind,
-    SegToolKind, TrackToolKind, ViewerState,
+    FocusRoiState, INTERACTIVE_RES_SCALE, LayoutMode, MemoryBudgets, PanelKind, ReferenceMode,
+    RoiToolKind, SegToolKind, TrackToolKind, ViewerState,
 };
 pub use stereo_session::{
     StereoFramePlanOptions, StereoResidencyInput, StereoResidencyReport, compile_stereo_frame_plan,

@@ -1,8 +1,12 @@
 use crate::camera::SlicePlane;
 use crate::lut::Colormap;
 use bytemuck::{Pod, Zeroable};
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
+
+fn default_identity_quat() -> DQuat {
+    DQuat::IDENTITY
+}
 
 pub const MAX_VOLUME_CHANNELS: usize = 16;
 
@@ -323,6 +327,8 @@ pub struct VolumeRenderParams {
     pub show_clipping_box: bool,
     pub show_axes: bool,
     pub axes_origin_world: Option<DVec3>,
+    #[serde(default = "default_identity_quat")]
+    pub axes_rotation: DQuat,
     #[serde(default)]
     pub foveation: FoveationParams,
     #[serde(default)]
@@ -348,6 +354,7 @@ impl Default for VolumeRenderParams {
             show_clipping_box: false,
             show_axes: true,
             axes_origin_world: None,
+            axes_rotation: DQuat::IDENTITY,
             foveation: FoveationParams::default(),
             clip_plane: None,
             passthrough_alpha: false,

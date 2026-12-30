@@ -39,6 +39,7 @@ fn make_manifest(dims: [u32; 3], t_count: u32, itype: IntensityType, id: Uuid) -
         voxel_spacing_micrometers: Some([0.1, 0.1, 0.25]),
         preferred_physical_unit: Some(PhysicalUnit::Micrometer),
         time_step_seconds: Some(0.5),
+        glass_reference: None,
         intensity_type: itype,
         brick_core_dim: BRICK_CORE_DIM,
         brick_halo: BRICK_HALO,
@@ -527,4 +528,96 @@ fn v1_void_and_boundary_masked_brick_roundtrip_and_dual_crc() {
         ));
         std::fs::write(&shard_path, orig).unwrap();
     }
+}
+
+#[test]
+fn glass_reference_manifest_validation_and_rotation_oracle() {
+    use glam::{DMat3, DVec3};
+    use m4d_format::{GlassReference, ReferenceAxis};
+
+    for axis in ReferenceAxis::ALL {
+        for &angle_deg in &[-90.0, -31.8, 0.0, 31.8, 90.0] {
+            for flip_z in [false, true] {
+                let gr = GlassReference {
+                    axis,
+                    angle_deg,
+                    flip_z,
+                };
+                assert!(gr.is_valid());
+                let q = gr.to_rotation_quat();
+                assert!((q.length() - 1.0).abs() < 1e-12);
+                let ex = q * DVec3::X;
+                let ey = q * DVec3::Y;
+                let ez = q * DVec3::Z;
+                assert!((ex.length() - 1.0).abs() < 1e-12);
+                assert!((ey.length() - 1.0).abs() < 1e-12);
+                assert!((ez.length() - 1.0).abs() < 1e-12);
+                assert!(ex.dot(ey).abs() < 1e-12);
+                assert!(ey.dot(ez).abs() < 1e-12);
+                assert!(ez.dot(ex).abs() < 1e-12);
+                let det = DMat3::from_cols(ex, ey, ez).determinant();
+                assert!((det - 1.0).abs() < 1e-12);
+
+                let rad = angle_deg.to_radians();
+                let (ux, uy, uz) = match axis {
+                    ReferenceAxis::X => (
+                        DVec3::X,
+                        DVec3::new(0.0, rad.cos(), rad.sin()),
+                        DVec3::new(0.0, -rad.sin(), rad.cos()),
+                    ),
+                    ReferenceAxis::Y => (
+                        DVec3::new(rad.cos(), 0.0, -rad.sin()),
+                        DVec3::Y,
+                        DVec3::new(rad.sin(), 0.0, rad.cos()),
+                    ),
+                    ReferenceAxis::Z => (
+                        DVec3::new(rad.cos(), rad.sin(), 0.0),
+                        DVec3::new(-rad.sin(), rad.cos(), 0.0),
+                        DVec3::Z,
+                    ),
+                };
+                let (exp_x, exp_y, exp_z) = if flip_z { (-ux, uy, -uz) } else { (ux, uy, uz) };
+                assert!((ex - exp_x).length() < 1e-12);
+                assert!((ey - exp_y).length() < 1e-12);
+                assert!((ez - exp_z).length() < 1e-12);
+            }
+        }
+    }
+
+    let neg_zero = GlassReference {
+        axis: ReferenceAxis::Y,
+        angle_deg: -0.0,
+        flip_z: false,
+    }
+    .normalized();
+    assert_eq!(neg_zero.angle_deg.to_bits(), 0.0f64.to_bits());
+
+    for bad_angle in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -90.01, 90.01] {
+        let mut m = make_manifest([64, 64, 64], 1, IntensityType::U8, Uuid::new_v4());
+        m.glass_reference = Some(GlassReference {
+            axis: ReferenceAxis::Y,
+            angle_deg: bad_angle,
+            flip_z: false,
+        });
+        assert!(matches!(
+            m.validate().unwrap_err(),
+            FormatError::InvalidManifest(_)
+        ));
+    }
+
+    let mut m_none = make_manifest([64, 64, 64], 1, IntensityType::U8, Uuid::new_v4());
+    m_none.glass_reference = None;
+    let json_none = serde_json::to_string(&m_none).unwrap();
+    assert!(!json_none.contains("glass_reference"));
+
+    let mut m_some = m_none.clone();
+    m_some.glass_reference = Some(GlassReference {
+        axis: ReferenceAxis::Y,
+        angle_deg: 31.8,
+        flip_z: true,
+    });
+    m_some.validate().unwrap();
+    let json_some = serde_json::to_string(&m_some).unwrap();
+    let decoded: Manifest = serde_json::from_str(&json_some).unwrap();
+    assert_eq!(decoded.glass_reference, m_some.glass_reference);
 }

@@ -1,12 +1,12 @@
 use crate::config::AppConfig;
 use crate::theme::{UiPalette, UiSurface, section_heading};
-use crate::tooltips::{tip_checkbox, tip_combo_box, with_tooltip};
+use crate::tooltips::{tip_button, tip_checkbox, tip_combo_box, tip_drag_value, with_tooltip};
 use crate::widgets::{
     labeled_row_tip, labeled_slider_f32, labeled_slider_u32, segmented_button, selectable_item,
     show_iso_light_sphere,
 };
 use egui::RichText;
-use m4d_format::PhysicalUnit;
+use m4d_format::{GlassReference, PhysicalUnit, ReferenceAxis};
 use m4d_render::{Filtering, JitterMode};
 use m4d_viewer::{PlaybackPreference, ViewerCommand, ViewerSession};
 use std::time::Instant;
@@ -387,5 +387,110 @@ pub fn show_settings_tab(
     }
     if light_ch {
         session.dispatch(ViewerCommand::SetLighting(lighting));
+    }
+
+    if surface == UiSurface::Desktop {
+        ui.add_space(6.0);
+        ui.separator();
+        section_heading(ui, "Reference");
+        let cur = session.state().glass_reference;
+        let pkg = session.manifest().glass_reference;
+        if let Some(mut gr) = cur {
+            let mut ref_changed = false;
+            let axis_tip = "Axis around which the coverslip plane is tilted";
+            labeled_row_tip(ui, "Rotation axis", axis_tip, |ui| {
+                for (axis, tip) in [
+                    (ReferenceAxis::Z, "Rotate in XY plane around Z"),
+                    (ReferenceAxis::Y, "Tilt in XZ plane around Y"),
+                    (ReferenceAxis::X, "Tilt in YZ plane around X"),
+                ] {
+                    if segmented_button(ui, axis.label(), gr.axis == axis, 28.0, tip).clicked()
+                        && gr.axis != axis
+                    {
+                        gr.axis = axis;
+                        ref_changed = true;
+                    }
+                }
+            });
+            let angle_tip = "Coverslip tilt angle in degrees (-90° to 90°)";
+            labeled_row_tip(ui, "Glass angle", angle_tip, |ui| {
+                if tip_drag_value(
+                    ui,
+                    &mut gr.angle_deg,
+                    |dv| {
+                        dv.range(-90.0..=90.0)
+                            .speed(0.1)
+                            .max_decimals(2)
+                            .suffix("°")
+                    },
+                    angle_tip,
+                )
+                .changed()
+                {
+                    ref_changed = true;
+                }
+            });
+            if tip_checkbox(
+                ui,
+                &mut gr.flip_z,
+                "Flip Z",
+                "Invert axis perpendicular to the coverslip",
+            )
+            .changed()
+            {
+                ref_changed = true;
+            }
+            if ref_changed {
+                session.dispatch(ViewerCommand::SetGlassReference(Some(gr.normalized())));
+            }
+            ui.horizontal(|ui| {
+                if pkg.is_some()
+                    && cur != pkg
+                    && tip_button(
+                        ui,
+                        "Reset",
+                        "Restore the glass reference saved in this dataset package",
+                    )
+                    .clicked()
+                {
+                    session.dispatch(ViewerCommand::ResetGlassReference);
+                }
+                if tip_button(
+                    ui,
+                    "Clear",
+                    "Remove the active glass reference for this session",
+                )
+                .clicked()
+                {
+                    session.dispatch(ViewerCommand::SetGlassReference(None));
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if tip_button(
+                    ui,
+                    "Set glass reference",
+                    "Configure a custom glass coverslip reference frame for this session",
+                )
+                .clicked()
+                {
+                    session.dispatch(ViewerCommand::SetGlassReference(Some(GlassReference {
+                        axis: ReferenceAxis::Y,
+                        angle_deg: 0.0,
+                        flip_z: false,
+                    })));
+                }
+                if pkg.is_some()
+                    && tip_button(
+                        ui,
+                        "Reset",
+                        "Restore the glass reference saved in this dataset package",
+                    )
+                    .clicked()
+                {
+                    session.dispatch(ViewerCommand::ResetGlassReference);
+                }
+            });
+        }
     }
 }

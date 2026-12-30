@@ -21,9 +21,9 @@ pub use geometry::{
 pub use index::{BrickRecord, IndexReader, LevelSection};
 pub use manifest::{
     BRICK_CORE_DIM, BRICK_CORE_VOXELS, BRICK_HALO, BRICK_MASK_BYTES, BRICK_MASK_WORDS,
-    BRICK_PAYLOAD_DIM, BRICK_PAYLOAD_VOXELS, ChannelInfo, FORMAT_VERSION, IntensityType, LevelInfo,
-    Manifest, PackagedSegmentationInfo, PhysicalUnit, auto_contrast_window,
-    compute_anisotropy_aware_levels, validate_packaged_segmentation_path,
+    BRICK_PAYLOAD_DIM, BRICK_PAYLOAD_VOXELS, ChannelInfo, FORMAT_VERSION, GlassReference,
+    IntensityType, LevelInfo, Manifest, PackagedSegmentationInfo, PhysicalUnit, ReferenceAxis,
+    auto_contrast_window, compute_anisotropy_aware_levels, validate_packaged_segmentation_path,
 };
 pub use package::{BrickData, DecodedBrickRaw, PackageReader};
 pub use package_writer::PackageWriter;

@@ -21,6 +21,7 @@ fn make_manifest(name: &str, dims: [u32; 3], t_count: u32) -> Manifest {
         voxel_spacing_micrometers: Some([0.25, 0.25, 0.5]),
         preferred_physical_unit: Some(PhysicalUnit::Micrometer),
         time_step_seconds: None,
+        glass_reference: None,
         intensity_type: IntensityType::U16,
         brick_core_dim: BRICK_CORE_DIM,
         brick_halo: BRICK_HALO,

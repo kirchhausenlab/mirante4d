@@ -3,6 +3,8 @@ mod background_dilate;
 mod background_flood;
 mod calibration;
 mod error;
+mod glass_detect;
+mod glass_detect_line;
 mod hierarchy;
 mod hierarchy_coarse;
 mod mrc_source;
@@ -20,6 +22,7 @@ pub use background::{
 };
 pub use calibration::ChannelCalibration;
 pub use error::PackagingError;
+pub use glass_detect::detect_glass_reference;
 pub use mrc_source::{MrcHeader, MrcMode, MrcSource, f16_bits_to_f32};
 pub use pipeline::{
     ChannelSourceConfig, ChannelSourceKind, PackagingConfig, PackagingOutput, PackagingPhase,

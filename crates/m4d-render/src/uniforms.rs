@@ -530,22 +530,28 @@ pub fn build_scene_line_vertices(
     if params.show_axes {
         let axis_len = extent.min_element().max(1.0) * 0.25;
         let o = params.axes_origin_world.unwrap_or(extent * 0.5);
+        let rot =
+            if params.axes_rotation.is_finite() && params.axes_rotation.length_squared() > 1e-12 {
+                params.axes_rotation.normalize()
+            } else {
+                glam::DQuat::IDENTITY
+            };
         push_seg(
             &mut verts,
             o,
-            o + DVec3::new(axis_len, 0.0, 0.0),
+            o + (rot * DVec3::X) * axis_len,
             [1.0, 0.0, 0.0],
         );
         push_seg(
             &mut verts,
             o,
-            o + DVec3::new(0.0, axis_len, 0.0),
+            o + (rot * DVec3::Y) * axis_len,
             [0.0, 1.0, 0.0],
         );
         push_seg(
             &mut verts,
             o,
-            o + DVec3::new(0.0, 0.0, axis_len),
+            o + (rot * DVec3::Z) * axis_len,
             [0.0, 0.0, 1.0],
         );
     }

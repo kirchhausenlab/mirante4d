@@ -1,9 +1,10 @@
 use crate::commands_params::apply_param_command;
 use crate::state::{
-    ActiveTool, AxisSnap, BackgroundPreset, ChannelSelection, LayoutMode, PanelKind, ViewerState,
+    ActiveTool, AxisSnap, BackgroundPreset, ChannelSelection, LayoutMode, PanelKind, ReferenceMode,
+    ViewerState,
 };
 use glam::{DQuat, DVec3};
-use m4d_format::{Manifest, PhysicalUnit, dataset_physical_extent};
+use m4d_format::{GlassReference, Manifest, PhysicalUnit, dataset_physical_extent};
 use m4d_render::{ClipBounds, Colormap, Filtering, JitterMode, LightingParams, RenderMode};
 
 #[derive(Debug, Clone)]
@@ -73,6 +74,9 @@ pub enum ViewerCommand {
     },
     SetSliceCursor(DVec3),
     ResetSlices,
+    SetReferenceMode(ReferenceMode),
+    SetGlassReference(Option<GlassReference>),
+    ResetGlassReference,
     SelectChannel(usize),
     SetSelection(ChannelSelection),
     SetChannelVisible {
@@ -259,7 +263,8 @@ pub fn apply_command(
             dy_px,
             viewport,
         } => {
-            state.camera.orbit(dx_px, dy_px, viewport);
+            let ref_rot = state.active_reference_rotation();
+            state.camera.orbit(dx_px, dy_px, viewport, ref_rot);
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::Roll3D(rad) => {
@@ -298,7 +303,8 @@ pub fn apply_command(
         ViewerCommand::MoveCameraLocal { local_xyz, dt } => {
             let max_ext = extent.max_element().max(1.0);
             let speed = max_ext * 0.1 * f64::from(state.movement_speed);
-            state.camera.move_local(local_xyz, speed, dt);
+            let ref_rot = state.active_reference_rotation();
+            state.camera.move_local(local_xyz, speed, dt, ref_rot);
             state
                 .slices
                 .set_cursor_world(state.camera.target_world, manifest);
@@ -314,7 +320,8 @@ pub fn apply_command(
             state.mark_all_dirty();
         }
         ViewerCommand::Snap3DAxis(axis) => {
-            state.camera.snap_axis(axis, manifest);
+            let ref_rot = state.active_reference_rotation();
+            state.camera.snap_axis(axis, manifest, ref_rot);
             if let Some(fb) = state.active_focus_bounds() {
                 let bmin = DVec3::new(
                     extent.x * fb.min_norm[0],
@@ -331,7 +338,8 @@ pub fn apply_command(
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetCamera => {
-            state.camera = crate::state::OrbitCameraState::for_manifest(manifest);
+            let ref_rot = state.active_reference_rotation();
+            state.camera = crate::state::OrbitCameraState::for_manifest(manifest, ref_rot);
             if let Some(fb) = state.active_focus_bounds() {
                 let bmin = DVec3::new(
                     extent.x * fb.min_norm[0],
@@ -348,24 +356,7 @@ pub fn apply_command(
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetViewAll => {
-            state.camera = crate::state::OrbitCameraState::for_manifest(manifest);
-            state.slices = crate::state::SliceGroupState::for_manifest(manifest);
-            if let Some(fb) = state.active_focus_bounds() {
-                let bmin = DVec3::new(
-                    extent.x * fb.min_norm[0],
-                    extent.y * fb.min_norm[1],
-                    extent.z * fb.min_norm[2],
-                );
-                let bmax = DVec3::new(
-                    extent.x * fb.max_norm[0],
-                    extent.y * fb.max_norm[1],
-                    extent.z * fb.max_norm[2],
-                );
-                state.camera.frame_bounds(bmin, bmax);
-                state.slices.center_on((bmin + bmax) * 0.5, manifest);
-            }
-            state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
-            state.mark_all_dirty();
+            reset_view_in_active_ref(state, manifest, extent, false);
         }
         ViewerCommand::SetProjectionOrtho(ortho) => {
             if state.camera.orthographic != ortho {
@@ -478,14 +469,90 @@ pub fn apply_command(
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::ResetSlices => {
-            state.slices = crate::state::SliceGroupState::for_manifest(manifest);
+            let ref_rot = state.active_reference_rotation();
+            state.slices = crate::state::SliceGroupState::for_manifest(manifest, ref_rot);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
+        ViewerCommand::SetReferenceMode(mode) => {
+            if mode == ReferenceMode::Glass && state.glass_reference.is_none() {
+                return effects;
+            }
+            if state.reference_mode != mode {
+                state.reference_mode = mode;
+                reset_view_in_active_ref(state, manifest, extent, true);
+            }
+        }
+        ViewerCommand::SetGlassReference(next) => {
+            apply_glass_reference(state, manifest, extent, next);
+        }
+        ViewerCommand::ResetGlassReference => {
+            apply_glass_reference(state, manifest, extent, manifest.glass_reference);
+        }
         other => apply_param_command(state, manifest, extent, other, &mut effects),
     }
 
     effects
+}
+
+fn reset_view_in_active_ref(
+    state: &mut ViewerState,
+    manifest: &Manifest,
+    extent: DVec3,
+    preserve_ortho: bool,
+) {
+    let ref_rot = state.active_reference_rotation();
+    let prev_ortho = state.camera.orthographic;
+    state.camera = crate::state::OrbitCameraState::for_manifest(manifest, ref_rot);
+    if preserve_ortho {
+        state.camera.orthographic = prev_ortho;
+    }
+    state.slices = crate::state::SliceGroupState::for_manifest(manifest, ref_rot);
+    if let Some(fb) = state.active_focus_bounds() {
+        let bmin = DVec3::new(
+            extent.x * fb.min_norm[0],
+            extent.y * fb.min_norm[1],
+            extent.z * fb.min_norm[2],
+        );
+        let bmax = DVec3::new(
+            extent.x * fb.max_norm[0],
+            extent.y * fb.max_norm[1],
+            extent.z * fb.max_norm[2],
+        );
+        state.camera.frame_bounds(bmin, bmax);
+        state.slices.center_on((bmin + bmax) * 0.5, manifest);
+    }
+    state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
+    state.mark_all_dirty();
+}
+
+fn apply_glass_reference(
+    state: &mut ViewerState,
+    manifest: &Manifest,
+    extent: DVec3,
+    next: Option<GlassReference>,
+) {
+    if let Some(gr) = next
+        && !gr.is_valid()
+    {
+        return;
+    }
+    let next = next.map(GlassReference::normalized);
+    if state.glass_reference == next {
+        return;
+    }
+    let old_rot = state.active_reference_rotation();
+    state.glass_reference = next;
+    if next.is_none() && state.reference_mode == ReferenceMode::Glass {
+        state.reference_mode = ReferenceMode::Stage;
+        reset_view_in_active_ref(state, manifest, extent, true);
+    } else if state.reference_mode == ReferenceMode::Glass {
+        let new_rot = state.active_reference_rotation();
+        let delta = (new_rot * old_rot.inverse()).normalize();
+        state.slices.rotation = (delta * state.slices.rotation).normalize();
+        state.camera.orientation = (delta * state.camera.orientation).normalize();
+        state.mark_all_dirty();
+    }
 }

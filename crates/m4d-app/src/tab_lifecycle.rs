@@ -256,6 +256,11 @@ impl AppUi {
     }
 
     fn unload_active_runtime(&mut self, gpu: &GpuContext) {
+        if let Some(TabContent::Start { import_wizard, .. }) =
+            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+        {
+            import_wizard.cancel_glass_detect();
+        }
         self.exit_vr();
         self.roi_interact.clear_all();
         self.roi_plot.reset();
@@ -271,6 +276,11 @@ impl AppUi {
     }
 
     pub(crate) fn park_active_tab(&mut self, gpu: &GpuContext) {
+        if let Some(TabContent::Start { import_wizard, .. }) =
+            self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
+        {
+            import_wizard.cancel_glass_detect();
+        }
         self.exit_vr();
         self.roi_interact.clear_all();
         self.roi_plot.reset();

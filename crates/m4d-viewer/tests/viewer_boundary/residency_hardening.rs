@@ -159,6 +159,7 @@ fn ram_budget_shrink_preserves_published_and_resubmits_evicted_bricks() {
         voxel_spacing_micrometers: Some([1.0, 1.0, 1.0]),
         preferred_physical_unit: Some(PhysicalUnit::Micrometer),
         time_step_seconds: None,
+        glass_reference: None,
         intensity_type: IntensityType::U16,
         brick_core_dim: BRICK_CORE_DIM,
         brick_halo: BRICK_HALO,

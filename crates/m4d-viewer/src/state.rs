@@ -1,6 +1,8 @@
 pub use crate::camera_state::{OrbitCameraState, SliceGroupState};
+use glam::DQuat;
 use m4d_format::{
-    Manifest, PhysicalUnit, auto_contrast_window, os::system_memory, telemetry::GpuMemoryInfo,
+    GlassReference, Manifest, PhysicalUnit, auto_contrast_window, os::system_memory,
+    telemetry::GpuMemoryInfo,
 };
 use m4d_render::{
     ChannelAppearance, ClipBounds, Colormap, Filtering, JitterMode, LightingParams, PickResult,
@@ -118,6 +120,13 @@ pub enum ChannelSelection {
     Intensity(usize),
     Segmentation(u32),
     Tracks(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ReferenceMode {
+    #[default]
+    Stage,
+    Glass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +354,8 @@ pub struct ViewerState {
     pub background: BackgroundPreset,
     pub camera: OrbitCameraState,
     pub slices: SliceGroupState,
+    pub reference_mode: ReferenceMode,
+    pub glass_reference: Option<GlassReference>,
     pub active_tool: ActiveTool,
     pub tool_epoch: u64,
     pub focus_roi: FocusRoiState,
@@ -412,7 +423,7 @@ impl ViewerState {
             });
         }
         let background = BackgroundPreset::Black;
-        let slices = SliceGroupState::for_manifest(manifest);
+        let slices = SliceGroupState::for_manifest(manifest, DQuat::IDENTITY);
         let volume_params = VolumeRenderParams {
             background_srgb: background.srgb(),
             filtering: Filtering::Trilinear,
@@ -438,8 +449,10 @@ impl ViewerState {
             volume_params,
             slice_filtering: Filtering::Nearest,
             background,
-            camera: OrbitCameraState::for_manifest(manifest),
+            camera: OrbitCameraState::for_manifest(manifest, DQuat::IDENTITY),
             slices,
+            reference_mode: ReferenceMode::Stage,
+            glass_reference: manifest.glass_reference,
             active_tool: ActiveTool::Hand,
             tool_epoch: 0,
             focus_roi: FocusRoiState::default(),
@@ -462,6 +475,19 @@ impl ViewerState {
             channels_dirty: true,
             is_interacting: false,
         }
+    }
+
+    pub fn active_reference_rotation(&self) -> DQuat {
+        match self.reference_mode {
+            ReferenceMode::Stage => DQuat::IDENTITY,
+            ReferenceMode::Glass => self
+                .glass_reference
+                .map_or(DQuat::IDENTITY, GlassReference::to_rotation_quat),
+        }
+    }
+
+    pub fn is_glass_reference_overridden(&self, manifest: &Manifest) -> bool {
+        self.glass_reference != manifest.glass_reference
     }
 
     pub fn effective_physical_unit(&self, manifest: &Manifest) -> Option<PhysicalUnit> {

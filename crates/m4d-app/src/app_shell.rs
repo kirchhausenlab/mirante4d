@@ -206,6 +206,7 @@ impl AppUi {
                         if let Some(TabContent::Start { import_wizard, .. }) =
                             self.tabs.get_mut(self.active_tab).map(|t| &mut t.content)
                         {
+                            import_wizard.cancel_glass_detect();
                             import_wizard.open = false;
                             import_wizard.finished = None;
                         }
