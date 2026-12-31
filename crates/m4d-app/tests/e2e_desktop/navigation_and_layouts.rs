@@ -154,7 +154,7 @@ fn linked_slices_wheel_zoom_pan_rotate_roll_no_recenter_and_reset_view() {
             .unwrap()
             .state()
             .slices
-            .rotation
+            .rotation()
             .angle_between(glam::DQuat::IDENTITY)
             < 1e-6
     );
@@ -279,7 +279,7 @@ fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion
     app.click_exact_text("Reset View");
     app.settle(5);
     let pan_t0 = app.app.session().unwrap().state().camera.target_world;
-    let pan_o0 = app.app.session().unwrap().state().camera.orientation;
+    let pan_o0 = app.app.session().unwrap().state().camera.orientation();
     app.drag(
         &[v3_c, Pos2::new(v3_c.x + 50.0, v3_c.y + 30.0)],
         Modifiers::NONE,
@@ -295,7 +295,7 @@ fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion
             .unwrap()
             .state()
             .camera
-            .orientation
+            .orientation()
             .angle_between(pan_o0)
             < 1e-6,
         "bare Left-drag pan in 3D must not rotate camera"
@@ -308,7 +308,7 @@ fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion
         Vec::new(),
     );
     let (w_idle, h_idle, _) = app.read_panel_rgba8(PanelKind::Volume3D);
-    let orient0 = app.app.session().unwrap().state().camera.orientation;
+    let orient0 = app.app.session().unwrap().state().camera.orientation();
     let drag_mid = Pos2::new(v3_c.x + 40.0, v3_c.y - 12.0);
     let drag_end = Pos2::new(v3_c.x + 60.0, v3_c.y - 20.0);
     app.step_events(vec![egui::Event::PointerMoved(v3_c)], shift);
@@ -329,7 +329,7 @@ fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion
             .unwrap()
             .state()
             .camera
-            .orientation
+            .orientation()
             .angle_between(orient0)
             > 0.1
     );
@@ -433,6 +433,258 @@ fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion
             cam.forward()
         );
     }
+}
+
+#[test]
+fn zero_roll_turntable_drag_lifecycle_and_cross_panel_2d_rotation() {
+    let fx = shared_fixtures();
+    let mut app = E2eApp::new(1280, 800);
+    app.open_package(&fx.multi_2lod);
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    let v3_c = app.panel_center(PanelKind::Volume3D);
+    let mut v3_pts = vec![v3_c];
+    for step in 1..=16 {
+        let a = f32::from(step as u16) * (std::f32::consts::TAU / 16.0);
+        v3_pts.push(Pos2::new(
+            v3_c.x + 35.0 * a.cos(),
+            v3_c.y - 30.0 + 25.0 * a.sin(),
+        ));
+    }
+    app.drag(&v3_pts, shift);
+    let (r3, _, _) = app.app.session().unwrap().state().camera.axes();
+    assert!(
+        r3.dot(DVec3::Y).abs() < 1e-6,
+        "3D Shift+Left circular drag must accumulate zero roll: dot={}",
+        r3.dot(DVec3::Y)
+    );
+    assert!(!app.app.session().unwrap().state().has_rotation_drag_latch());
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    let inv_pts: Vec<Pos2> = (0..=14)
+        .map(|i| Pos2::new(v3_c.x, v3_c.y - (i as f32) * 18.0))
+        .collect();
+    app.drag(&inv_pts, shift);
+    assert!(
+        app.app
+            .session()
+            .unwrap()
+            .state()
+            .camera
+            .axes()
+            .1
+            .dot(DVec3::Y)
+            < -0.2,
+        "3D drag must pitch smoothly past 90° without clamping"
+    );
+    assert!(!app.app.session().unwrap().state().has_rotation_drag_latch());
+    let (r_inv0, _, f_inv0) = app.app.session().unwrap().state().camera.axes();
+    app.drag(&[v3_c, Pos2::new(v3_c.x + 35.0, v3_c.y)], shift);
+    let (r_inv1, _, f_inv1) = app.app.session().unwrap().state().camera.axes();
+    assert!(
+        (f_inv1 - f_inv0).dot(r_inv0) > 0.05 && r_inv1.dot(DVec3::Y).abs() < 1e-6,
+        "new 3D horizontal drag while inverted must move front rightward with zero roll"
+    );
+
+    for (panel, expected_v) in [
+        (PanelKind::Xy, DVec3::Y),
+        (PanelKind::Xz, DVec3::Z),
+        (PanelKind::Yz, DVec3::Y),
+    ] {
+        app.click_exact_text("Reset View");
+        app.settle(5);
+        let c = app.panel_center(panel);
+        let mut pts = vec![c];
+        for step in 1..=14 {
+            let a = f32::from(step as u16) * (std::f32::consts::TAU / 14.0);
+            pts.push(Pos2::new(c.x + 30.0 * a.cos(), c.y - 25.0 + 22.0 * a.sin()));
+        }
+        app.drag(&pts, shift);
+        let (u, _, _) = app.app.session().unwrap().state().slices.axes_for(panel);
+        assert!(
+            u.dot(expected_v).abs() < 1e-6,
+            "2D {panel:?} circular Shift+Left drag must keep zero roll around own vertical: dot={}",
+            u.dot(expected_v)
+        );
+        assert!(!app.app.session().unwrap().state().has_rotation_drag_latch());
+    }
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    let xy_c = app.panel_center(PanelKind::Xy);
+    let xz_c = app.panel_center(PanelKind::Xz);
+    app.drag(&[xy_c, Pos2::new(xy_c.x + 160.0, xy_c.y)], shift);
+    let (u_xz0, v_xz0, n_xz0) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xz);
+    app.drag(&[xz_c, Pos2::new(xz_c.x + 35.0, xz_c.y)], shift);
+    let (u_xz1, _, n_xz1) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xz);
+    assert!(
+        (n_xz1 - n_xz0).dot(u_xz0) > 0.05 && u_xz1.dot(v_xz0).abs() < 1e-6,
+        "XY yaw followed by XZ drag must move XZ rightward without swapped axes or roll"
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    app.step_events(vec![egui::Event::PointerMoved(xy_c)], shift);
+    app.step_events(
+        vec![egui::Event::PointerButton {
+            pos: xy_c,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: shift,
+        }],
+        shift,
+    );
+    app.step_events(
+        vec![egui::Event::PointerMoved(Pos2::new(xy_c.x + 20.0, xy_c.y))],
+        shift,
+    );
+    assert!(app.app.session().unwrap().state().has_rotation_drag_latch());
+    app.step_events(
+        vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: shift,
+        }],
+        shift,
+    );
+    assert!(
+        !app.app.session().unwrap().state().has_rotation_drag_latch(),
+        "Esc aborting a 2D Shift+Left drag must clear yaw_sign_latch"
+    );
+    app.step_events(
+        vec![egui::Event::PointerButton {
+            pos: Pos2::new(xy_c.x + 20.0, xy_c.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: shift,
+        }],
+        Modifiers::NONE,
+    );
+
+    app.step_events(vec![egui::Event::PointerMoved(xy_c)], shift);
+    app.step_events(
+        vec![egui::Event::PointerButton {
+            pos: xy_c,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: shift,
+        }],
+        shift,
+    );
+    app.step_events(
+        vec![egui::Event::PointerMoved(Pos2::new(xy_c.x + 20.0, xy_c.y))],
+        shift,
+    );
+    assert!(app.app.session().unwrap().state().has_rotation_drag_latch());
+    assert!(!app.app.session().unwrap().state().is_interacting);
+    app.step_events(vec![egui::Event::WindowFocused(false)], shift);
+    assert!(
+        !app.app.session().unwrap().state().has_rotation_drag_latch(),
+        "window blur during a 2D Shift+Left drag must clear yaw_sign_latch even when is_interacting is false"
+    );
+    app.step_events(
+        vec![
+            egui::Event::WindowFocused(true),
+            egui::Event::PointerButton {
+                pos: Pos2::new(xy_c.x + 20.0, xy_c.y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    app.step_events(vec![egui::Event::PointerMoved(v3_c)], shift);
+    app.step_events(
+        vec![egui::Event::PointerButton {
+            pos: v3_c,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: shift,
+        }],
+        shift,
+    );
+    for i in 1..=14 {
+        app.step_events(
+            vec![egui::Event::PointerMoved(Pos2::new(
+                v3_c.x + 8.0,
+                v3_c.y - (i as f32) * 18.0,
+            ))],
+            shift,
+        );
+    }
+    assert!(app.app.session().unwrap().state().has_rotation_drag_latch());
+    assert!(
+        app.app
+            .session()
+            .unwrap()
+            .state()
+            .camera
+            .axes()
+            .1
+            .dot(DVec3::Y)
+            < -0.2
+    );
+    let end_p = Pos2::new(v3_c.x + 8.0, v3_c.y - 14.0 * 18.0);
+    app.step_events(
+        vec![
+            egui::Event::PointerButton {
+                pos: end_p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            },
+            egui::Event::PointerButton {
+                pos: v3_c,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift,
+            },
+            egui::Event::PointerMoved(Pos2::new(v3_c.x + 12.0, v3_c.y)),
+        ],
+        shift,
+    );
+    let (r_sf0, _, f_sf0) = app.app.session().unwrap().state().camera.axes();
+    app.step_events(
+        vec![egui::Event::PointerMoved(Pos2::new(v3_c.x + 36.0, v3_c.y))],
+        shift,
+    );
+    let (_, _, f_sf1) = app.app.session().unwrap().state().camera.axes();
+    assert!(
+        (f_sf1 - f_sf0).dot(r_sf0) > 0.02,
+        "single-frame release+re-press must clear stale yaw_sign_latch so inverted drag moves front rightward"
+    );
+    app.step_events(
+        vec![egui::Event::PointerButton {
+            pos: Pos2::new(v3_c.x + 36.0, v3_c.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
 }
 
 #[test]

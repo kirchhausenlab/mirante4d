@@ -486,6 +486,10 @@ impl ViewerState {
         }
     }
 
+    pub fn has_rotation_drag_latch(&self) -> bool {
+        self.camera.has_drag_latch() || self.slices.has_drag_latch()
+    }
+
     pub fn is_glass_reference_overridden(&self, manifest: &Manifest) -> bool {
         self.glass_reference != manifest.glass_reference
     }

@@ -46,6 +46,35 @@ pub fn show_viewports(
     let layout = session.state().layout;
     let gap = 1.0;
 
+    let (
+        primary_down_in,
+        primary_pressed_in,
+        primary_released_in,
+        shift_held_in,
+        ctrl_held_in,
+        secondary_down_in,
+    ) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.modifiers.shift,
+            i.modifiers.ctrl || i.modifiers.command,
+            i.pointer.secondary_down(),
+        )
+    });
+    if (!primary_down_in
+        || primary_pressed_in
+        || primary_released_in
+        || !shift_held_in
+        || ctrl_held_in
+        || secondary_down_in
+        || ui.ctx().dragged_id().is_none())
+        && session.state().has_rotation_drag_latch()
+    {
+        session.dispatch(ViewerCommand::EndNavigationDrag);
+    }
+
     match layout {
         LayoutMode::FourPanelRight | LayoutMode::FourPanelLeft => {
             let (top, bot) = if layout == LayoutMode::FourPanelRight {

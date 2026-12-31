@@ -327,7 +327,7 @@ fn oriented_roi_oblique_draw_align_slice_and_overhang_focus_bounds() {
     assert_eq!(shape.flat_local_axis(), Some(2));
     assert!(shape.local_axes()[2].dot(n).abs() > 0.9999);
 
-    let rot_before = session.state().slices.rotation;
+    let rot_before = session.state().slices.rotation();
     let cam_before = session.state().camera.target_world;
     let rec = session
         .annotations_mut()
@@ -336,11 +336,11 @@ fn oriented_roi_oblique_draw_align_slice_and_overhang_focus_bounds() {
         .add_roi(Some("Oblique"), shape, Some(0), None, false)
         .unwrap();
     session.select_saved_roi(rec.id, false);
-    assert_eq!(session.state().slices.rotation, rot_before);
+    assert_eq!(session.state().slices.rotation(), rot_before);
     assert_eq!(session.state().camera.target_world, cam_before);
 
     assert!(session.align_slice_to_active_roi());
-    let aligned_n = session.state().slices.rotation * DVec3::Z;
+    let aligned_n = session.state().slices.rotation() * DVec3::Z;
     assert!(aligned_n.dot(shape.local_axes()[2]).abs() > 0.9999);
 
     let overhang = RoiShape::Box {

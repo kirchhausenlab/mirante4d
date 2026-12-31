@@ -60,6 +60,8 @@ impl ViewerSession {
         state.hover = None;
         state.hover_panel = None;
         state.is_interacting = false;
+        state.camera.end_drag();
+        state.slices.end_drag();
         state.focus_roi.draft_bounds = None;
         ParkedSession {
             path: self.path,
@@ -109,6 +111,8 @@ impl ViewerSession {
         state.hover = None;
         state.hover_panel = None;
         state.is_interacting = false;
+        state.camera.end_drag();
+        state.slices.end_drag();
         state.focus_roi.draft_bounds = None;
         state.channels_dirty = true;
         state.mark_all_dirty();

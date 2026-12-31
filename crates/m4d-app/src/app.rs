@@ -265,6 +265,9 @@ impl AppUi {
             if session.state().is_interacting {
                 session.dispatch(ViewerCommand::SetInteracting(false));
             }
+            if session.state().has_rotation_drag_latch() {
+                session.dispatch(ViewerCommand::EndNavigationDrag);
+            }
         }
         self.roi_interact.clear_all();
         self.needs_repaint = true;

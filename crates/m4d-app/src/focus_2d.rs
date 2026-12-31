@@ -264,7 +264,7 @@ pub fn draw_focus_2d_overlay(
 }
 
 pub fn is_axis_aligned_slice(session: &ViewerSession) -> bool {
-    session.state().slices.rotation.w.abs() > 0.9999
+    session.state().slices.rotation().w.abs() > 0.9999
 }
 
 fn draw_oblique_focus_polygon(

@@ -250,7 +250,7 @@ fn import_auto_detect_invalidation_viewer_toggle_and_settings_override() {
             .unwrap()
             .state()
             .slices
-            .rotation
+            .rotation()
             .dot(q_glass)
             .abs()
             - 1.0)
@@ -296,7 +296,7 @@ fn import_auto_detect_invalidation_viewer_toggle_and_settings_override() {
             .unwrap()
             .state()
             .slices
-            .rotation
+            .rotation()
             .dot(overridden.to_rotation_quat())
             .abs()
             - 1.0)

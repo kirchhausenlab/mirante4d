@@ -279,8 +279,8 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     assert!(!app.app.session().unwrap().state().focus_roi.active);
     assert_eq!(app.app.session().unwrap().last_published_volume_lod(), 1);
     assert_eq!(
-        app.app.session().unwrap().state().camera.orientation,
-        cam_before.orientation
+        app.app.session().unwrap().state().camera.orientation(),
+        cam_before.orientation()
     );
     assert_eq!(
         app.app.session().unwrap().state().camera.target_world,

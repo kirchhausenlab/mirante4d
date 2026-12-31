@@ -1106,7 +1106,7 @@ fn oriented_roi_manager_align_slice_and_reset_rotation() {
 
     app.click_exact_text("Align slice");
     app.step();
-    let aligned_n = app.app.session().unwrap().state().slices.rotation * glam::DVec3::Z;
+    let aligned_n = app.app.session().unwrap().state().slices.rotation() * glam::DVec3::Z;
     assert!(
         aligned_n.dot(shape.local_axes()[2]).abs() > 0.999,
         "Align slice must align 2D slice rotation to oriented ROI plane"

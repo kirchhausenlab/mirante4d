@@ -171,8 +171,8 @@ fn focus_view_refines_roi_to_l0_under_tight_vram_and_preserves_camera_on_exit() 
     );
     assert_eq!(session.state().camera.distance, cam_before_exit.distance);
     assert_eq!(
-        session.state().camera.orientation,
-        cam_before_exit.orientation
+        session.state().camera.orientation(),
+        cam_before_exit.orientation()
     );
 
     let mut restored_lod = 99;
@@ -257,7 +257,10 @@ fn park_and_resume_preserves_state_and_unsaved_annotations_and_auto_vram_is_capp
         .unwrap_or_else(|(_, e)| panic!("resume failed: {e}"));
     assert_eq!(resumed.state().timepoint, 2);
     assert_eq!(resumed.state().focus_roi.bounds, roi);
-    assert_eq!(resumed.state().camera.orientation, cam_before.orientation);
+    assert_eq!(
+        resumed.state().camera.orientation(),
+        cam_before.orientation()
+    );
     assert!(resumed.annotations().has_unsaved_changes());
     assert!(!resumed.has_undo_or_redo());
     assert_eq!(

@@ -1,12 +1,17 @@
 use crate::state::{AxisSnap, PanelKind};
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use m4d_format::{Manifest, dataset_physical_center, dataset_physical_extent};
 use m4d_render::{CameraView, Projection, SlicePlane};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitCameraState {
     pub target_world: DVec3,
-    pub orientation: DQuat,
+    orientation: DQuat,
+    local_base: DQuat,
+    yaw: f64,
+    pitch: f64,
+    yaw_sign_latch: Option<f64>,
     pub distance: f64,
     pub fov_rad: f64,
     pub orthographic: bool,
@@ -14,8 +19,43 @@ pub struct OrbitCameraState {
 }
 
 fn base_camera_orientation() -> DQuat {
-    let rot = glam::DMat3::from_cols(DVec3::X, DVec3::NEG_Y, DVec3::NEG_Z);
+    let rot = DMat3::from_cols(DVec3::X, DVec3::NEG_Y, DVec3::NEG_Z);
     DQuat::from_mat3(&rot).normalize()
+}
+
+fn turntable_quat(yaw: f64, pitch: f64) -> DQuat {
+    (DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch)).normalize()
+}
+
+fn wrap_angle(a: f64) -> f64 {
+    let r = a.rem_euclid(TAU);
+    if r > PI { r - TAU } else { r }
+}
+
+fn panel_basis_quat(kind: PanelKind) -> DQuat {
+    match kind {
+        PanelKind::Xy | PanelKind::Volume3D => DQuat::IDENTITY,
+        PanelKind::Xz => {
+            DQuat::from_mat3(&DMat3::from_cols(DVec3::X, DVec3::Z, DVec3::NEG_Y)).normalize()
+        }
+        PanelKind::Yz => {
+            DQuat::from_mat3(&DMat3::from_cols(DVec3::Z, DVec3::Y, DVec3::NEG_X)).normalize()
+        }
+    }
+}
+
+fn camera_quat(ref_rot: DQuat, local_base: DQuat, yaw: f64, pitch: f64) -> DQuat {
+    (ref_rot.normalize()
+        * local_base.normalize()
+        * turntable_quat(yaw, pitch)
+        * base_camera_orientation())
+    .normalize()
+}
+
+fn slice_quat(kind: PanelKind, ref_rot: DQuat, rot_base: DQuat, yaw: f64, pitch: f64) -> DQuat {
+    let b = panel_basis_quat(kind);
+    (ref_rot.normalize() * rot_base.normalize() * b * turntable_quat(yaw, pitch) * b.inverse())
+        .normalize()
 }
 
 fn projected_extent_in_ref(extent: DVec3, ref_rot: DQuat) -> DVec3 {
@@ -39,12 +79,32 @@ impl OrbitCameraState {
         let distance = (half_front / (fov_rad * 0.5).tan()) + extent.z * 0.5;
         Self {
             target_world: center,
-            orientation: (ref_rot * base_camera_orientation()).normalize(),
+            orientation: camera_quat(ref_rot, DQuat::IDENTITY, 0.0, 0.0),
+            local_base: DQuat::IDENTITY,
+            yaw: 0.0,
+            pitch: 0.0,
+            yaw_sign_latch: None,
             distance,
             fov_rad,
             orthographic: false,
             ortho_half_height: half_front,
         }
+    }
+
+    pub fn orientation(&self) -> DQuat {
+        self.orientation
+    }
+
+    pub fn has_drag_latch(&self) -> bool {
+        self.yaw_sign_latch.is_some()
+    }
+
+    pub(crate) fn end_drag(&mut self) {
+        self.yaw_sign_latch = None;
+    }
+
+    pub(crate) fn sync_reference(&mut self, new_rot: DQuat) {
+        self.orientation = camera_quat(new_rot, self.local_base, self.yaw, self.pitch);
     }
 
     pub fn axes(&self) -> (DVec3, DVec3, DVec3) {
@@ -78,22 +138,35 @@ impl OrbitCameraState {
         }
     }
 
-    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
-        let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
-        let sens = std::f64::consts::PI / min_dim;
-        let (right, down, _) = self.axes();
-        let rot_vec = down * (dx_px * sens) + right * (-dy_px * sens);
-        if rot_vec.length_squared() <= 1e-24 {
+    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2], ref_rot: DQuat) {
+        if !dx_px.is_finite() || !dy_px.is_finite() || (dx_px == 0.0 && dy_px == 0.0) {
             return;
         }
-        let q = DQuat::from_scaled_axis(rot_vec);
-        self.orientation = (q * self.orientation).normalize();
+        let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
+        let sens = PI / min_dim;
+        let d_pitch = dy_px * sens;
+        let d_yaw_mag = dx_px * sens;
+        if !d_pitch.is_finite() || !d_yaw_mag.is_finite() {
+            return;
+        }
+        self.pitch = wrap_angle(self.pitch - wrap_angle(d_pitch));
+        if dx_px != 0.0 {
+            let yaw_sign = *self
+                .yaw_sign_latch
+                .get_or_insert_with(|| if self.pitch.cos() >= 0.0 { 1.0 } else { -1.0 });
+            self.yaw = wrap_angle(self.yaw + yaw_sign * wrap_angle(d_yaw_mag));
+        }
+        self.orientation = camera_quat(ref_rot, self.local_base, self.yaw, self.pitch);
     }
 
-    pub fn roll(&mut self, rad: f64) {
-        let (_, _, forward) = self.axes();
-        let q = DQuat::from_axis_angle(forward, rad);
-        self.orientation = (q * self.orientation).normalize();
+    pub fn roll(&mut self, rad: f64, ref_rot: DQuat) {
+        if !rad.is_finite() || rad == 0.0 {
+            return;
+        }
+        let local_fwd =
+            (self.local_base * turntable_quat(self.yaw, self.pitch) * DVec3::Z).normalize();
+        self.local_base = (DQuat::from_axis_angle(local_fwd, rad) * self.local_base).normalize();
+        self.orientation = camera_quat(ref_rot, self.local_base, self.yaw, self.pitch);
     }
 
     pub fn move_local(&mut self, local_xyz: DVec3, speed_world: f64, dt: f64) {
@@ -150,24 +223,31 @@ impl OrbitCameraState {
 
     pub fn snap_axis(&mut self, axis: AxisSnap, manifest: &Manifest, ref_rot: DQuat) {
         self.target_world = dataset_physical_center(manifest);
-        let (right, down, forward) = match axis {
-            AxisSnap::PosZ => (DVec3::X, DVec3::Y, DVec3::Z),
-            AxisSnap::NegZ => (DVec3::NEG_X, DVec3::Y, DVec3::NEG_Z),
-            AxisSnap::PosX => (DVec3::NEG_Z, DVec3::Y, DVec3::X),
-            AxisSnap::NegX => (DVec3::Z, DVec3::Y, DVec3::NEG_X),
-            AxisSnap::PosY => (DVec3::X, DVec3::NEG_Z, DVec3::Y),
-            AxisSnap::NegY => (DVec3::X, DVec3::Z, DVec3::NEG_Y),
+        let (yaw, pitch) = match axis {
+            AxisSnap::PosZ => (0.0, 0.0),
+            AxisSnap::NegZ => (PI, 0.0),
+            AxisSnap::PosX => (FRAC_PI_2, 0.0),
+            AxisSnap::NegX => (-FRAC_PI_2, 0.0),
+            AxisSnap::PosY => (0.0, -FRAC_PI_2),
+            AxisSnap::NegY => (0.0, FRAC_PI_2),
         };
-        let rot = glam::DMat3::from_cols(right, -down, -forward);
-        let local_q = DQuat::from_mat3(&rot).normalize();
-        self.orientation = (ref_rot.normalize() * local_q).normalize();
+        self.local_base = DQuat::IDENTITY;
+        self.yaw = yaw;
+        self.pitch = pitch;
+        self.yaw_sign_latch = None;
+        self.orientation = camera_quat(ref_rot, self.local_base, self.yaw, self.pitch);
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SliceGroupState {
     pub cursor_world: DVec3,
-    pub rotation: DQuat,
+    rotation: DQuat,
+    rot_panel: Option<PanelKind>,
+    rot_base: DQuat,
+    rot_yaw: f64,
+    rot_pitch: f64,
+    yaw_sign_latch: Option<f64>,
     pub pan_uv_xy: [f64; 2],
     pub pan_uv_xz: [f64; 2],
     pub pan_uv_yz: [f64; 2],
@@ -185,6 +265,11 @@ impl SliceGroupState {
         Self {
             cursor_world: center,
             rotation: ref_rot,
+            rot_panel: None,
+            rot_base: DQuat::IDENTITY,
+            rot_yaw: 0.0,
+            rot_pitch: 0.0,
+            yaw_sign_latch: None,
             pan_uv_xy: [0.0, 0.0],
             pan_uv_xz: [0.0, 0.0],
             pan_uv_yz: [0.0, 0.0],
@@ -192,6 +277,51 @@ impl SliceGroupState {
             half_height_xz: init_hh,
             half_height_yz: init_hh,
         }
+    }
+
+    pub fn rotation(&self) -> DQuat {
+        self.rotation
+    }
+
+    pub fn has_drag_latch(&self) -> bool {
+        self.yaw_sign_latch.is_some()
+    }
+
+    pub(crate) fn end_drag(&mut self) {
+        self.yaw_sign_latch = None;
+    }
+
+    pub(crate) fn set_rotation(&mut self, rotation: DQuat) {
+        let len_sq = rotation.length_squared();
+        if !rotation.is_finite() || !len_sq.is_finite() || len_sq <= 1e-12 {
+            return;
+        }
+        self.rotation = rotation.normalize();
+        self.rot_panel = None;
+        self.rot_base = DQuat::IDENTITY;
+        self.rot_yaw = 0.0;
+        self.rot_pitch = 0.0;
+        self.yaw_sign_latch = None;
+    }
+
+    pub(crate) fn apply_reference_delta(&mut self, old_rot: DQuat, new_rot: DQuat) {
+        if let Some(kind) = self.rot_panel {
+            self.rotation = slice_quat(kind, new_rot, self.rot_base, self.rot_yaw, self.rot_pitch);
+        } else {
+            let delta = (new_rot.normalize() * old_rot.normalize().inverse()).normalize();
+            self.rotation = (delta * self.rotation).normalize();
+        }
+    }
+
+    fn ensure_rot_panel(&mut self, kind: PanelKind, ref_rot: DQuat) {
+        if self.rot_panel == Some(kind) {
+            return;
+        }
+        self.rot_base = (ref_rot.normalize().inverse() * self.rotation).normalize();
+        self.rot_panel = Some(kind);
+        self.rot_yaw = 0.0;
+        self.rot_pitch = 0.0;
+        self.yaw_sign_latch = None;
     }
 
     pub fn axes_for(&self, kind: PanelKind) -> (DVec3, DVec3, DVec3) {
@@ -265,28 +395,53 @@ impl SliceGroupState {
         self.set_cursor_world(next, manifest);
     }
 
-    pub fn rotate(&mut self, kind: PanelKind, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
-        if !kind.is_slice() {
+    pub fn rotate(
+        &mut self,
+        kind: PanelKind,
+        dx_px: f64,
+        dy_px: f64,
+        viewport: [u32; 2],
+        ref_rot: DQuat,
+    ) {
+        if !kind.is_slice()
+            || !dx_px.is_finite()
+            || !dy_px.is_finite()
+            || (dx_px == 0.0 && dy_px == 0.0)
+        {
             return;
         }
         let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
-        let sens = std::f64::consts::PI / min_dim;
-        let (u_axis, v_axis, _) = self.axes_for(kind);
-        let rot_vec = v_axis * (dx_px * sens) + u_axis * (-dy_px * sens);
-        if rot_vec.length_squared() <= 1e-24 {
+        let sens = PI / min_dim;
+        let d_pitch = dy_px * sens;
+        let d_yaw_mag = dx_px * sens;
+        if !d_pitch.is_finite() || !d_yaw_mag.is_finite() {
             return;
         }
-        let q = DQuat::from_scaled_axis(rot_vec);
-        self.rotation = (q * self.rotation).normalize();
+        self.ensure_rot_panel(kind, ref_rot);
+        self.rot_pitch = wrap_angle(self.rot_pitch - wrap_angle(d_pitch));
+        if dx_px != 0.0 {
+            let yaw_sign = *self.yaw_sign_latch.get_or_insert_with(|| {
+                if self.rot_pitch.cos() >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            });
+            self.rot_yaw = wrap_angle(self.rot_yaw + yaw_sign * wrap_angle(d_yaw_mag));
+        }
+        self.rotation = slice_quat(kind, ref_rot, self.rot_base, self.rot_yaw, self.rot_pitch);
     }
 
-    pub fn roll(&mut self, kind: PanelKind, rad: f64) {
-        if !kind.is_slice() {
+    pub fn roll(&mut self, kind: PanelKind, rad: f64, ref_rot: DQuat) {
+        if !kind.is_slice() || !rad.is_finite() || rad == 0.0 {
             return;
         }
-        let (_, _, n_axis) = self.axes_for(kind);
-        let q = DQuat::from_axis_angle(n_axis, rad);
-        self.rotation = (q * self.rotation).normalize();
+        self.ensure_rot_panel(kind, ref_rot);
+        let b = panel_basis_quat(kind);
+        let local_n = (self.rot_base * b * turntable_quat(self.rot_yaw, self.rot_pitch) * DVec3::Z)
+            .normalize();
+        self.rot_base = (DQuat::from_axis_angle(local_n, rad) * self.rot_base).normalize();
+        self.rotation = slice_quat(kind, ref_rot, self.rot_base, self.rot_yaw, self.rot_pitch);
     }
 
     pub fn zoom(

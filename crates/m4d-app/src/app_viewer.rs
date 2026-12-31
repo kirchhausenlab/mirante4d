@@ -106,6 +106,9 @@ impl AppUi {
                 if session.state().is_interacting {
                     session.dispatch(ViewerCommand::SetInteracting(false));
                 }
+                if session.state().has_rotation_drag_latch() {
+                    session.dispatch(ViewerCommand::EndNavigationDrag);
+                }
                 let (primary_down, secondary_down) =
                     ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
                 if primary_down {

@@ -274,7 +274,8 @@ pub(crate) fn handle_panel_input(
             let pick = session.pick_panel(kind, px, py, vp);
             if pick.hit {
                 if kind == PanelKind::Volume3D {
-                    let fwd = (session.state().camera.orientation * glam::DVec3::NEG_Z).normalize();
+                    let fwd =
+                        (session.state().camera.orientation() * glam::DVec3::NEG_Z).normalize();
                     let plane_n = pick.surface_normal.unwrap_or(-fwd);
                     ui.data_mut(|d| d.insert_temp(stroke_plane_id, (pick.world_pos, plane_n)));
                 }
@@ -435,12 +436,12 @@ fn execute_active_tool_press(
         ActiveTool::Seg(tool)
             if matches!(session.state().selection, ChannelSelection::Segmentation(_)) =>
         {
-            let slice_rot = session.state().slices.rotation;
+            let slice_rot = session.state().slices.rotation();
             let sp = session.manifest().effective_spacing_micrometers();
             let world_normal = if kind.is_slice() {
                 session.state().slices.axes_for(kind).2
             } else {
-                (session.state().camera.orientation * glam::DVec3::NEG_Z).normalize_or_zero()
+                (session.state().camera.orientation() * glam::DVec3::NEG_Z).normalize_or_zero()
             };
             let plane_normal = Some(
                 glam::DVec3::new(

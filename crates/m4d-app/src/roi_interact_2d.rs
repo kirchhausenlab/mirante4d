@@ -179,7 +179,7 @@ pub fn handle_roi_2d_input(
                             p0: draw.p0,
                             panel: kind,
                             plane_basis: draw.plane_basis,
-                            slice_rotation: session.state().slices.rotation,
+                            slice_rotation: session.state().slices.rotation(),
                             plane_origin: plane.origin_world,
                             prev_active: draw.prev_active,
                         });
@@ -324,7 +324,7 @@ pub fn handle_roi_2d_input(
             let plane_unchanged = pending.panel == kind
                 && pending
                     .slice_rotation
-                    .dot(session.state().slices.rotation)
+                    .dot(session.state().slices.rotation())
                     .abs()
                     > ALIGNED_AXIS_DOT_MIN
                 && (plane.origin_world - pending.plane_origin).dot(n).abs() <= eps_plane;

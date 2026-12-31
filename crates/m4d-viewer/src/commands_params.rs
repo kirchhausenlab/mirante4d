@@ -367,6 +367,10 @@ pub(crate) fn apply_param_command(
                 state.is_interacting = interacting;
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
+            if !interacting {
+                state.camera.end_drag();
+                state.slices.end_drag();
+            }
         }
         ViewerCommand::SetBudgets {
             ram_bytes,

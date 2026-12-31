@@ -58,6 +58,7 @@ pub enum ViewerCommand {
         kind: PanelKind,
         rad: f64,
     },
+    EndNavigationDrag,
     ZoomSlice {
         kind: PanelKind,
         factor: f64,
@@ -269,11 +270,13 @@ pub fn apply_command(
             dy_px,
             viewport,
         } => {
-            state.camera.orbit(dx_px, dy_px, viewport);
+            let ref_rot = state.active_reference_rotation();
+            state.camera.orbit(dx_px, dy_px, viewport, ref_rot);
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::Roll3D(rad) => {
-            state.camera.roll(rad);
+            let ref_rot = state.active_reference_rotation();
+            state.camera.roll(rad, ref_rot);
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::Pan3D {
@@ -413,18 +416,24 @@ pub fn apply_command(
             dy_px,
             viewport,
         } => {
-            state.slices.rotate(kind, dx_px, dy_px, viewport);
+            let ref_rot = state.active_reference_rotation();
+            state.slices.rotate(kind, dx_px, dy_px, viewport, ref_rot);
             state.mark_slices_dirty();
             if state.show_slice_planes_3d {
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
         }
         ViewerCommand::RollSlice { kind, rad } => {
-            state.slices.roll(kind, rad);
+            let ref_rot = state.active_reference_rotation();
+            state.slices.roll(kind, rad, ref_rot);
             state.mark_slices_dirty();
             if state.show_slice_planes_3d {
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
+        }
+        ViewerCommand::EndNavigationDrag => {
+            state.camera.end_drag();
+            state.slices.end_drag();
         }
         ViewerCommand::ZoomSlice {
             kind,
@@ -484,7 +493,7 @@ pub fn apply_command(
             rotation,
         } => {
             state.slices.center_on(center_world, manifest);
-            state.slices.rotation = rotation.normalize();
+            state.slices.set_rotation(rotation);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_slices_dirty();
@@ -579,9 +588,8 @@ fn apply_glass_reference(
         reset_view_in_active_ref(state, manifest, extent, true);
     } else if state.reference_mode == ReferenceMode::Glass {
         let new_rot = state.active_reference_rotation();
-        let delta = (new_rot * old_rot.inverse()).normalize();
-        state.slices.rotation = (delta * state.slices.rotation).normalize();
-        state.camera.orientation = (delta * state.camera.orientation).normalize();
+        state.slices.apply_reference_delta(old_rot, new_rot);
+        state.camera.sync_reference(new_rot);
         state.mark_all_dirty();
     }
 }
