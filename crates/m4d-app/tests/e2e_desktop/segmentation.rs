@@ -40,11 +40,29 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
     app.step();
 
     let xy_c = app.panel_center(PanelKind::Xy);
-    app.ctrl_drag(&[
-        Pos2::new(xy_c.x - 30.0, xy_c.y),
-        xy_c,
-        Pos2::new(xy_c.x + 30.0, xy_c.y),
-    ]);
+    app.ctrl_right_click(xy_c);
+    app.settle(5);
+    assert_eq!(
+        app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .seg()
+            .unwrap()
+            .undo_history()
+            .undo_len(),
+        0,
+        "Ctrl+Right-click must not paint segmentation strokes"
+    );
+
+    app.right_drag(
+        &[
+            Pos2::new(xy_c.x - 30.0, xy_c.y),
+            xy_c,
+            Pos2::new(xy_c.x + 30.0, xy_c.y),
+        ],
+        Modifiers::NONE,
+    );
     app.settle(5);
     assert_eq!(
         app.app
@@ -72,10 +90,13 @@ fn segmentation_paint_single_undo_escape_cancel_redo_visibility_and_crash_recove
     app.step();
     assert!(app.find_text_containing("[Label 1]").is_some());
 
-    app.ctrl_drag_and_escape(&[
-        Pos2::new(xy_c.x - 40.0, xy_c.y + 40.0),
-        Pos2::new(xy_c.x + 40.0, xy_c.y + 40.0),
-    ]);
+    app.right_drag_and_escape(
+        &[
+            Pos2::new(xy_c.x - 40.0, xy_c.y + 40.0),
+            Pos2::new(xy_c.x + 40.0, xy_c.y + 40.0),
+        ],
+        Modifiers::NONE,
+    );
     app.settle(5);
     assert_eq!(
         app.app
@@ -256,7 +277,7 @@ fn segmentation_3d_disk_brush_clipping_full_footprint_and_erase_fill() {
     };
     app.settle(5);
 
-    app.ctrl_click(app.panel_center(PanelKind::Volume3D));
+    app.right_click_pos(app.panel_center(PanelKind::Volume3D));
     app.settle(5);
     assert!(
         !app.app
@@ -285,7 +306,7 @@ fn segmentation_3d_disk_brush_clipping_full_footprint_and_erase_fill() {
     app.settle(5);
 
     let xy_c = app.panel_center(PanelKind::Xy);
-    app.ctrl_click(xy_c);
+    app.right_click_pos(xy_c);
     app.settle(5);
     assert_eq!(
         app.app
@@ -306,7 +327,7 @@ fn segmentation_3d_disk_brush_clipping_full_footprint_and_erase_fill() {
             SegToolKind::EraseFill,
         )));
     app.app.session_mut().unwrap().annotations_mut().fill_scope = FillScope::Volume3D;
-    app.ctrl_click(xy_c);
+    app.right_click_pos(xy_c);
     app.settle(5);
     assert_eq!(
         app.app
@@ -350,7 +371,7 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
         xy_rect.left() + xy_rect.width() * 0.42,
         xy_rect.top() + xy_rect.height() * 0.42,
     );
-    app.ctrl_click(q0);
+    app.right_click_pos(q0);
     app.settle(30);
     assert_eq!(
         app.app
@@ -383,7 +404,7 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
         s.mark_all_dirty();
     }
     app.settle(5);
-    app.ctrl_click(q0);
+    app.right_click_pos(q0);
     app.settle(30);
     assert_eq!(
         app.app
@@ -415,7 +436,7 @@ fn segmentation_connected_fill_pick_label_export_tiff_and_invalid_load() {
     app.move_pointer(q0);
     app.step();
     assert_eq!(app.app.session().unwrap().annotations().active_label_id, 2);
-    app.ctrl_click(q0);
+    app.right_click_pos(q0);
     assert_eq!(app.app.session().unwrap().annotations().active_label_id, 1);
 
     app.click_exact_text("File");
@@ -496,7 +517,7 @@ fn expand_shrink_runs_async_from_apply_and_ignores_background_clicks() {
 
     let xy_rect = app.panel_rect(PanelKind::Xy);
     let corner = Pos2::new(xy_rect.left() + 12.0, xy_rect.top() + 12.0);
-    app.ctrl_click(corner);
+    app.right_click_pos(corner);
     app.settle(5);
     assert!(
         !app.app

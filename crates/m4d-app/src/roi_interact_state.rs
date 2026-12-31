@@ -119,7 +119,9 @@ pub enum ActiveRoiGesture {
 #[derive(Debug, Default)]
 pub struct RoiInteractState {
     pub ctrl_press_latched: bool,
-    pub esc_canceled_press: bool,
+    pub esc_canceled_primary: bool,
+    pub esc_canceled_secondary: bool,
+    pub primary_drag_moved: bool,
     pub pending_p0: Option<PendingRoiP0>,
     pub roi_gesture: Option<ActiveRoiGesture>,
     pub focus_drag_2d: Option<FocusDrag2d>,
@@ -182,7 +184,9 @@ impl RoiInteractState {
 
     pub fn clear_all(&mut self) {
         self.ctrl_press_latched = false;
-        self.esc_canceled_press = false;
+        self.esc_canceled_primary = false;
+        self.esc_canceled_secondary = false;
+        self.primary_drag_moved = false;
         self.pending_p0 = None;
         self.roi_gesture = None;
         self.focus_drag_2d = None;
@@ -192,10 +196,14 @@ impl RoiInteractState {
         self.plot_hover_world = None;
     }
 
-    pub fn clear_latches_if_released(&mut self, primary_down: bool) {
+    pub fn clear_latches_if_released(&mut self, primary_down: bool, secondary_down: bool) {
         if !primary_down {
             self.ctrl_press_latched = false;
-            self.esc_canceled_press = false;
+            self.esc_canceled_primary = false;
+            self.primary_drag_moved = false;
+        }
+        if !secondary_down {
+            self.esc_canceled_secondary = false;
         }
     }
 }

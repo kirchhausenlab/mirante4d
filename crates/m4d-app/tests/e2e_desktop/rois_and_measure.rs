@@ -68,7 +68,7 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
 
     let p0 = panel_pt(xy, 0.30, 0.30);
     let p1 = panel_pt(xy, 0.70, 0.70);
-    app.ctrl_drag(&[p0, p1]);
+    app.right_drag(&[p0, p1], Modifiers::NONE);
     app.step();
 
     let box_shape = app
@@ -77,12 +77,43 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
         .unwrap()
         .annotations()
         .active_roi()
-        .expect("Box ROI drawn by Ctrl+Left drag")
+        .expect("Box ROI drawn by Right-drag")
         .shape;
     assert!(matches!(box_shape, RoiShape::Box { .. }));
     assert!(
         !app.app.session().unwrap().annotations().has_unsaved_rois(),
         "ephemeral active ROI must not mark rois.sqlite dirty"
+    );
+
+    let miss_pt = panel_pt(xy, 0.08, 0.08);
+    app.ctrl_right_drag(&[miss_pt, panel_pt(xy, 0.18, 0.18)]);
+    app.step();
+    assert_eq!(
+        app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .active_roi()
+            .unwrap()
+            .shape,
+        box_shape,
+        "Ctrl+Right-drag missing ROI handles must never create a new ROI"
+    );
+
+    let pan_start = panel_pt(xy, 0.05, 0.05);
+    app.drag(
+        &[pan_start, panel_pt(xy, 0.25, 0.05), pan_start],
+        Modifiers::NONE,
+    );
+    app.step();
+    assert!(
+        app.app
+            .session()
+            .unwrap()
+            .annotations()
+            .active_roi()
+            .is_some(),
+        "Left-drag pan returning to origin must not dismiss Active ROI"
     );
 
     let empty = panel_pt(xy, 0.05, 0.05);
@@ -112,7 +143,7 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
     app.step();
     let lp0 = panel_pt(xy, 0.25, 0.50);
     let lp1 = panel_pt(xy, 0.75, 0.50);
-    app.ctrl_click(lp0);
+    app.right_click_pos(lp0);
     app.step();
     assert!(
         app.app
@@ -123,7 +154,7 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
             .is_none(),
         "first quick-click stores pending_p0 without committing yet"
     );
-    app.ctrl_click(lp1);
+    app.right_click_pos(lp1);
     app.step();
     let line_shape = app
         .app
@@ -152,6 +183,22 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
         egui::CursorIcon::Grab,
         "hovering ROI centroid handle while holding Ctrl must show Grab cursor"
     );
+    app.ctrl_right_drag(&[line_mid, Pos2::new(line_mid.x, line_mid.y + 18.0)]);
+    app.step();
+    let moved_line = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .active_roi()
+        .unwrap()
+        .shape;
+    assert!(
+        (moved_line.centroid()[1] - line_shape.centroid()[1]).abs() > 0.2,
+        "Ctrl+Right-drag on ROI centroid handle must translate ROI"
+    );
+    app.ctrl_right_drag(&[Pos2::new(line_mid.x, line_mid.y + 18.0), line_mid]);
+    app.step();
 
     app.app
         .session_mut()
@@ -191,10 +238,24 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
         "bare Left-click on empty space while FocusBox tool is active must not dismiss Active ROI"
     );
 
-    app.ctrl_drag(&[panel_pt(xy, 0.25, 0.25), panel_pt(xy, 0.65, 0.65)]);
+    app.right_drag(
+        &[panel_pt(xy, 0.25, 0.25), panel_pt(xy, 0.65, 0.65)],
+        Modifiers::NONE,
+    );
     app.step();
     assert!(app.app.session().unwrap().state().focus_roi.has_box);
-    app.ctrl_drag_and_escape(&[panel_pt(xy, 0.35, 0.35), panel_pt(xy, 0.75, 0.75)]);
+    let focus_bounds_before = app.app.session().unwrap().state().focus_roi.bounds;
+    app.ctrl_right_drag(&[panel_pt(xy, 0.04, 0.04), panel_pt(xy, 0.10, 0.10)]);
+    app.step();
+    assert_eq!(
+        app.app.session().unwrap().state().focus_roi.bounds,
+        focus_bounds_before,
+        "Ctrl+Right-drag missing FocusBox handles must never overwrite FocusBox"
+    );
+    app.right_drag_and_escape(
+        &[panel_pt(xy, 0.35, 0.35), panel_pt(xy, 0.75, 0.75)],
+        Modifiers::NONE,
+    );
     app.step();
     assert!(
         app.app
@@ -214,10 +275,6 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
         ActiveTool::Hand
     );
 
-    let ctrl = Modifiers {
-        ctrl: true,
-        ..Modifiers::NONE
-    };
     app.app
         .session_mut()
         .unwrap()
@@ -234,17 +291,17 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
             .map(|r| r.shape),
         Some(RoiShape::Line { .. })
     ));
-    app.step_events(vec![Event::PointerMoved(p0)], ctrl);
+    app.step_events(vec![Event::PointerMoved(p0)], Modifiers::NONE);
     app.step_events(
         vec![Event::PointerButton {
             pos: p0,
-            button: PointerButton::Primary,
+            button: PointerButton::Secondary,
             pressed: true,
-            modifiers: ctrl,
+            modifiers: Modifiers::NONE,
         }],
-        ctrl,
+        Modifiers::NONE,
     );
-    app.step_events(vec![Event::PointerMoved(p1)], ctrl);
+    app.step_events(vec![Event::PointerMoved(p1)], Modifiers::NONE);
     assert!(matches!(
         app.app
             .session()
@@ -254,12 +311,12 @@ fn roi_2d_draw_quick_click_edit_select_dismiss_and_tool_priority() {
             .map(|r| r.shape),
         Some(RoiShape::Box { .. })
     ));
-    app.step_events(vec![Event::WindowFocused(false)], ctrl);
+    app.step_events(vec![Event::WindowFocused(false)], Modifiers::NONE);
     app.step_events(vec![Event::WindowFocused(true)], Modifiers::NONE);
     app.step_events(
         vec![Event::PointerButton {
             pos: p1,
-            button: PointerButton::Primary,
+            button: PointerButton::Secondary,
             pressed: false,
             modifiers: Modifiers::NONE,
         }],

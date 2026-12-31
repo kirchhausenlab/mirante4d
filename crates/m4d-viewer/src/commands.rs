@@ -34,6 +34,9 @@ pub enum ViewerCommand {
         local_xyz: DVec3,
         dt: f64,
     },
+    ScrollCameraDepth {
+        delta_steps: f64,
+    },
     Center3DOn(DVec3),
     Snap3DAxis(AxisSnap),
     ResetCamera,
@@ -45,12 +48,15 @@ pub enum ViewerCommand {
         dy_px: f64,
         viewport: [u32; 2],
     },
-    RotateSliceOblique {
+    RotateSlice {
         kind: PanelKind,
         dx_px: f64,
         dy_px: f64,
         viewport: [u32; 2],
-        anchor_px: Option<[f64; 2]>,
+    },
+    RollSlice {
+        kind: PanelKind,
+        rad: f64,
     },
     ZoomSlice {
         kind: PanelKind,
@@ -263,8 +269,7 @@ pub fn apply_command(
             dy_px,
             viewport,
         } => {
-            let ref_rot = state.active_reference_rotation();
-            state.camera.orbit(dx_px, dy_px, viewport, ref_rot);
+            state.camera.orbit(dx_px, dy_px, viewport);
             state.mark_panel_dirty(PanelKind::Volume3D);
         }
         ViewerCommand::Roll3D(rad) => {
@@ -303,14 +308,34 @@ pub fn apply_command(
         ViewerCommand::MoveCameraLocal { local_xyz, dt } => {
             let max_ext = extent.max_element().max(1.0);
             let speed = max_ext * 0.1 * f64::from(state.movement_speed);
-            let ref_rot = state.active_reference_rotation();
-            state.camera.move_local(local_xyz, speed, dt, ref_rot);
+            state.camera.move_local(local_xyz, speed, dt);
             state
                 .slices
                 .set_cursor_world(state.camera.target_world, manifest);
             state.camera.target_world = state.slices.cursor_world;
             state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
             state.mark_all_dirty();
+        }
+        ViewerCommand::ScrollCameraDepth { delta_steps } => {
+            if delta_steps.is_finite() && delta_steps != 0.0 {
+                let sp = manifest.effective_spacing_micrometers();
+                let min_sp = sp[0].min(sp[1]).min(sp[2]).max(1e-6);
+                let max_step = extent.max_element().max(1.0) * 0.25;
+                let visible_span = if state.camera.orthographic {
+                    state.camera.ortho_half_height * 2.0
+                } else {
+                    2.0 * state.camera.distance * (state.camera.fov_rad * 0.5).tan()
+                };
+                let step_world = (visible_span * 0.025).clamp(min_sp, max_step)
+                    * f64::from(state.movement_speed);
+                state.camera.scroll_depth(delta_steps * step_world);
+                state
+                    .slices
+                    .set_cursor_world(state.camera.target_world, manifest);
+                state.camera.target_world = state.slices.cursor_world;
+                state.volume_params.axes_origin_world = Some(state.slices.cursor_world);
+                state.mark_all_dirty();
+            }
         }
         ViewerCommand::Center3DOn(world) => {
             state.camera.center_on(world);
@@ -382,16 +407,20 @@ pub fn apply_command(
                 state.mark_panel_dirty(PanelKind::Volume3D);
             }
         }
-        ViewerCommand::RotateSliceOblique {
+        ViewerCommand::RotateSlice {
             kind,
             dx_px,
             dy_px,
             viewport,
-            anchor_px,
         } => {
-            state
-                .slices
-                .rotate_oblique(kind, dx_px, dy_px, viewport, anchor_px);
+            state.slices.rotate(kind, dx_px, dy_px, viewport);
+            state.mark_slices_dirty();
+            if state.show_slice_planes_3d {
+                state.mark_panel_dirty(PanelKind::Volume3D);
+            }
+        }
+        ViewerCommand::RollSlice { kind, rad } => {
+            state.slices.roll(kind, rad);
             state.mark_slices_dirty();
             if state.show_slice_planes_3d {
                 state.mark_panel_dirty(PanelKind::Volume3D);

@@ -13,18 +13,8 @@ pub struct OrbitCameraState {
     pub ortho_half_height: f64,
 }
 
-pub fn orientation_from_angles(yaw: f64, pitch: f64, roll: f64) -> DQuat {
-    let right0 = DVec3::new(yaw.cos(), 0.0, -yaw.sin());
-    let forward = DVec3::new(
-        yaw.sin() * pitch.cos(),
-        -pitch.sin(),
-        yaw.cos() * pitch.cos(),
-    )
-    .normalize();
-    let down0 = forward.cross(right0).normalize();
-    let right = (right0 * roll.cos() + down0 * roll.sin()).normalize();
-    let down = (down0 * roll.cos() - right0 * roll.sin()).normalize();
-    let rot = glam::DMat3::from_cols(right, -down, -forward);
+fn base_camera_orientation() -> DQuat {
+    let rot = glam::DMat3::from_cols(DVec3::X, DVec3::NEG_Y, DVec3::NEG_Z);
     DQuat::from_mat3(&rot).normalize()
 }
 
@@ -49,7 +39,7 @@ impl OrbitCameraState {
         let distance = (half_front / (fov_rad * 0.5).tan()) + extent.z * 0.5;
         Self {
             target_world: center,
-            orientation: (ref_rot * orientation_from_angles(0.0, 0.0, 0.0)).normalize(),
+            orientation: (ref_rot * base_camera_orientation()).normalize(),
             distance,
             fov_rad,
             orthographic: false,
@@ -57,21 +47,11 @@ impl OrbitCameraState {
         }
     }
 
-    pub fn angles(&self, ref_rot: DQuat) -> (f64, f64, f64) {
-        let local_q = (ref_rot.normalize().inverse() * self.orientation).normalize();
-        let forward = (local_q * DVec3::NEG_Z).normalize();
-        let right_cur = (local_q * DVec3::X).normalize();
-        let horiz = forward.x.hypot(forward.z);
-        let yaw = if horiz < 1e-9 {
-            (-right_cur.z).atan2(right_cur.x)
-        } else {
-            forward.x.atan2(forward.z)
-        };
-        let pitch = (-forward.y).atan2(horiz);
-        let right0 = DVec3::new(yaw.cos(), 0.0, -yaw.sin());
-        let down0 = forward.cross(right0).normalize();
-        let roll = right_cur.dot(down0).atan2(right_cur.dot(right0));
-        (yaw, pitch, roll)
+    pub fn axes(&self) -> (DVec3, DVec3, DVec3) {
+        let right = (self.orientation * DVec3::X).normalize();
+        let down = -(self.orientation * DVec3::Y).normalize();
+        let forward = (self.orientation * DVec3::NEG_Z).normalize();
+        (right, down, forward)
     }
 
     pub fn to_camera_view(&self, viewport: [u32; 2]) -> CameraView {
@@ -98,41 +78,41 @@ impl OrbitCameraState {
         }
     }
 
-    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2], ref_rot: DQuat) {
-        let ref_rot = ref_rot.normalize();
+    pub fn orbit(&mut self, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
         let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
         let sens = std::f64::consts::PI / min_dim;
-        let (yaw, pitch, roll) = self.angles(ref_rot);
-        let limit = std::f64::consts::FRAC_PI_2 - 0.001;
-        let next_yaw = yaw + dx_px * sens;
-        let next_pitch = (pitch - dy_px * sens).clamp(-limit, limit);
-        self.orientation =
-            (ref_rot * orientation_from_angles(next_yaw, next_pitch, roll)).normalize();
+        let (right, down, _) = self.axes();
+        let rot_vec = down * (dx_px * sens) + right * (-dy_px * sens);
+        if rot_vec.length_squared() <= 1e-24 {
+            return;
+        }
+        let q = DQuat::from_scaled_axis(rot_vec);
+        self.orientation = (q * self.orientation).normalize();
     }
 
     pub fn roll(&mut self, rad: f64) {
-        let right = (self.orientation * DVec3::X).normalize();
-        let down = -(self.orientation * DVec3::Y).normalize();
-        let forward = (self.orientation * DVec3::NEG_Z).normalize();
-        let next_right = (right * rad.cos() + down * rad.sin()).normalize();
-        let next_down = (down * rad.cos() - right * rad.sin()).normalize();
-        let rot = glam::DMat3::from_cols(next_right, -next_down, -forward);
-        self.orientation = DQuat::from_mat3(&rot).normalize();
+        let (_, _, forward) = self.axes();
+        let q = DQuat::from_axis_angle(forward, rad);
+        self.orientation = (q * self.orientation).normalize();
     }
 
-    pub fn move_local(&mut self, local_xyz: DVec3, speed_world: f64, dt: f64, ref_rot: DQuat) {
+    pub fn move_local(&mut self, local_xyz: DVec3, speed_world: f64, dt: f64) {
         let len = local_xyz.length();
         if len <= 1e-12 {
             return;
         }
-        let ref_rot = ref_rot.normalize();
         let dir = local_xyz / len;
-        let (yaw, _, _) = self.angles(ref_rot);
-        let right = DVec3::new(yaw.cos(), 0.0, -yaw.sin());
-        let down = DVec3::Y;
-        let forward = DVec3::new(yaw.sin(), 0.0, yaw.cos());
-        let delta_local = (right * dir.x + down * dir.y + forward * dir.z) * (speed_world * dt);
-        self.target_world += ref_rot * delta_local;
+        let (right, down, forward) = self.axes();
+        let delta = (right * dir.x + down * dir.y + forward * dir.z) * (speed_world * dt);
+        self.target_world += delta;
+    }
+
+    pub fn scroll_depth(&mut self, delta_world: f64) {
+        if !delta_world.is_finite() || delta_world == 0.0 {
+            return;
+        }
+        let (_, _, forward) = self.axes();
+        self.target_world += forward * delta_world;
     }
 
     pub fn center_on(&mut self, world_pos: DVec3) {
@@ -285,37 +265,27 @@ impl SliceGroupState {
         self.set_cursor_world(next, manifest);
     }
 
-    pub fn rotate_oblique(
-        &mut self,
-        kind: PanelKind,
-        dx_px: f64,
-        dy_px: f64,
-        viewport: [u32; 2],
-        anchor_px: Option<[f64; 2]>,
-    ) {
+    pub fn rotate(&mut self, kind: PanelKind, dx_px: f64, dy_px: f64, viewport: [u32; 2]) {
         if !kind.is_slice() {
             return;
         }
-        let (u_axis, v_axis, n_axis) = self.axes_for(kind);
-        let w = f64::from(viewport[0].max(1));
-        let h = f64::from(viewport[1].max(1));
-        let radius = (w.min(h) * 0.5).max(1.0);
-        let p1 = anchor_px.unwrap_or([w * 0.5, h * 0.5]);
-        let p0 = [p1[0] - dx_px, p1[1] - dy_px];
-        let tb = |pt: [f64; 2]| -> DVec3 {
-            let x = (pt[0] - w * 0.5) / radius;
-            let y = -(pt[1] - h * 0.5) / radius;
-            let sq = x * x + y * y;
-            let local = if sq <= 1.0 {
-                DVec3::new(x, y, (1.0 - sq).sqrt())
-            } else {
-                DVec3::new(x, y, 0.0).normalize()
-            };
-            (u_axis * local.x - v_axis * local.y + n_axis * local.z).normalize()
-        };
-        let from = tb(p0);
-        let to = tb(p1);
-        let q = DQuat::from_rotation_arc(from, to);
+        let min_dim = f64::from(viewport[0].min(viewport[1]).max(1));
+        let sens = std::f64::consts::PI / min_dim;
+        let (u_axis, v_axis, _) = self.axes_for(kind);
+        let rot_vec = v_axis * (dx_px * sens) + u_axis * (-dy_px * sens);
+        if rot_vec.length_squared() <= 1e-24 {
+            return;
+        }
+        let q = DQuat::from_scaled_axis(rot_vec);
+        self.rotation = (q * self.rotation).normalize();
+    }
+
+    pub fn roll(&mut self, kind: PanelKind, rad: f64) {
+        if !kind.is_slice() {
+            return;
+        }
+        let (_, _, n_axis) = self.axes_for(kind);
+        let q = DQuat::from_axis_angle(n_axis, rad);
         self.rotation = (q * self.rotation).normalize();
     }
 

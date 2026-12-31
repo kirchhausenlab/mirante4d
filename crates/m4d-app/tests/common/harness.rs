@@ -466,6 +466,30 @@ impl E2eApp {
     }
 
     pub fn drag(&mut self, points: &[Pos2], modifiers: Modifiers) {
+        self.drag_button(PointerButton::Primary, points, modifiers);
+    }
+
+    pub fn right_drag(&mut self, points: &[Pos2], modifiers: Modifiers) {
+        self.drag_button(PointerButton::Secondary, points, modifiers);
+    }
+
+    pub fn ctrl_right_drag(&mut self, points: &[Pos2]) {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        self.drag_button(PointerButton::Secondary, points, ctrl);
+    }
+
+    pub fn ctrl_right_click(&mut self, pos: Pos2) {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        self.drag_button(PointerButton::Secondary, &[pos], ctrl);
+    }
+
+    fn drag_button(&mut self, button: PointerButton, points: &[Pos2], modifiers: Modifiers) {
         assert!(!points.is_empty());
         let first = points[0];
         let last = *points.last().unwrap();
@@ -473,7 +497,7 @@ impl E2eApp {
         self.step_events(
             vec![Event::PointerButton {
                 pos: first,
-                button: PointerButton::Primary,
+                button,
                 pressed: true,
                 modifiers,
             }],
@@ -485,7 +509,7 @@ impl E2eApp {
         self.step_events(
             vec![Event::PointerButton {
                 pos: last,
-                button: PointerButton::Primary,
+                button,
                 pressed: false,
                 modifiers,
             }],
@@ -494,42 +518,22 @@ impl E2eApp {
         self.step();
     }
 
-    pub fn ctrl_click(&mut self, pos: Pos2) {
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        };
-        self.drag(&[pos], ctrl);
-    }
-
-    pub fn ctrl_drag(&mut self, points: &[Pos2]) {
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        };
-        self.drag(points, ctrl);
-    }
-
-    pub fn ctrl_drag_and_escape(&mut self, points: &[Pos2]) {
+    pub fn right_drag_and_escape(&mut self, points: &[Pos2], modifiers: Modifiers) {
         assert!(points.len() >= 2);
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        };
         let first = points[0];
         let last = *points.last().unwrap();
-        self.step_events(vec![Event::PointerMoved(first)], ctrl);
+        self.step_events(vec![Event::PointerMoved(first)], modifiers);
         self.step_events(
             vec![Event::PointerButton {
                 pos: first,
-                button: PointerButton::Primary,
+                button: PointerButton::Secondary,
                 pressed: true,
-                modifiers: ctrl,
+                modifiers,
             }],
-            ctrl,
+            modifiers,
         );
         for &p in &points[1..] {
-            self.step_events(vec![Event::PointerMoved(p)], ctrl);
+            self.step_events(vec![Event::PointerMoved(p)], modifiers);
         }
         self.step_events(
             vec![Event::Key {
@@ -537,9 +541,9 @@ impl E2eApp {
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: ctrl,
+                modifiers,
             }],
-            ctrl,
+            modifiers,
         );
         self.step_events(
             vec![
@@ -552,7 +556,7 @@ impl E2eApp {
                 },
                 Event::PointerButton {
                     pos: last,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: false,
                     modifiers: Modifiers::NONE,
                 },
@@ -563,11 +567,15 @@ impl E2eApp {
     }
 
     pub fn wheel(&mut self, pos: Pos2, dy: f32, modifiers: Modifiers) {
+        self.wheel_xy(pos, egui::vec2(0.0, dy), modifiers);
+    }
+
+    pub fn wheel_xy(&mut self, pos: Pos2, delta: egui::Vec2, modifiers: Modifiers) {
         self.step_events(vec![Event::PointerMoved(pos)], modifiers);
         self.step_events(
             vec![Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, dy),
+                delta,
                 phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Wheel,
                 modifiers,
@@ -602,6 +610,16 @@ impl E2eApp {
     }
 
     pub fn hold_key_for(&mut self, key: Key, steps: usize, step_dt: Duration) {
+        self.hold_key_with_mods(key, Modifiers::NONE, steps, step_dt);
+    }
+
+    pub fn hold_key_with_mods(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        steps: usize,
+        step_dt: Duration,
+    ) {
         self.step_at(
             self.clock + Duration::from_millis(16),
             vec![Event::Key {
@@ -609,14 +627,14 @@ impl E2eApp {
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers::NONE,
+                modifiers,
             }],
-            Modifiers::NONE,
+            modifiers,
             Vec::new(),
         );
         for _ in 0..steps {
             let next = self.clock + step_dt;
-            self.step_at(next, Vec::new(), Modifiers::NONE, Vec::new());
+            self.step_at(next, Vec::new(), modifiers, Vec::new());
         }
         self.step_at(
             self.clock + Duration::from_millis(16),

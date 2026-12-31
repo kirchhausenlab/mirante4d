@@ -34,7 +34,7 @@ mod track_geom;
 pub use annotations::{AnnotationBridge, SegJobStatus};
 pub use annotations_edit::FillSeedRequest;
 pub use annotations_park::ParkedAnnotations;
-pub use camera_state::{OrbitCameraState, SliceGroupState, orientation_from_angles};
+pub use camera_state::{OrbitCameraState, SliceGroupState};
 pub use commands::{CommandEffects, ViewerCommand, apply_command};
 pub use compile::{
     FrameBrickPlan, FramePlanOptions, PanelViewports, PlanBrickCache, collect_slice_bricks,

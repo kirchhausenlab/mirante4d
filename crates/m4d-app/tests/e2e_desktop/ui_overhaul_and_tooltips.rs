@@ -144,12 +144,12 @@ fn top_menu_universal_undo_redo_reverse_toggle_and_compact_mouse() {
         "Row 1 Mouse readout must not include physical units"
     );
 
-    app.click_accessible("Box ROI (Ctrl+Left)");
+    app.click_accessible("Box ROI (Right)");
     app.step();
     let xy = app.panel_rect(PanelKind::Xy);
     let p0 = Pos2::new(xy.left() + xy.width() * 0.3, xy.top() + xy.height() * 0.3);
     let p1 = Pos2::new(xy.left() + xy.width() * 0.65, xy.top() + xy.height() * 0.65);
-    app.ctrl_drag(&[p0, p1]);
+    app.right_drag(&[p0, p1], egui::Modifiers::NONE);
     app.step();
     assert!(
         app.app

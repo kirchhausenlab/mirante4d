@@ -38,7 +38,7 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
     app.step();
 
     let xy_c = app.panel_center(PanelKind::Xy);
-    app.ctrl_click(xy_c);
+    app.right_click_pos(xy_c);
     app.settle(5);
     let pts0 = app
         .app
@@ -83,7 +83,10 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
         .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
             TrackToolKind::Edit,
         )));
-    app.ctrl_drag(&[xy_c, Pos2::new(xy_c.x + 35.0, xy_c.y - 20.0)]);
+    app.right_drag(
+        &[xy_c, Pos2::new(xy_c.x + 35.0, xy_c.y - 20.0)],
+        Modifiers::NONE,
+    );
     app.settle(5);
     let pts1 = app
         .app
@@ -97,13 +100,138 @@ fn tracks_ui_placement_3d_hover_without_intensity_drag_edit_and_erase() {
     let moved = ((pts1[0].x - orig_pos[0]).powi(2) + (pts1[0].y - orig_pos[1]).powi(2)).sqrt();
     assert!(moved > 1.0);
 
+    let tid_b = {
+        let ann = app.app.session_mut().unwrap().annotations_mut();
+        let tr_b = ann
+            .tracks_mut()
+            .unwrap()
+            .create_track(ch_id, Some("TrackB"), None)
+            .unwrap();
+        ann.active_track_id = Some(tr_b.id);
+        tr_b.id
+    };
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Place,
+        )));
+    app.step();
+    let b_pos = Pos2::new(xy_c.x - 55.0, xy_c.y + 45.0);
+    app.right_click_pos(b_pos);
+    app.settle(5);
+    let b_orig = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .tracks()
+        .unwrap()
+        .points_for_track(tid_b)
+        .unwrap()[0];
+    let a_before = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .tracks()
+        .unwrap()
+        .points_for_track(tid)
+        .unwrap()[0];
+    app.app
+        .session_mut()
+        .unwrap()
+        .annotations_mut()
+        .active_track_id = Some(tid);
+    app.app
+        .session_mut()
+        .unwrap()
+        .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
+            TrackToolKind::Edit,
+        )));
+    app.step();
+    let b_dest = Pos2::new(b_pos.x - 25.0, b_pos.y + 15.0);
+    app.right_drag(&[b_pos, b_dest], Modifiers::NONE);
+    app.settle(5);
+    assert_eq!(
+        app.app.session().unwrap().annotations().active_track_id,
+        Some(tid_b),
+        "Right-dragging directly on unlocked TrackB in Track(Edit) must auto-select TrackB"
+    );
+    let b_after = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .tracks()
+        .unwrap()
+        .points_for_track(tid_b)
+        .unwrap()[0];
+    let a_after = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .tracks()
+        .unwrap()
+        .points_for_track(tid)
+        .unwrap()[0];
+    assert!((b_after.x - b_orig.x).hypot(b_after.y - b_orig.y) > 0.5);
+    assert!(
+        (a_after.x - a_before.x).abs() < 1e-6 && (a_after.y - a_before.y).abs() < 1e-6,
+        "auto-selecting TrackB in Track(Edit) must leave TrackA untouched"
+    );
+
+    {
+        let ann = app.app.session_mut().unwrap().annotations_mut();
+        let mut rec_b = ann.track_record(tid_b).unwrap();
+        rec_b.locked = true;
+        ann.tracks_mut()
+            .unwrap()
+            .update_track_metadata(&rec_b)
+            .unwrap();
+        ann.active_track_id = Some(tid);
+    }
+    app.step();
+    app.right_drag(
+        &[b_dest, Pos2::new(b_dest.x - 20.0, b_dest.y)],
+        Modifiers::NONE,
+    );
+    app.settle(5);
+    let a_after_locked = app
+        .app
+        .session()
+        .unwrap()
+        .annotations()
+        .tracks()
+        .unwrap()
+        .points_for_track(tid)
+        .unwrap()[0];
+    assert!(
+        (a_after_locked.x - a_before.x).abs() < 1e-6
+            && (a_after_locked.y - a_before.y).abs() < 1e-6,
+        "Right-dragging a locked TrackB must not teleport active TrackA"
+    );
+    {
+        let ann = app.app.session_mut().unwrap().annotations_mut();
+        let mut rec_b = ann.track_record(tid_b).unwrap();
+        rec_b.locked = false;
+        ann.tracks_mut()
+            .unwrap()
+            .update_track_metadata(&rec_b)
+            .unwrap();
+        ann.tracks_mut().unwrap().delete_track(tid_b).unwrap();
+        ann.active_track_id = Some(tid);
+    }
+    app.step();
+
     app.app
         .session_mut()
         .unwrap()
         .dispatch(ViewerCommand::SetActiveTool(ActiveTool::Track(
             TrackToolKind::Erase,
         )));
-    app.ctrl_click(xy_c);
+    app.right_click_pos(xy_c);
     app.settle(5);
     assert!(
         app.app

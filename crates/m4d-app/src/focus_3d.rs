@@ -111,10 +111,11 @@ pub fn handle_focus_3d_input(
         return false;
     }
 
-    let (primary_down, primary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
+    let (primary_down, secondary_down, secondary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
         (
             i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
+            i.pointer.secondary_down(),
+            i.pointer.secondary_pressed(),
             i.modifiers.ctrl || i.modifiers.command,
             i.pointer.latest_pos(),
         )
@@ -127,7 +128,7 @@ pub fn handle_focus_3d_input(
 
     if let Some(drag) = roi_interact.focus_drag_3d {
         let pos = latest_pos.unwrap_or(rect.center());
-        if !primary_down {
+        if !secondary_down {
             roi_interact.focus_drag_3d = None;
             if let FocusDrag3d::DrawNew {
                 p0,
@@ -203,7 +204,8 @@ pub fn handle_focus_3d_input(
         return true;
     }
 
-    let can_press = !roi_interact.esc_canceled_press
+    let can_press = !roi_interact.esc_canceled_secondary
+        && !primary_down
         && resp.hovered()
         && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
 
@@ -222,7 +224,7 @@ pub fn handle_focus_3d_input(
             FocusHandle3d::Center => CursorIcon::Grab,
             _ => CursorIcon::ResizeHorizontal,
         });
-        if primary_pressed && ctrl_held && can_press {
+        if secondary_pressed && ctrl_held && can_press {
             let b = display_bounds;
             let drag = match h {
                 FocusHandle3d::Face { axis, is_max } => FocusDrag3d::HandleFace { axis, is_max },
@@ -254,8 +256,8 @@ pub fn handle_focus_3d_input(
     }
 
     if can_press
-        && ctrl_held
-        && primary_pressed
+        && !ctrl_held
+        && secondary_pressed
         && let Some(pos) = resp.hover_pos()
     {
         let px = f64::from((pos.x - rect.left()) / rect.width().max(1.0) * vp[0].max(1) as f32);

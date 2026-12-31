@@ -215,7 +215,7 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     );
 
     let vol_center = app.panel_center(PanelKind::Volume3D);
-    app.ctrl_click(vol_center);
+    app.right_click_pos(vol_center);
     app.step();
     assert!(app.app.session().unwrap().state().focus_roi.has_box);
 
@@ -249,12 +249,11 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     app.app
         .session_mut()
         .unwrap()
-        .dispatch(ViewerCommand::RotateSliceOblique {
+        .dispatch(ViewerCommand::RotateSlice {
             kind: PanelKind::Xy,
             dx_px: 35.0,
             dy_px: 25.0,
             viewport: [400, 400],
-            anchor_px: None,
         });
     app.step();
     let oblique_frame = app.read_frame_rgba8();
@@ -267,7 +266,11 @@ fn focus_view_sidebar_3d_centroid_2d_overlay_and_exit_keeps_camera() {
     );
 
     let p0 = app.panel_center(PanelKind::Volume3D);
-    app.drag(&[p0, Pos2::new(p0.x + 60.0, p0.y - 30.0)], Modifiers::NONE);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    app.drag(&[p0, Pos2::new(p0.x + 60.0, p0.y - 30.0)], shift);
     app.step();
     let cam_before = app.app.session().unwrap().state().camera;
 

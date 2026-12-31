@@ -123,15 +123,17 @@ pub fn handle_roi_2d_input(
     let plane = session.state().slices.to_slice_plane(kind, vp);
     let dims = session.manifest().dimensions_xyz;
     let sp = session.manifest().effective_spacing_micrometers();
-    let (primary_down, primary_pressed, ctrl_held, shift_held, latest_pos) = ui.input(|i| {
-        (
-            i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
-            i.modifiers.ctrl || i.modifiers.command,
-            i.modifiers.shift,
-            i.pointer.latest_pos(),
-        )
-    });
+    let (primary_down, secondary_down, secondary_pressed, ctrl_held, shift_held, latest_pos) = ui
+        .input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
+                i.pointer.secondary_pressed(),
+                i.modifiers.ctrl || i.modifiers.command,
+                i.modifiers.shift,
+                i.pointer.latest_pos(),
+            )
+        });
 
     if let Some(gesture) = roi_interact.roi_gesture.take() {
         let g_panel = match &gesture {
@@ -147,7 +149,7 @@ pub fn handle_roi_2d_input(
         match gesture {
             ActiveRoiGesture::Draw(mut draw) => {
                 let travel = pos.distance(draw.start_pos);
-                if !primary_down {
+                if !secondary_down {
                     if draw.dragged || travel > DRAG_COMMIT_PX {
                         if let Some(shape) = build_roi_shape_from_points(
                             draw.kind,
@@ -212,7 +214,7 @@ pub fn handle_roi_2d_input(
                 let next_shape = apply_roi_2d_handle_drag(
                     &mut hdrag, world, &plane, rect, vp, pos, shift_held, dims, sp,
                 );
-                if !primary_down {
+                if !secondary_down {
                     let mut after = hdrag.start_roi.clone();
                     after.shape = next_shape;
                     session
@@ -232,7 +234,8 @@ pub fn handle_roi_2d_input(
         }
     }
 
-    let can_press = !roi_interact.esc_canceled_press
+    let can_press = !roi_interact.esc_canceled_secondary
+        && !primary_down
         && resp.hovered()
         && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
     let active_tool = session.state().active_tool;
@@ -266,7 +269,7 @@ pub fn handle_roi_2d_input(
                 RoiHandleKind::Centroid | RoiHandleKind::Rotate2d { .. } => CursorIcon::Grab,
                 _ => CursorIcon::ResizeNwSe,
             });
-            if primary_pressed {
+            if secondary_pressed {
                 let n = plane.normal().normalize_or_zero();
                 let radial_dir = match active.shape {
                     RoiShape::Line { p0, p1, .. } => {
@@ -304,8 +307,8 @@ pub fn handle_roi_2d_input(
     }
 
     if can_press
-        && ctrl_held
-        && primary_pressed
+        && !ctrl_held
+        && secondary_pressed
         && let ActiveTool::Roi(roi_tool) = active_tool
         && let Some(pos) = resp.hover_pos()
     {

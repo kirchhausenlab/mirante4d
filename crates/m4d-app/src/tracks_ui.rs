@@ -292,7 +292,7 @@ pub fn show_tracks_panel(
             30.0,
             is_place_edit,
             true,
-            "Place / Edit point (Ctrl+Left)",
+            "Place / Edit point (Right)",
         )
         .clicked()
             && !is_place_edit
@@ -307,7 +307,7 @@ pub fn show_tracks_panel(
             30.0,
             active_tool == ActiveTool::Track(TrackToolKind::Erase),
             true,
-            "Erase point (Ctrl+Left)",
+            "Erase point (Right)",
         )
         .clicked()
         {
@@ -350,7 +350,7 @@ pub fn show_tracks_panel(
                 "Place",
                 active_tool == ActiveTool::Track(TrackToolKind::Place),
                 half_w,
-                "Place a new track point with Ctrl+Left click",
+                "Place a new track point with Right-click",
             )
             .clicked()
             {
@@ -363,7 +363,7 @@ pub fn show_tracks_panel(
                 "Edit",
                 active_tool == ActiveTool::Track(TrackToolKind::Edit),
                 half_w,
-                "Drag existing track points with Ctrl+Left drag",
+                "Drag existing track points with Right-drag",
             )
             .clicked()
             {

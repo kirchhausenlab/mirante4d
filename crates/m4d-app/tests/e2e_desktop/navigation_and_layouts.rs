@@ -82,7 +82,7 @@ fn all_nine_layouts_flip_resize_and_ortho_projection() {
 }
 
 #[test]
-fn linked_slices_wheel_zoom_pan_right_click_oblique_and_reset_view() {
+fn linked_slices_wheel_zoom_pan_rotate_roll_no_recenter_and_reset_view() {
     let fx = shared_fixtures();
     let mut app = E2eApp::new(1280, 800);
     app.open_package(&fx.multi_2lod);
@@ -101,6 +101,13 @@ fn linked_slices_wheel_zoom_pan_right_click_oblique_and_reset_view() {
     let z2 = app.app.session().unwrap().state().slices.cursor_world.z;
     assert!(((z2 - z1) - 5.0).abs() < 1e-4);
 
+    app.wheel_xy(xy_c, egui::vec2(1.0, 0.0), shift);
+    let z3 = app.app.session().unwrap().state().slices.cursor_world.z;
+    assert!(
+        ((z3 - z2) - 5.0).abs() < 1e-4,
+        "Shift+Wheel remapped to horizontal delta.x must still step fast slice depth"
+    );
+
     let hh0 = app.app.session().unwrap().state().slices.half_height_xy;
     let ctrl = Modifiers {
         ctrl: true,
@@ -109,7 +116,7 @@ fn linked_slices_wheel_zoom_pan_right_click_oblique_and_reset_view() {
     };
     app.wheel(xy_c, 4.0, ctrl);
     assert!(app.app.session().unwrap().state().slices.half_height_xy < hh0);
-    assert!((app.app.session().unwrap().state().slices.cursor_world.z - z2).abs() < 1e-4);
+    assert!((app.app.session().unwrap().state().slices.cursor_world.z - z3).abs() < 1e-4);
 
     let cur0 = app.app.session().unwrap().state().slices.cursor_world;
     app.drag(
@@ -119,16 +126,24 @@ fn linked_slices_wheel_zoom_pan_right_click_oblique_and_reset_view() {
     let cur1 = app.app.session().unwrap().state().slices.cursor_world;
     assert!((cur1.x - cur0.x).abs() > 0.5 && (cur1.y - cur0.y).abs() > 0.5);
 
-    app.drag(&[xy_c, Pos2::new(xy_c.x + 40.0, xy_c.y - 25.0)], shift);
+    let (_, v_before, _) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xy);
+    app.drag(&[xy_c, Pos2::new(xy_c.x + 40.0, xy_c.y)], shift);
+    let (_, v_after, n_after) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xy);
     assert!(
-        app.app
-            .session()
-            .unwrap()
-            .state()
-            .slices
-            .rotation
-            .angle_between(glam::DQuat::IDENTITY)
-            > 0.05
+        (v_after - v_before).length() < 1e-6 && n_after.dot(DVec3::Z) < 0.99,
+        "Shift+Left horizontal drag on XY must yaw cleanly around XY vertical without roll"
     );
 
     app.click_exact_text("Reset View");
@@ -144,47 +159,147 @@ fn linked_slices_wheel_zoom_pan_right_click_oblique_and_reset_view() {
             < 1e-6
     );
 
-    let before_cur = app.app.session().unwrap().state().slices.cursor_world;
-    app.right_click_pos(Pos2::new(xy_c.x + 40.0, xy_c.y - 30.0));
+    app.move_pointer(xy_c);
+    let (u_roll0, v_roll0, n_roll0) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xy);
+    app.hold_key_for(Key::Z, 6, Duration::from_millis(50));
+    let (u_roll1, _, n_roll1) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xy);
+    let roll_normal = u_roll0.angle_between(u_roll1);
     assert!(
-        app.app
-            .session()
-            .unwrap()
-            .state()
-            .slices
-            .cursor_world
-            .distance(before_cur)
-            > 1.0
+        (n_roll1 - n_roll0).length() < 1e-6 && roll_normal > 0.1 && u_roll1.dot(v_roll0) > 0.1,
+        "Z key on XY must roll in-plane around XY normal"
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    app.move_pointer(xy_c);
+    app.hold_key_with_mods(Key::Z, shift, 6, Duration::from_millis(50));
+    let (u_roll_shift, _, _) = app
+        .app
+        .session()
+        .unwrap()
+        .state()
+        .slices
+        .axes_for(PanelKind::Xy);
+    let roll_shift = u_roll0.angle_between(u_roll_shift);
+    assert!(
+        (roll_shift - roll_normal).abs() < 0.05,
+        "Shift+Z must keep normal roll speed: normal={roll_normal} shift={roll_shift}"
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    let before_cur = app.app.session().unwrap().state().slices.cursor_world;
+    let before_cam = app.app.session().unwrap().state().camera.target_world;
+    app.right_click_pos(Pos2::new(xy_c.x + 40.0, xy_c.y - 30.0));
+    assert_eq!(
+        app.app.session().unwrap().state().slices.cursor_world,
+        before_cur,
+        "bare right-click in Hand mode must no longer recenter slices"
+    );
+    assert_eq!(
+        app.app.session().unwrap().state().camera.target_world,
+        before_cam,
+        "bare right-click in Hand mode must no longer recenter camera"
     );
 }
 
 #[test]
-fn keyboard_wasdqe_orbit_zoom_axis_snaps_and_interactive_motion_scale() {
+fn keyboard_wasdqe_pan_orbit_scroll_depth_zoom_axis_snaps_and_interactive_motion_scale() {
     let fx = shared_fixtures();
     let mut app = E2eApp::new(1280, 800);
     app.open_package(&fx.multi_2lod);
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
 
     let v3_c = app.panel_center(PanelKind::Volume3D);
     app.move_pointer(v3_c);
 
     let t0 = app.app.session().unwrap().state().camera.target_world;
-    app.hold_key_for(Key::W, 6, Duration::from_millis(50));
+    app.hold_key_for(Key::W, 4, Duration::from_millis(50));
     let t1 = app.app.session().unwrap().state().camera.target_world;
-    assert!(t1.z > t0.z + 0.2);
+    let dz_norm = t1.z - t0.z;
+    assert!(dz_norm > 0.1);
+
+    app.hold_key_with_mods(Key::W, shift, 4, Duration::from_millis(50));
+    let t1_fast = app.app.session().unwrap().state().camera.target_world;
+    let dz_fast = t1_fast.z - t1.z;
+    assert!(
+        dz_fast > dz_norm * 2.5,
+        "Shift+W must move significantly faster than W: norm={dz_norm} fast={dz_fast}"
+    );
 
     app.hold_key_for(Key::E, 6, Duration::from_millis(50));
     let t2 = app.app.session().unwrap().state().camera.target_world;
-    assert!(t2.y > t1.y + 0.2);
+    assert!(t2.y > t1_fast.y + 0.2);
 
-    let ref_rot = app
-        .app
-        .session()
-        .unwrap()
-        .state()
-        .active_reference_rotation();
-    let angles0 = app.app.session().unwrap().state().camera.angles(ref_rot);
+    let (r_before_z, d_before_z, f_before_z) = app.app.session().unwrap().state().camera.axes();
     app.hold_key_for(Key::Z, 6, Duration::from_millis(50));
-    assert!(app.app.session().unwrap().state().camera.angles(ref_rot).2 > angles0.2 + 0.05);
+    let (r_after_z, _, f_after_z) = app.app.session().unwrap().state().camera.axes();
+    assert!(
+        (f_after_z - f_before_z).length() < 1e-6
+            && r_after_z.dot(d_before_z) > 0.1
+            && r_before_z.angle_between(r_after_z) > 0.1,
+        "Z key in 3D must roll around camera forward"
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    app.move_pointer(v3_c);
+    app.drag(&[v3_c, Pos2::new(v3_c.x, v3_c.y - 60.0)], shift);
+    let (_, _, pitched_fwd) = app.app.session().unwrap().state().camera.axes();
+    assert!(pitched_fwd.y.abs() > 0.2);
+    let t_pitch0 = app.app.session().unwrap().state().camera.target_world;
+    app.hold_key_for(Key::W, 4, Duration::from_millis(50));
+    let t_pitch1 = app.app.session().unwrap().state().camera.target_world;
+    assert!(
+        ((t_pitch1 - t_pitch0).normalize() - pitched_fwd).length() < 1e-5,
+        "3D W movement must follow pitched camera forward, not world-horizontal yaw"
+    );
+
+    app.click_exact_text("Reset View");
+    app.settle(5);
+    let pan_t0 = app.app.session().unwrap().state().camera.target_world;
+    let pan_o0 = app.app.session().unwrap().state().camera.orientation;
+    app.drag(
+        &[v3_c, Pos2::new(v3_c.x + 50.0, v3_c.y + 30.0)],
+        Modifiers::NONE,
+    );
+    let pan_t1 = app.app.session().unwrap().state().camera.target_world;
+    assert!(
+        (pan_t1.x - pan_t0.x).abs() > 0.5 && (pan_t1.y - pan_t0.y).abs() > 0.5,
+        "bare Left-drag in 3D must pan along screen plane"
+    );
+    assert!(
+        app.app
+            .session()
+            .unwrap()
+            .state()
+            .camera
+            .orientation
+            .angle_between(pan_o0)
+            < 1e-6,
+        "bare Left-drag pan in 3D must not rotate camera"
+    );
 
     app.step_at(
         std::time::Instant::now().max(app.clock) + Duration::from_millis(200),
@@ -196,18 +311,18 @@ fn keyboard_wasdqe_orbit_zoom_axis_snaps_and_interactive_motion_scale() {
     let orient0 = app.app.session().unwrap().state().camera.orientation;
     let drag_mid = Pos2::new(v3_c.x + 40.0, v3_c.y - 12.0);
     let drag_end = Pos2::new(v3_c.x + 60.0, v3_c.y - 20.0);
-    app.step_events(vec![egui::Event::PointerMoved(v3_c)], Modifiers::NONE);
+    app.step_events(vec![egui::Event::PointerMoved(v3_c)], shift);
     app.step_events(
         vec![egui::Event::PointerButton {
             pos: v3_c,
             button: egui::PointerButton::Primary,
             pressed: true,
-            modifiers: Modifiers::NONE,
+            modifiers: shift,
         }],
-        Modifiers::NONE,
+        shift,
     );
-    app.step_events(vec![egui::Event::PointerMoved(drag_mid)], Modifiers::NONE);
-    app.step_events(vec![egui::Event::PointerMoved(drag_end)], Modifiers::NONE);
+    app.step_events(vec![egui::Event::PointerMoved(drag_mid)], shift);
+    app.step_events(vec![egui::Event::PointerMoved(drag_end)], shift);
     assert!(
         app.app
             .session()
@@ -237,7 +352,7 @@ fn keyboard_wasdqe_orbit_zoom_axis_snaps_and_interactive_motion_scale() {
             pos: drag_end,
             button: egui::PointerButton::Primary,
             pressed: false,
-            modifiers: Modifiers::NONE,
+            modifiers: shift,
         }],
         Modifiers::NONE,
     );
@@ -258,9 +373,39 @@ fn keyboard_wasdqe_orbit_zoom_axis_snaps_and_interactive_motion_scale() {
         "releasing orbit drag must restore full-resolution Volume3D target"
     );
 
+    app.click_exact_text("Reset View");
+    app.settle(5);
     let d0 = app.app.session().unwrap().state().camera.distance;
-    app.wheel(v3_c, 4.0, Modifiers::NONE);
-    assert!(app.app.session().unwrap().state().camera.distance < d0);
+    let sc_t0 = app.app.session().unwrap().state().camera.target_world;
+    app.wheel(v3_c, 1.0, Modifiers::NONE);
+    let sc_t1 = app.app.session().unwrap().state().camera.target_world;
+    assert!(
+        (app.app.session().unwrap().state().camera.distance - d0).abs() < 1e-6,
+        "plain 3D wheel must move depth, not zoom"
+    );
+    let step_normal = sc_t1.z - sc_t0.z;
+    assert!(step_normal > 0.1, "plain 3D wheel must step along +forward");
+
+    app.wheel(v3_c, 1.0, shift);
+    let sc_t2 = app.app.session().unwrap().state().camera.target_world;
+    let step_fast = sc_t2.z - sc_t1.z;
+    assert!(
+        step_fast > step_normal * 4.0,
+        "Shift+Wheel in 3D must step ~5x faster: norm={step_normal} fast={step_fast}"
+    );
+
+    app.wheel_xy(v3_c, egui::vec2(-1.0, 0.0), shift);
+    let sc_t3 = app.app.session().unwrap().state().camera.target_world;
+    assert!(
+        sc_t3.z < sc_t2.z - step_normal * 4.0,
+        "Shift+Wheel horizontal fallback in 3D must step fast backward"
+    );
+
+    app.wheel(v3_c, 4.0, ctrl);
+    assert!(
+        app.app.session().unwrap().state().camera.distance < d0,
+        "Ctrl+Wheel in 3D must zoom in"
+    );
 
     for (axis, expected_fwd) in [
         (AxisSnap::PosX, DVec3::X),

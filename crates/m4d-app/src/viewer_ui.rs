@@ -132,29 +132,31 @@ pub fn show_viewports(
         }
     }
 
-    let primary_down = ui.input(|i| i.pointer.primary_down());
-    if session.annotations().active_seg_stroke_panel().is_some() && !primary_down {
+    let (primary_down, secondary_down) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
+    if session.annotations().active_seg_stroke_panel().is_some() && !secondary_down {
         if let Err(err) = session.annotations_mut().finish_seg_stroke(false) {
             result.status_error = Some(format!("Failed to commit stroke: {err}"));
         }
         session.mark_all_dirty();
     }
-    if !primary_down {
+    if !secondary_down
+        && let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
+    {
+        if let Some(tracks) = session.annotations_mut().tracks_mut() {
+            let _ = tracks.set_point(tid, drag_t, [final_pos.x, final_pos.y, final_pos.z]);
+        }
+        session.mark_all_dirty();
+    }
+    if !primary_down && !secondary_down {
         if session.state().is_interacting {
             session.dispatch(ViewerCommand::SetInteracting(false));
         }
         if session.state().focus_roi.draft_bounds.is_some() {
             session.dispatch(ViewerCommand::CommitFocusRoiBounds);
         }
-        if let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
-        {
-            if let Some(tracks) = session.annotations_mut().tracks_mut() {
-                let _ = tracks.set_point(tid, drag_t, [final_pos.x, final_pos.y, final_pos.z]);
-            }
-            session.mark_all_dirty();
-        }
     }
-    roi_interact.clear_latches_if_released(primary_down);
+    roi_interact.clear_latches_if_released(primary_down, secondary_down);
 
     if !any_hovered && session.annotations().active_seg_stroke_panel().is_none() {
         session.set_hover(None);
@@ -250,7 +252,7 @@ fn draw_panel(
             )
         }
     } else {
-        if !ui.input(|i| i.pointer.primary_down())
+        if !ui.input(|i| i.pointer.secondary_down())
             || session.state().active_tool != ActiveTool::FocusBox
         {
             if kind == PanelKind::Volume3D {

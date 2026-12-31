@@ -185,9 +185,9 @@ fn draw_row1_left(
 
     let active_tool = session.state().active_tool;
     for (i, (kind, tip)) in [
-        (RoiToolKind::Line, "Line ROI (Ctrl+Left)"),
-        (RoiToolKind::Box, "Box ROI (Ctrl+Left)"),
-        (RoiToolKind::Ellipsoid, "Ellipse ROI (Ctrl+Left)"),
+        (RoiToolKind::Line, "Line ROI (Right)"),
+        (RoiToolKind::Box, "Box ROI (Right)"),
+        (RoiToolKind::Ellipsoid, "Ellipse ROI (Right)"),
     ]
     .into_iter()
     .enumerate()

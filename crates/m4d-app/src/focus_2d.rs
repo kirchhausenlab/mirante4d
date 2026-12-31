@@ -29,10 +29,11 @@ pub fn handle_focus_2d_input(
         return false;
     }
 
-    let (primary_down, primary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
+    let (primary_down, secondary_down, secondary_pressed, ctrl_held, latest_pos) = ui.input(|i| {
         (
             i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
+            i.pointer.secondary_down(),
+            i.pointer.secondary_pressed(),
             i.modifiers.ctrl || i.modifiers.command,
             i.pointer.latest_pos(),
         )
@@ -58,7 +59,7 @@ pub fn handle_focus_2d_input(
         if drag_kind != kind {
             return false;
         }
-        if !primary_down {
+        if !secondary_down {
             roi_interact.focus_drag_2d = None;
             session.dispatch(ViewerCommand::CommitFocusRoiBounds);
             return true;
@@ -155,7 +156,8 @@ pub fn handle_focus_2d_input(
         return true;
     }
 
-    let can_press = !roi_interact.esc_canceled_press
+    let can_press = !roi_interact.esc_canceled_secondary
+        && !primary_down
         && resp.hovered()
         && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
 
@@ -173,7 +175,7 @@ pub fn handle_focus_2d_input(
                 FocusHandle2d::Corner { .. } => CursorIcon::ResizeNwSe,
                 FocusHandle2d::Interior => CursorIcon::Grab,
             });
-            if primary_pressed {
+            if secondary_pressed {
                 let anchor_world = screen_to_world(pos);
                 roi_interact.focus_drag_2d = Some(FocusDrag2d::Handle {
                     kind,
@@ -187,8 +189,8 @@ pub fn handle_focus_2d_input(
     }
 
     if can_press
-        && ctrl_held
-        && primary_pressed
+        && !ctrl_held
+        && secondary_pressed
         && let Some(pos) = resp.hover_pos()
     {
         let world = screen_to_world(pos);

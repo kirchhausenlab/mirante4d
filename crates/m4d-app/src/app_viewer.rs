@@ -106,8 +106,13 @@ impl AppUi {
                 if session.state().is_interacting {
                     session.dispatch(ViewerCommand::SetInteracting(false));
                 }
-                if ctx.input(|i| i.pointer.primary_down()) {
-                    self.roi_interact.esc_canceled_press = true;
+                let (primary_down, secondary_down) =
+                    ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
+                if primary_down {
+                    self.roi_interact.esc_canceled_primary = true;
+                }
+                if secondary_down {
+                    self.roi_interact.esc_canceled_secondary = true;
                 }
             }
             draw_recovery_modal(ctx, session, &mut self.status_error, !non_recovery_blocking);

@@ -90,12 +90,11 @@ fn glass_reference_mode_camera_pole_stability_live_override_and_park_resume() {
     let glass_z = (q_glass * DVec3::Z).normalize();
     assert!((cam_fwd - glass_z).length() < 1e-12);
 
-    session.dispatch(ViewerCommand::RotateSliceOblique {
+    session.dispatch(ViewerCommand::RotateSlice {
         kind: PanelKind::Xy,
         dx_px: 20.0,
         dy_px: 10.0,
         viewport: [400, 400],
-        anchor_px: None,
     });
     let tilted_rot = session.state().slices.rotation;
     session.dispatch(ViewerCommand::SetReferenceMode(ReferenceMode::Glass));
@@ -104,33 +103,124 @@ fn glass_reference_mode_camera_pole_stability_live_override_and_park_resume() {
     session.dispatch(ViewerCommand::ResetSlices);
     assert!((session.state().slices.rotation.dot(q_glass).abs() - 1.0).abs() < 1e-12);
 
-    for snap in [AxisSnap::PosY, AxisSnap::NegY] {
+    for (snap, expected_right, expected_down, expected_fwd) in [
+        (AxisSnap::PosY, DVec3::X, DVec3::NEG_Z, DVec3::Y),
+        (AxisSnap::NegY, DVec3::X, DVec3::Z, DVec3::NEG_Y),
+    ] {
         session.dispatch(ViewerCommand::Snap3DAxis(snap));
-        let (yaw, _pitch, roll) = session.state().camera.angles(q_glass);
-        assert!(
-            yaw.abs() < 1e-9 && roll.abs() < 1e-9,
-            "pole snap {snap:?} must yield deterministic zero yaw/roll in Glass mode: yaw={yaw} roll={roll}"
-        );
+        let (r0, d0, f0) = session.state().camera.axes();
+        assert!((r0 - (q_glass * expected_right).normalize()).length() < 1e-9);
+        assert!((d0 - (q_glass * expected_down).normalize()).length() < 1e-9);
+        assert!((f0 - (q_glass * expected_fwd).normalize()).length() < 1e-9);
+
         let t_before = session.state().camera.target_world;
         session.dispatch(ViewerCommand::MoveCameraLocal {
             local_xyz: DVec3::X,
             dt: 0.1,
         });
-        let delta = (session.state().camera.target_world - t_before).normalize();
-        let glass_x = (q_glass * DVec3::X).normalize();
+        let delta_x = (session.state().camera.target_world - t_before).normalize();
         assert!(
-            (delta - glass_x).length() < 1e-9,
-            "WASD +X at pole {snap:?} must move along +X_glass"
+            (delta_x - r0).length() < 1e-9,
+            "WASD +X at {snap:?} must move along camera right (+X_glass)"
         );
+
+        let t_before_w = session.state().camera.target_world;
+        session.dispatch(ViewerCommand::MoveCameraLocal {
+            local_xyz: DVec3::Z,
+            dt: 0.1,
+        });
+        let delta_w = (session.state().camera.target_world - t_before_w).normalize();
+        assert!(
+            (delta_w - f0).length() < 1e-9,
+            "WASD W at {snap:?} must move along true camera forward in Glass mode"
+        );
+
         session.dispatch(ViewerCommand::Orbit3D {
             dx_px: 15.0,
             dy_px: 0.0,
             viewport: [400, 400],
         });
-        let (_, _, roll_after) = session.state().camera.angles(q_glass);
+        let (_, d_after_yaw, f_after_yaw) = session.state().camera.axes();
         assert!(
-            roll_after.abs() < 1e-9,
-            "orbiting from pole {snap:?} must not lock random roll: {roll_after}"
+            (d_after_yaw - d0).length() < 1e-9,
+            "horizontal yaw from {snap:?} must preserve screen vertical without gimbal lock"
+        );
+        assert!(f_after_yaw.dot(f0) < 0.999);
+
+        session.dispatch(ViewerCommand::Snap3DAxis(snap));
+        let (r_pole, _, f_pole) = session.state().camera.axes();
+        for _ in 0..8 {
+            session.dispatch(ViewerCommand::Orbit3D {
+                dx_px: 0.0,
+                dy_px: -25.0,
+                viewport: [400, 400],
+            });
+        }
+        let (r_over, _, f_over) = session.state().camera.axes();
+        assert!(
+            (r_over - r_pole).length() < 1e-9,
+            "vertical pitch over {snap:?} must preserve screen horizontal"
+        );
+        assert!(
+            f_over.dot(f_pole) < 0.2,
+            "vertical pitch must cross smoothly past ±90° with no clamp: dot={}",
+            f_over.dot(f_pole)
+        );
+    }
+
+    session.dispatch(ViewerCommand::ResetViewAll);
+    let t_scroll0 = session.state().camera.target_world;
+    session.dispatch(ViewerCommand::ScrollCameraDepth { delta_steps: 2.0 });
+    let t_scroll1 = session.state().camera.target_world;
+    assert!(
+        ((t_scroll1 - t_scroll0).normalize() - glass_z).length() < 1e-9,
+        "3D scroll depth in Glass mode must move along +Z_glass"
+    );
+
+    for panel in [PanelKind::Xy, PanelKind::Xz, PanelKind::Yz] {
+        session.dispatch(ViewerCommand::ResetSlices);
+        let (_, v0, n0) = session.state().slices.axes_for(panel);
+        session.dispatch(ViewerCommand::RotateSlice {
+            kind: panel,
+            dx_px: 40.0,
+            dy_px: 0.0,
+            viewport: [400, 400],
+        });
+        let (_, v1, n1) = session.state().slices.axes_for(panel);
+        assert!(
+            (v1 - v0).length() < 1e-9 && n1.dot(n0) < 0.99,
+            "horizontal RotateSlice on {panel:?} in Glass mode must yaw cleanly around panel vertical"
+        );
+
+        session.dispatch(ViewerCommand::ResetSlices);
+        let (u0, _, n0) = session.state().slices.axes_for(panel);
+        for _ in 0..8 {
+            session.dispatch(ViewerCommand::RotateSlice {
+                kind: panel,
+                dx_px: 0.0,
+                dy_px: -30.0,
+                viewport: [400, 400],
+            });
+        }
+        let (u1, _, n1) = session.state().slices.axes_for(panel);
+        assert!(
+            (u1 - u0).length() < 1e-9 && n1.dot(n0) < -0.1,
+            "vertical RotateSlice on {panel:?} must pitch cleanly past 90° around panel horizontal"
+        );
+
+        session.dispatch(ViewerCommand::ResetSlices);
+        let (u0, v0, n0) = session.state().slices.axes_for(panel);
+        let rad = 0.5;
+        session.dispatch(ViewerCommand::RollSlice { kind: panel, rad });
+        let (u1, v1, n1) = session.state().slices.axes_for(panel);
+        assert!(
+            (n1 - n0).length() < 1e-9,
+            "RollSlice on {panel:?} must preserve slice normal"
+        );
+        let expected_u = u0 * rad.cos() + v0 * rad.sin();
+        assert!(
+            (u1 - expected_u).length() < 1e-9 && v1.dot(v0) > 0.8,
+            "RollSlice on {panel:?} must match 3D Roll3D direction"
         );
     }
 

@@ -322,7 +322,7 @@ pub fn show_seg_panel(
             30.0,
             is_paint,
             !ch.read_only,
-            "Paint (Ctrl+Left)",
+            "Paint (Right)",
         )
         .clicked()
             && !is_paint
@@ -337,7 +337,7 @@ pub fn show_seg_panel(
             30.0,
             is_erase,
             !ch.read_only,
-            "Erase (Ctrl+Left)",
+            "Erase (Right)",
         )
         .clicked()
             && !is_erase
@@ -352,7 +352,7 @@ pub fn show_seg_panel(
             30.0,
             active_tool == ActiveTool::Seg(SegToolKind::PickLabel),
             true,
-            "Pick label (Ctrl+Left)",
+            "Pick label (Right)",
         )
         .clicked()
         {

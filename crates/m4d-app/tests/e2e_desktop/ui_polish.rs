@@ -183,7 +183,7 @@ fn button_and_combobox_hover_highlights_with_default_arrow_cursor() {
             .expect("Invert button")
             .expand(6.0);
         let roi_line_r = app
-            .find_accessible("Line ROI (Ctrl+Left)")
+            .find_accessible("Line ROI (Right)")
             .expect("Line ROI button")
             .expand(2.0);
         let reset_view_r = app

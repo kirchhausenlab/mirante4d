@@ -98,15 +98,17 @@ pub fn handle_roi_3d_input(
     let view = session.state().camera.to_camera_view(vp);
     let dims = session.manifest().dimensions_xyz;
     let sp = session.manifest().effective_spacing_micrometers();
-    let (primary_down, primary_pressed, ctrl_held, shift_held, latest_pos) = ui.input(|i| {
-        (
-            i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
-            i.modifiers.ctrl || i.modifiers.command,
-            i.modifiers.shift,
-            i.pointer.latest_pos(),
-        )
-    });
+    let (primary_down, secondary_down, secondary_pressed, ctrl_held, shift_held, latest_pos) = ui
+        .input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
+                i.pointer.secondary_pressed(),
+                i.modifiers.ctrl || i.modifiers.command,
+                i.modifiers.shift,
+                i.pointer.latest_pos(),
+            )
+        });
 
     if let Some(gesture) = roi_interact.roi_gesture.take() {
         let g_panel = match &gesture {
@@ -121,7 +123,7 @@ pub fn handle_roi_3d_input(
         match gesture {
             ActiveRoiGesture::Draw(mut draw) => {
                 let travel = pos.distance(draw.start_pos);
-                if !primary_down {
+                if !secondary_down {
                     session.dispatch(ViewerCommand::SetInteracting(false));
                     if draw.dragged || travel > DRAG_COMMIT_PX {
                         let px = f64::from(
@@ -212,7 +214,7 @@ pub fn handle_roi_3d_input(
                 let next_shape = apply_roi_3d_handle_drag(
                     &mut hdrag, ro, rd, &view, rect, pos, shift_held, dims, sp,
                 );
-                if !primary_down {
+                if !secondary_down {
                     session.dispatch(ViewerCommand::SetInteracting(false));
                     let mut after = hdrag.start_roi.clone();
                     after.shape = next_shape;
@@ -233,7 +235,8 @@ pub fn handle_roi_3d_input(
         }
     }
 
-    let can_press = !roi_interact.esc_canceled_press
+    let can_press = !roi_interact.esc_canceled_secondary
+        && !primary_down
         && resp.hovered()
         && ui.ctx().dragged_id().is_none_or(|id| id == resp.id);
     let active_tool = session.state().active_tool;
@@ -271,7 +274,7 @@ pub fn handle_roi_3d_input(
                 RoiHandleKind::Centroid | RoiHandleKind::Rotate3d { .. } => CursorIcon::Grab,
                 _ => CursorIcon::ResizeHorizontal,
             });
-            if primary_pressed {
+            if secondary_pressed {
                 let radial_dir = match active.shape {
                     RoiShape::Line { p0, p1, .. } => line_radial_dir_3d(
                         DVec3::from_array(p0),
@@ -347,8 +350,8 @@ pub fn handle_roi_3d_input(
     }
 
     if can_press
-        && ctrl_held
-        && primary_pressed
+        && !ctrl_held
+        && secondary_pressed
         && let ActiveTool::Roi(roi_tool) = active_tool
         && let Some(pos) = resp.hover_pos()
     {

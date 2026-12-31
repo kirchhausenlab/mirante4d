@@ -52,34 +52,30 @@ pub(crate) fn show_controls_window(
                 .auto_shrink([false, true])
                 .show(ui, |ui| match *tab {
                     ControlsTab::Desktop => {
-                        let sections: [(&str, &[(&str, &str)]); 4] = [
+                        let sections: [(&str, &[(&str, &str)]); 3] = [
                             (
-                                "3D Panel",
+                                "Navigation (2D & 3D)",
                                 &[
-                                    ("Left-drag", "Rotate volume"),
-                                    ("Shift + Left-drag", "Pan volume"),
-                                    ("Wheel", "Zoom in / out"),
-                                    ("Right-click", "Center on point"),
-                                    ("W / S, A / D, Q / E", "Move camera"),
-                                    ("Z / C", "Roll camera"),
-                                ],
-                            ),
-                            (
-                                "Slice Panels",
-                                &[
-                                    ("Left-drag", "Pan slices"),
-                                    ("Shift + Left-drag", "Oblique rotate slices"),
-                                    ("Wheel / Shift + Wheel", "Step slice ±1 / ±10"),
-                                    ("Ctrl + Wheel", "Zoom around pointer"),
-                                    ("Right-click", "Center slices on point"),
+                                    ("Left-drag", "Pan view"),
+                                    ("Shift + Left-drag", "Rotate view (yaw / pitch)"),
+                                    ("Z / C", "Roll view"),
+                                    ("W / S, A / D, Q / E", "Move view (Shift for faster)"),
+                                    ("Wheel / Shift + Wheel", "Step depth / fast"),
+                                    ("Ctrl + Wheel", "Zoom in / out"),
                                 ],
                             ),
                             (
                                 "ROIs & Annotations",
                                 &[
                                     ("Left-click", "Select ROI / track, or dismiss"),
-                                    ("Ctrl + Left-click / drag", "Draw, edit handles, Focus box"),
-                                    ("Ctrl + drag handle / ring", "Rotate ROI (Shift 15°)"),
+                                    (
+                                        "Right-click / drag",
+                                        "Draw ROI, paint, erase, track, Focus box",
+                                    ),
+                                    (
+                                        "Ctrl + Right-drag",
+                                        "Edit ROI / Focus handles & rotate (Shift 15°)",
+                                    ),
                                     ("T", "Add active ROI to Manager"),
                                     ("M", "Measure active ROI or label"),
                                     ("K", "Plot active Line profile"),

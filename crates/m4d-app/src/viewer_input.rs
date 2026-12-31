@@ -20,7 +20,7 @@ pub(crate) fn handle_panel_input(
     vp: [u32; 2],
     now: Instant,
 ) {
-    if resp.hovered() || resp.dragged() || resp.clicked() {
+    if resp.hovered() || resp.dragged() || resp.clicked() || resp.secondary_clicked() {
         session.dispatch(ViewerCommand::SetActivePanel(kind));
     }
 
@@ -28,25 +28,33 @@ pub(crate) fn handle_panel_input(
         modifiers,
         wheel_px,
         raw_scroll_y,
+        wheel_x_px,
+        raw_scroll_x,
         pinch_zoom,
         pointer_moved,
-        primary_pressed,
         primary_down,
+        secondary_pressed,
+        secondary_down,
         latest_pos,
         press_origin,
     ) = ui.input(|i| {
         let mut w_px = 0.0f32;
         let mut raw_y = 0.0f32;
+        let mut wx_px = 0.0f32;
+        let mut raw_x = 0.0f32;
         let mut pinch = 1.0f32;
         for ev in &i.events {
             match ev {
                 egui::Event::MouseWheel { unit, delta, .. } => {
-                    raw_y += delta.y;
-                    w_px += match unit {
-                        egui::MouseWheelUnit::Point => delta.y,
-                        egui::MouseWheelUnit::Line => delta.y * 40.0,
-                        egui::MouseWheelUnit::Page => delta.y * 120.0,
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 40.0,
+                        egui::MouseWheelUnit::Page => 120.0,
                     };
+                    raw_y += delta.y;
+                    w_px += delta.y * scale;
+                    raw_x += delta.x;
+                    wx_px += delta.x * scale;
                 }
                 egui::Event::Zoom(z) => {
                     pinch *= *z;
@@ -58,10 +66,13 @@ pub(crate) fn handle_panel_input(
             i.modifiers,
             w_px,
             raw_y,
+            wx_px,
+            raw_x,
             pinch,
             i.pointer.delta().length_sq() > 0.0,
-            i.pointer.primary_pressed(),
             i.pointer.primary_down(),
+            i.pointer.secondary_pressed(),
+            i.pointer.secondary_down(),
             i.pointer.latest_pos(),
             i.pointer.press_origin(),
         )
@@ -75,10 +86,13 @@ pub(crate) fn handle_panel_input(
     let last_epoch: u64 = ui.data_mut(|d| d.get_temp(epoch_id).unwrap_or(0));
     let cur_epoch = session.state().view_epoch;
 
-    if resp.dragged() && !ctrl_held && !stroke_on_this_panel {
+    let dragging_primary = resp.dragged_by(egui::PointerButton::Primary);
+    let dragging_track = session.annotations().drag_track_override.is_some();
+    if (dragging_primary || dragging_track) && !stroke_on_this_panel {
         session.set_hover_on_panel(None, None);
     } else if resp.hovered()
-        && !resp.dragged()
+        && !dragging_primary
+        && !dragging_track
         && !stroke_on_this_panel
         && let Some(pos) = resp.hover_pos()
     {
@@ -118,25 +132,14 @@ pub(crate) fn handle_panel_input(
         }
     }
 
-    if resp.secondary_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let px = f64::from(pos.x - rect.left());
-        let py = f64::from(pos.y - rect.top());
-        let pick = session.pick_panel(kind, px, py, vp);
-        if pick.hit {
-            if kind.is_slice() {
-                session.dispatch(ViewerCommand::CenterSlicesOn(pick.world_pos));
-            } else {
-                session.dispatch(ViewerCommand::Center3DOn(pick.world_pos));
-            }
-        }
-    }
-
     let bare_click_ok = resp.clicked()
         && !ctrl_held
+        && !modifiers.shift
+        && !modifiers.alt
+        && !secondary_down
         && !roi_interact.ctrl_press_latched
-        && !roi_interact.esc_canceled_press
+        && !roi_interact.esc_canceled_primary
+        && !roi_interact.primary_drag_moved
         && !roi_interact.has_pending_p0();
     if bare_click_ok
         && let Some(pos) = resp.interact_pointer_pos()
@@ -206,7 +209,7 @@ pub(crate) fn handle_panel_input(
     }
 
     let stroke_plane_id = ui.scope_id().with("seg_stroke_3d_plane");
-    if stroke_on_this_panel && primary_down {
+    if stroke_on_this_panel && secondary_down {
         if let Some(pos) = resp
             .hover_pos()
             .or(resp.interact_pointer_pos())
@@ -255,7 +258,11 @@ pub(crate) fn handle_panel_input(
                 }
             }
         }
-    } else if ctrl_held && primary_pressed && can_start_pointer && !roi_interact.esc_canceled_press
+    } else if !ctrl_held
+        && !primary_down
+        && secondary_pressed
+        && can_start_pointer
+        && !roi_interact.esc_canceled_secondary
     {
         if let Some(pos) = resp
             .hover_pos()
@@ -276,11 +283,11 @@ pub(crate) fn handle_panel_input(
             }
         }
     } else if let Some((tid, drag_t, _)) = session.annotations().drag_track_override
-        && primary_down
-        && resp.dragged()
+        && secondary_down
+        && resp.dragged_by(egui::PointerButton::Secondary)
         && let ChannelSelection::Tracks(ch_id) = session.state().selection
         && session.state().active_tool == ActiveTool::Track(TrackToolKind::Edit)
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = resp.interact_pointer_pos().or(latest_pos)
     {
         let px = f64::from(pos.x - rect.left());
         let py = f64::from(pos.y - rect.top());
@@ -296,7 +303,7 @@ pub(crate) fn handle_panel_input(
         }
     }
 
-    if resp.drag_stopped()
+    if resp.drag_stopped_by(egui::PointerButton::Secondary)
         && let Some((tid, drag_t, final_pos)) = session.annotations_mut().drag_track_override.take()
     {
         if let Some(tracks) = session.annotations_mut().tracks_mut() {
@@ -311,59 +318,73 @@ pub(crate) fn handle_panel_input(
     ];
     if resp.dragged_by(egui::PointerButton::Primary)
         && !ctrl_held
+        && !secondary_down
         && !roi_interact.ctrl_press_latched
-        && !roi_interact.esc_canceled_press
+        && !roi_interact.esc_canceled_primary
         && !stroke_on_this_panel
         && session.annotations().drag_track_override.is_none()
     {
         let d = resp.drag_delta();
         let dx = f64::from(d.x);
         let dy = f64::from(d.y);
-        if dx.abs() > 0.0 || dy.abs() > 0.0 {
-            if kind == PanelKind::Volume3D {
-                session.dispatch(ViewerCommand::SetInteracting(true));
-                if modifiers.shift {
-                    session.dispatch(ViewerCommand::Pan3D {
+        let moved_past_thresh = roi_interact.primary_drag_moved
+            || press_origin
+                .zip(resp.interact_pointer_pos().or(latest_pos))
+                .map_or(dx.hypot(dy) > 3.0, |(orig, cur)| orig.distance(cur) > 3.0);
+        if moved_past_thresh {
+            roi_interact.primary_drag_moved = true;
+            if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                if kind == PanelKind::Volume3D {
+                    session.dispatch(ViewerCommand::SetInteracting(true));
+                    if modifiers.shift {
+                        session.dispatch(ViewerCommand::Orbit3D {
+                            dx_px: dx,
+                            dy_px: dy,
+                            viewport: logical_vp,
+                        });
+                    } else {
+                        session.dispatch(ViewerCommand::Pan3D {
+                            dx_px: dx,
+                            dy_px: dy,
+                            viewport: logical_vp,
+                        });
+                    }
+                } else if modifiers.shift {
+                    session.dispatch(ViewerCommand::RotateSlice {
+                        kind,
                         dx_px: dx,
                         dy_px: dy,
                         viewport: logical_vp,
                     });
                 } else {
-                    session.dispatch(ViewerCommand::Orbit3D {
+                    session.dispatch(ViewerCommand::PanSlice {
+                        kind,
                         dx_px: dx,
                         dy_px: dy,
                         viewport: logical_vp,
                     });
                 }
-            } else if modifiers.shift {
-                let anchor = resp
-                    .interact_pointer_pos()
-                    .map(|p| [f64::from(p.x - rect.left()), f64::from(p.y - rect.top())]);
-                session.dispatch(ViewerCommand::RotateSliceOblique {
-                    kind,
-                    dx_px: dx,
-                    dy_px: dy,
-                    viewport: logical_vp,
-                    anchor_px: anchor,
-                });
-            } else {
-                session.dispatch(ViewerCommand::PanSlice {
-                    kind,
-                    dx_px: dx,
-                    dy_px: dy,
-                    viewport: logical_vp,
-                });
             }
         }
-    } else if resp.drag_stopped() {
+    } else if resp.drag_stopped_by(egui::PointerButton::Primary) && !secondary_down {
         session.dispatch(ViewerCommand::SetInteracting(false));
     }
 
     if can_start_pointer {
+        let scroll_raw = if modifiers.shift && raw_scroll_y.abs() <= 1e-4 {
+            raw_scroll_x
+        } else {
+            raw_scroll_y
+        };
+        let scroll_px = if modifiers.shift && wheel_px.abs() <= 1e-4 {
+            wheel_x_px
+        } else {
+            wheel_px
+        };
         let zoom_factor = if (pinch_zoom - 1.0).abs() > 1e-4 {
             Some(1.0 / f64::from(pinch_zoom))
-        } else if (kind == PanelKind::Volume3D || ctrl_held) && wheel_px.abs() > 0.1 {
-            Some((-f64::from(wheel_px) * 0.0022).exp())
+        } else if ctrl_held && scroll_px.abs() > 0.1 {
+            Some((-f64::from(scroll_px) * 0.0022).exp())
         } else {
             None
         };
@@ -381,13 +402,17 @@ pub(crate) fn handle_panel_input(
                     viewport: vp,
                 });
             }
-        } else if kind.is_slice() && !ctrl_held && raw_scroll_y.abs() > 0.01 {
+        } else if kind.is_slice() && !ctrl_held && scroll_raw.abs() > 0.01 {
             let step = if modifiers.shift { 10.0 } else { 1.0 };
-            let dir = if raw_scroll_y > 0.0 { 1.0 } else { -1.0 };
+            let dir = if scroll_raw > 0.0 { 1.0 } else { -1.0 };
             session.dispatch(ViewerCommand::ScrollSliceDepth {
                 kind,
                 delta_voxels: dir * step,
             });
+        } else if kind == PanelKind::Volume3D && !ctrl_held && scroll_px.abs() > 0.1 {
+            let mult = if modifiers.shift { 5.0 } else { 1.0 };
+            let delta_steps = (f64::from(scroll_px) / 40.0) * mult;
+            session.dispatch(ViewerCommand::ScrollCameraDepth { delta_steps });
         }
     }
 }
@@ -557,12 +582,43 @@ fn execute_active_tool_press(
                     }
                 }
                 TrackToolKind::Edit => {
-                    if let Some(tid) = valid_tid
-                        && session
+                    let picked_tr = if kind.is_slice() {
+                        let plane = session.state().slices.to_slice_plane(kind, vp);
+                        session
                             .annotations()
-                            .track_record(tid)
+                            .pick_track_2d(&plane, click_px[0], click_px[1], t)
+                    } else {
+                        let view = session.state().camera.to_camera_view(vp);
+                        session
+                            .annotations()
+                            .pick_track_3d(&view, click_px[0], click_px[1], t)
+                    };
+                    let target = if let Some((picked_ch, picked_tid)) = picked_tr {
+                        if session
+                            .annotations()
+                            .track_record(picked_tid)
                             .is_some_and(|r| !r.locked)
-                    {
+                        {
+                            if picked_ch != ch_id {
+                                session.dispatch(ViewerCommand::SetSelection(
+                                    ChannelSelection::Tracks(picked_ch),
+                                ));
+                            }
+                            session.annotations_mut().active_track_channel = Some(picked_ch);
+                            session.annotations_mut().active_track_id = Some(picked_tid);
+                            Some(picked_tid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        valid_tid.filter(|&tid| {
+                            session
+                                .annotations()
+                                .track_record(tid)
+                                .is_some_and(|r| !r.locked)
+                        })
+                    };
+                    if let Some(tid) = target {
                         session.annotations_mut().drag_track_override =
                             Some((tid, t, pick.world_pos));
                         session.mark_all_dirty();

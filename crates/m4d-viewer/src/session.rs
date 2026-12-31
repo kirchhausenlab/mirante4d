@@ -369,7 +369,8 @@ impl ViewerSession {
             | ViewerCommand::Roll3D(_)
             | ViewerCommand::Pan3D { .. }
             | ViewerCommand::Zoom3D { .. }
-            | ViewerCommand::MoveCameraLocal { .. } => {
+            | ViewerCommand::MoveCameraLocal { .. }
+            | ViewerCommand::ScrollCameraDepth { .. } => {
                 self.motion_3d_until = Some(Instant::now() + Duration::from_millis(80));
             }
             ViewerCommand::SetInteracting(false) => {

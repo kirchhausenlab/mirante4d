@@ -210,7 +210,7 @@ fn viewer_tabs_always_visible_plus_alignment_global_controls_esc_and_drag_reorde
     let xy = app.panel_rect(PanelKind::Xy);
     let p0 = Pos2::new(xy.left() + xy.width() * 0.3, xy.top() + xy.height() * 0.3);
     let p1 = Pos2::new(xy.left() + xy.width() * 0.7, xy.top() + xy.height() * 0.7);
-    app.ctrl_drag(&[p0, p1]);
+    app.right_drag(&[p0, p1], Modifiers::NONE);
     app.step();
     assert!(
         app.app
@@ -536,13 +536,13 @@ fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
 
     let help = app.find_exact_text("Help").expect("Help");
     let roi_line = app
-        .find_accessible("Line ROI (Ctrl+Left)")
+        .find_accessible("Line ROI (Right)")
         .expect("Line ROI button");
     let roi_box = app
-        .find_accessible("Box ROI (Ctrl+Left)")
+        .find_accessible("Box ROI (Right)")
         .expect("Box ROI button");
     let roi_ell = app
-        .find_accessible("Ellipse ROI (Ctrl+Left)")
+        .find_accessible("Ellipse ROI (Right)")
         .expect("Ellipse ROI button");
     let undo_btn = app.find_accessible("Undo").expect("Row 1 Undo button");
     let redo_btn = app.find_accessible("Redo").expect("Row 1 Redo button");
@@ -613,8 +613,8 @@ fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
 
     app.resize(1280, 800);
     app.step();
-    let roi_line_base = app.find_accessible("Line ROI (Ctrl+Left)").unwrap();
-    let roi_ell_base = app.find_accessible("Ellipse ROI (Ctrl+Left)").unwrap();
+    let roi_line_base = app.find_accessible("Line ROI (Right)").unwrap();
+    let roi_ell_base = app.find_accessible("Ellipse ROI (Right)").unwrap();
     let rev_base = app.find_exact_text("Reverse").unwrap();
     let mouse_base = app.find_exact_text("Mouse").unwrap();
     let slices_base = app.find_exact_text("Slices").unwrap();
@@ -642,16 +642,12 @@ fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
         assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_base.left()).abs() < 0.5);
         assert!((app.find_exact_text("Slices").unwrap().left() - slices_base.left()).abs() < 0.5);
         assert!(
-            (app.find_accessible("Line ROI (Ctrl+Left)").unwrap().left() - roi_line_base.left())
-                .abs()
+            (app.find_accessible("Line ROI (Right)").unwrap().left() - roi_line_base.left()).abs()
                 < 0.5
         );
         assert!(
-            (app.find_accessible("Ellipse ROI (Ctrl+Left)")
-                .unwrap()
-                .left()
-                - roi_ell_base.left())
-            .abs()
+            (app.find_accessible("Ellipse ROI (Right)").unwrap().left() - roi_ell_base.left())
+                .abs()
                 < 0.5
         );
         assert!((app.find_exact_text("Reverse").unwrap().left() - rev_base.left()).abs() < 0.5);
@@ -660,14 +656,14 @@ fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
     app.leave_pointer();
     app.step();
     let mouse_after_units = app.find_exact_text("Mouse").unwrap();
-    app.click_accessible("Box ROI (Ctrl+Left)");
+    app.click_accessible("Box ROI (Right)");
     app.step();
     assert_eq!(
         app.app.session().unwrap().state().active_tool,
         ActiveTool::Roi(RoiToolKind::Box)
     );
     assert!((app.find_exact_text("Mouse").unwrap().left() - mouse_after_units.left()).abs() < 0.5);
-    app.click_accessible("Box ROI (Ctrl+Left)");
+    app.click_accessible("Box ROI (Right)");
     app.step();
     assert_eq!(
         app.app.session().unwrap().state().active_tool,
@@ -717,7 +713,7 @@ fn row1_roi_undo_redo_row2_playback_channels_and_compact_mouse_readout() {
         "hovering seg label must not shift Slices LOD"
     );
     assert!(
-        (app.find_accessible("Line ROI (Ctrl+Left)").unwrap().left() - roi_line_base.left()).abs()
+        (app.find_accessible("Line ROI (Right)").unwrap().left() - roi_line_base.left()).abs()
             < 0.5
     );
 }

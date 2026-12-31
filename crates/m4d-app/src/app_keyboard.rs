@@ -29,8 +29,9 @@ impl AppUi {
             key_k,
             digit_pressed,
             move_xyz,
+            shift_held,
             roll_dir,
-            primary_down,
+            secondary_down,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let alt = i.modifiers.alt;
@@ -80,8 +81,9 @@ impl AppUi {
                 } else {
                     DVec3::new(mx, my, mz)
                 },
+                shift,
                 roll,
-                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
             )
         });
 
@@ -115,8 +117,8 @@ impl AppUi {
                     stage1_canceled = true;
                 }
                 if stage1_canceled {
-                    if primary_down {
-                        self.roi_interact.esc_canceled_press = true;
+                    if secondary_down {
+                        self.roi_interact.esc_canceled_secondary = true;
                     }
                 } else if !self.modals.dismiss_non_blocking_on_escape() {
                     if session.state().active_tool != ActiveTool::Hand {
@@ -253,24 +255,31 @@ impl AppUi {
 
             let active_panel = session.state().active_panel;
             if move_xyz.length_squared() > 0.0 {
+                let move_dt = if shift_held { dt * 4.0 } else { dt };
                 if active_panel == PanelKind::Volume3D {
                     session.dispatch(ViewerCommand::MoveCameraLocal {
                         local_xyz: move_xyz,
-                        dt,
+                        dt: move_dt,
                     });
                 } else {
                     session.dispatch(ViewerCommand::MoveSliceLocal {
                         kind: active_panel,
                         local_xyz: move_xyz,
-                        dt,
+                        dt: move_dt,
                     });
                 }
                 continuous = true;
             }
-            if roll_dir.abs() > 0.0 && active_panel == PanelKind::Volume3D {
-                session.dispatch(ViewerCommand::Roll3D(
-                    roll_dir * std::f64::consts::FRAC_PI_2 * dt,
-                ));
+            if roll_dir.abs() > 0.0 {
+                let rad = roll_dir * std::f64::consts::FRAC_PI_2 * dt;
+                if active_panel == PanelKind::Volume3D {
+                    session.dispatch(ViewerCommand::Roll3D(rad));
+                } else {
+                    session.dispatch(ViewerCommand::RollSlice {
+                        kind: active_panel,
+                        rad,
+                    });
+                }
                 continuous = true;
             }
         }

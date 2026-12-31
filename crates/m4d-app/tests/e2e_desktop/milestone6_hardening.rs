@@ -235,6 +235,10 @@ fn hidpi_viewports_scale_physically_with_logical_picking_and_interactive_3d_down
     );
 
     let v3_c = v3_rect.center();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
     app.step_events(
         vec![
             Event::PointerMoved(v3_c),
@@ -242,14 +246,14 @@ fn hidpi_viewports_scale_physically_with_logical_picking_and_interactive_3d_down
                 pos: v3_c,
                 button: egui::PointerButton::Primary,
                 pressed: true,
-                modifiers: Modifiers::NONE,
+                modifiers: shift,
             },
         ],
-        Modifiers::NONE,
+        shift,
     );
     app.step_events(
         vec![Event::PointerMoved(Pos2::new(v3_c.x + 20.0, v3_c.y + 10.0))],
-        Modifiers::NONE,
+        shift,
     );
     let (iw, ih, _) = app.read_panel_rgba8(PanelKind::Volume3D);
     assert!(
@@ -264,7 +268,7 @@ fn hidpi_viewports_scale_physically_with_logical_picking_and_interactive_3d_down
             pos: Pos2::new(v3_c.x + 20.0, v3_c.y + 10.0),
             button: egui::PointerButton::Primary,
             pressed: false,
-            modifiers: Modifiers::NONE,
+            modifiers: shift,
         }],
         Modifiers::NONE,
     );
@@ -392,7 +396,7 @@ fn tracks_undo_reconciles_pulse_corrupt_shard_retry_ui_and_import_error_toast() 
             Event::PointerMoved(drag_anchor),
             Event::PointerButton {
                 pos: drag_anchor,
-                button: egui::PointerButton::Primary,
+                button: egui::PointerButton::Secondary,
                 pressed: true,
                 modifiers: Modifiers::NONE,
             },
@@ -423,7 +427,7 @@ fn tracks_undo_reconciles_pulse_corrupt_shard_retry_ui_and_import_error_toast() 
     app.step_events(
         vec![Event::PointerButton {
             pos: drag_anchor,
-            button: egui::PointerButton::Primary,
+            button: egui::PointerButton::Secondary,
             pressed: false,
             modifiers: Modifiers::NONE,
         }],

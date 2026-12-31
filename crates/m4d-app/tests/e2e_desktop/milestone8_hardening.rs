@@ -121,7 +121,7 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
     app.step();
 
     let xy_c = app.panel_center(PanelKind::Xy);
-    app.ctrl_click(xy_c);
+    app.right_click_pos(xy_c);
     app.settle(5);
 
     let orig = app
@@ -141,7 +141,10 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
             TrackToolKind::Edit,
         )));
     app.step();
-    app.ctrl_drag(&[xy_c, Pos2::new(xy_c.x + 40.0, xy_c.y - 25.0)]);
+    app.right_drag(
+        &[xy_c, Pos2::new(xy_c.x + 40.0, xy_c.y - 25.0)],
+        Modifiers::NONE,
+    );
     app.settle(5);
 
     let moved = app
@@ -178,7 +181,10 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
         "one undo must restore original track position, got {after_one_undo:?} vs {orig:?}"
     );
 
-    app.ctrl_drag_and_escape(&[xy_c, Pos2::new(xy_c.x + 35.0, xy_c.y + 20.0)]);
+    app.right_drag_and_escape(
+        &[xy_c, Pos2::new(xy_c.x + 35.0, xy_c.y + 20.0)],
+        Modifiers::NONE,
+    );
     app.settle(3);
     let after_esc = app
         .app
@@ -215,21 +221,17 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
         .create_track(ch_id, Some("TrackB"), None)
         .unwrap()
         .id;
-    let ctrl = Modifiers {
-        ctrl: true,
-        ..Modifiers::NONE
-    };
     let cam_before = app.app.session().unwrap().state().camera.target_world;
     let slice_before = app.app.session().unwrap().state().slices.cursor_world;
-    app.step_events(vec![Event::PointerMoved(xy_c)], ctrl);
+    app.step_events(vec![Event::PointerMoved(xy_c)], Modifiers::NONE);
     app.step_events(
         vec![Event::PointerButton {
             pos: xy_c,
-            button: egui::PointerButton::Primary,
+            button: egui::PointerButton::Secondary,
             pressed: true,
-            modifiers: ctrl,
+            modifiers: Modifiers::NONE,
         }],
-        ctrl,
+        Modifiers::NONE,
     );
     app.step_events(
         vec![Event::Key {
@@ -237,9 +239,9 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: ctrl,
+            modifiers: Modifiers::NONE,
         }],
-        ctrl,
+        Modifiers::NONE,
     );
     assert_eq!(
         app.app.session().unwrap().annotations().active_track_id,
@@ -254,7 +256,7 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
             .annotations()
             .drag_track_override
             .is_some(),
-        "releasing Ctrl during TrackTool::Edit drag must keep dragging without leaking into pan/orbit"
+        "dragging in TrackTool::Edit must keep dragging without leaking into pan/orbit"
     );
     assert_eq!(
         app.app.session().unwrap().state().camera.target_world,
@@ -267,7 +269,7 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
     app.step_events(
         vec![Event::PointerButton {
             pos: drag_end,
-            button: egui::PointerButton::Primary,
+            button: egui::PointerButton::Secondary,
             pressed: false,
             modifiers: Modifiers::NONE,
         }],
@@ -356,7 +358,7 @@ fn track_edit_single_undo_escape_cancel_and_locked_buttons() {
     let clear_rect = app.find_exact_text("Clear at T").unwrap();
     app.click_pos(clear_rect.center());
     app.step();
-    app.ctrl_drag(&[xy_c, Pos2::new(xy_c.x + 30.0, xy_c.y)]);
+    app.right_drag(&[xy_c, Pos2::new(xy_c.x + 30.0, xy_c.y)], Modifiers::NONE);
     app.step();
     let locked_pts = app
         .app
@@ -462,7 +464,7 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
     app.step_events(
         vec![Event::PointerButton {
             pos: xy_start,
-            button: PointerButton::Primary,
+            button: PointerButton::Secondary,
             pressed: true,
             modifiers: ctrl,
         }],
@@ -481,7 +483,7 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
             Event::PointerMoved(xy_chrome_btn),
             Event::PointerButton {
                 pos: xy_chrome_btn,
-                button: PointerButton::Primary,
+                button: PointerButton::Secondary,
                 pressed: false,
                 modifiers: Modifiers::NONE,
             },
@@ -504,7 +506,7 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
     app.step_events(
         vec![Event::PointerButton {
             pos: vol_start,
-            button: PointerButton::Primary,
+            button: PointerButton::Secondary,
             pressed: true,
             modifiers: ctrl,
         }],
@@ -523,7 +525,7 @@ fn focus_2d_and_3d_drag_released_over_floating_chrome_clears_drag_state() {
             Event::PointerMoved(vol_chrome_btn),
             Event::PointerButton {
                 pos: vol_chrome_btn,
-                button: PointerButton::Primary,
+                button: PointerButton::Secondary,
                 pressed: false,
                 modifiers: Modifiers::NONE,
             },
